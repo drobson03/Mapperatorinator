@@ -17,7 +17,7 @@ def index_lazer(root: Path, refresh=False) -> Path:
         raise ValueError(f"Expected client.realm and files/ in {root}")
     cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
     stamp = db.stat()
-    key = hashlib.sha256(f"v1:{root}:{stamp.st_size}:{stamp.st_mtime_ns}".encode()).hexdigest()
+    key = hashlib.sha256(f"v2:{root}:{stamp.st_size}:{stamp.st_mtime_ns}".encode()).hexdigest()
     output = cache / "mapperatorinator" / "lazer" / key
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     index = output / "metadata.parquet"

@@ -131,6 +131,13 @@
         mkdir "$TMPDIR/library"
         NODE_PATH=${lazer}/lib/node_modules ${pkgs.nodejs}/bin/node ${./lazer/fixture.cjs} "$TMPDIR/library"
         mapperatorinator grpo --lazer "$TMPDIR/library" --index-only | grep -F "1 osu!standard"
+        python - <<'PY'
+        from pathlib import Path
+        import pandas as pd
+        [index] = (Path.home() / ".cache/mapperatorinator/lazer").glob("*/metadata.parquet")
+        row = pd.read_parquet(index).iloc[0]
+        assert (row.Ranked, row.Id, row.UserId, row.DifficultyRating) == (1, 12, 35, 4.2)
+        PY
         cd ${self.outPath}
         python -c 'import runpy, torchcodec, torchaudio; runpy.run_path("web-ui.py"); import webview.platforms.qt'
         QT_QPA_PLATFORM=offscreen python - <<'PY'

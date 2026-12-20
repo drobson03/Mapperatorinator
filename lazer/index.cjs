@@ -14,7 +14,15 @@ function blob(hash) {
 const filename = name => name.replaceAll("\\", "/").toLowerCase();
 const realm = new Realm({path: snapshot, readOnly: true});
 try {
-    for (const set of realm.objects("BeatmapSetInfo")) {
+    // Realm exposes persisted [MapTo] names, not necessarily the C# identifiers.
+    const schema = realm.schema.find(s => s.name === "BeatmapSet")
+        ?? realm.schema.find(s => s.name === "BeatmapSetInfo");
+    if (!schema) {
+        const names = realm.schema.map(s => s.name).filter(n => /beatmap/i.test(n));
+        throw Error(`Unsupported client.realm schema. Expected BeatmapSet. Beatmap types: ${names.join(", ") || "none"}`);
+    }
+    const status = "Status" in schema.properties ? "Status" : "StatusInt";
+    for (const set of realm.objects(schema.name)) {
         if (set.DeletePending) continue;
         const files = new Map();
         for (const usage of set.Files) {
@@ -29,11 +37,14 @@ try {
                 audio, beatmap, stars: map.StarRating, set: set.OnlineID,
                 id: map.OnlineID, user: map.Metadata.Author?.OnlineID ?? -1,
                 submitted: set.DateSubmitted ?? set.DateRanked ?? set.DateAdded,
-                ranked: set.StatusInt,
+                ranked: set[status] ?? -1,
             }));
         }
     }
+} catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
 } finally {
     realm.close();
 }
-process.stdout.write("", () => process.exit(0));
+process.stdout.write("", () => process.exit(process.exitCode ?? 0));
