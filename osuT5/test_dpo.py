@@ -197,6 +197,15 @@ class DpoTests(unittest.TestCase):
                 self.assertEqual(nxt["pair"]["objects_a"][0]["x"], 400)
                 self.assertEqual(nxt["stats"]["total"], 1)
 
+                # Verify audio serving with cache-busting query string and HTTP Range requests.
+                with urlopen(f"{base_url}/audio/0001.wav?t=123456") as resp:
+                    full_wav = resp.read()
+                self.assertTrue(full_wav.startswith(b"RIFF"))
+                range_req = Request(f"{base_url}/audio/0001.wav?t=123456", headers={"Range": "bytes=0-43"})
+                with urlopen(range_req) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(resp.read(), full_wav[:44])
+
                 req = Request(
                     f"{base_url}/api/rate",
                     data=json.dumps({"id": "0001", "choice": "A"}).encode("utf-8"),

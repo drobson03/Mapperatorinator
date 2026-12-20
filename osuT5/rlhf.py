@@ -8,7 +8,7 @@ from pathlib import Path
 import random
 from statistics import mean
 from tempfile import TemporaryDirectory
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import torch
 from torch.utils.data import DataLoader
@@ -394,29 +394,56 @@ def make_rater_handler(pairs_dir):
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
+            req_path = urlsplit(self.path).path
+            if req_path in ("/", "/index.html"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(ui_bytes)))
                 self.end_headers()
                 self.wfile.write(ui_bytes)
                 return
-            if self.path == "/api/next":
+            if req_path == "/api/next":
                 stats, by_id = build_stats()
                 nxt = next((p for p in pairs if p["id"] not in by_id), None)
                 self._send_json({"stats": stats, "pair": serialize_for_ui(nxt) if nxt else None})
                 return
-            if self.path.startswith("/audio/"):
-                name = Path(unquote(self.path[len("/audio/"):])).name
+            if req_path.startswith("/audio/"):
+                name = Path(unquote(req_path[len("/audio/"):])).name
                 audio_path = pairs_dir / "audio" / name
                 if not audio_path.is_file():
                     self.send_error(404)
                     return
                 data = audio_path.read_bytes()
+                total_len = len(data)
+                range_hdr = self.headers.get("Range")
+                if range_hdr and range_hdr.startswith("bytes="):
+                    spec = range_hdr[len("bytes="):].split(",", 1)[0].strip()
+                    start_s, _, end_s = spec.partition("-")
+                    try:
+                        start = int(start_s) if start_s else max(0, total_len - int(end_s))
+                        end = int(end_s) if (start_s and end_s) else total_len - 1
+                    except ValueError:
+                        self.send_error(416)
+                        return
+                    end = min(end, total_len - 1)
+                    if start < 0 or start > end or start >= total_len:
+                        self.send_error(416)
+                        return
+                    chunk = data[start:end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total_len}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
-                self.send_header("Content-Length", str(len(data)))
                 self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total_len))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(data)
                 return
