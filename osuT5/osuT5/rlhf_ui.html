@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mapperatorinator RLHF — A/B Beatmap Rater</title>
+<title>Mapperatorinator RLHF — Side-by-Side A/B Beatmap Rater</title>
 <style>
   :root {
     --bg: #0f1117;
@@ -14,7 +14,6 @@
     --accent-a: #3b82f6;
     --accent-b: #f43f5e;
     --accent-ok: #10b981;
-    --accent-warn: #f59e0b;
   }
   * { box-sizing: border-box; }
   body {
@@ -30,7 +29,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 20px;
+    padding: 10px 20px;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
     gap: 16px;
@@ -68,9 +67,9 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 18px 20px 28px;
-    gap: 14px;
-    max-width: 1120px;
+    padding: 14px 20px 24px;
+    gap: 12px;
+    max-width: 1520px;
     width: 100%;
     margin: 0 auto;
   }
@@ -82,10 +81,31 @@
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 10px 16px;
+    padding: 9px 14px;
     font-size: 13px;
     gap: 12px;
     flex-wrap: wrap;
+  }
+  .meta-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .meta-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .song-title {
+    font-weight: 600;
+    color: var(--text);
+    max-width: 520px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .badge {
     display: inline-block;
@@ -95,22 +115,29 @@
     color: var(--text);
     font-weight: 600;
     font-size: 12px;
-    margin-right: 6px;
   }
-  .mode-tabs {
-    display: flex;
-    gap: 8px;
+  .toolbar-row {
     width: 100%;
-    justify-content: center;
+    display: flex;
+    justify-content: space-between;
     align-items: center;
+    gap: 10px;
     flex-wrap: wrap;
+  }
+  .seg-group {
+    display: inline-flex;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 3px;
+    gap: 3px;
   }
   button {
     background: #222738;
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 8px 14px;
+    padding: 7px 12px;
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
@@ -118,17 +145,31 @@
   }
   button:hover { background: #2c3348; }
   button:active { transform: translateY(1px); }
-  button.active-a {
+  .seg-group button {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    padding: 5px 10px;
+    font-size: 12px;
+    border-radius: 6px;
+  }
+  .seg-group button:hover { color: var(--text); background: #222738; }
+  .seg-group button.active {
+    background: #2b3248;
+    color: var(--text);
+    border-color: #3c4663;
+  }
+  .seg-group button.active-a {
     background: rgba(59, 130, 246, 0.22);
     border-color: var(--accent-a);
     color: #93c5fd;
   }
-  button.active-b {
+  .seg-group button.active-b {
     background: rgba(244, 63, 94, 0.22);
     border-color: var(--accent-b);
     color: #fda4af;
   }
-  button.active-ref {
+  .seg-group button.active-ref {
     background: rgba(16, 185, 129, 0.2);
     border-color: var(--accent-ok);
     color: #6ee7b7;
@@ -140,20 +181,34 @@
     align-items: center;
     gap: 10px;
   }
+  .stages-grid {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    align-items: start;
+  }
+  .stages-grid.single {
+    grid-template-columns: minmax(0, 820px);
+    justify-content: center;
+  }
+  @media (max-width: 900px) {
+    .stages-grid { grid-template-columns: 1fr; }
+  }
   .canvas-frame {
     position: relative;
     background: #090b10;
     border: 2px solid var(--border);
     border-radius: 12px;
     overflow: hidden;
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
     width: 100%;
-    max-width: 780px;
     aspect-ratio: 4 / 3;
+    cursor: pointer;
   }
-  .canvas-frame.cand-a { border-color: rgba(59, 130, 246, 0.65); }
-  .canvas-frame.cand-b { border-color: rgba(244, 63, 94, 0.65); }
-  .canvas-frame.cand-ref { border-color: rgba(16, 185, 129, 0.65); }
+  .canvas-frame.cand-a { border-color: rgba(59, 130, 246, 0.72); }
+  .canvas-frame.cand-b { border-color: rgba(244, 63, 94, 0.72); }
+  .canvas-frame.cand-ref { border-color: rgba(16, 185, 129, 0.72); }
   canvas {
     width: 100%;
     height: 100%;
@@ -167,10 +222,13 @@
     border-radius: 6px;
     font-size: 12px;
     font-weight: 700;
-    background: rgba(15, 17, 23, 0.8);
+    background: rgba(15, 17, 23, 0.84);
     border: 1px solid var(--border);
     pointer-events: none;
   }
+  .cand-a .stage-label { color: #93c5fd; border-color: rgba(59, 130, 246, 0.55); }
+  .cand-b .stage-label { color: #fda4af; border-color: rgba(244, 63, 94, 0.55); }
+  .cand-ref .stage-label { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.55); }
   .stage-counts {
     position: absolute;
     top: 10px;
@@ -179,13 +237,26 @@
     border-radius: 6px;
     font-size: 12px;
     color: var(--muted);
-    background: rgba(15, 17, 23, 0.8);
+    background: rgba(15, 17, 23, 0.84);
     border: 1px solid var(--border);
+    pointer-events: none;
+  }
+  .tick-indicator {
+    position: absolute;
+    bottom: 10px;
+    right: 12px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #fde047;
+    background: rgba(15, 17, 23, 0.84);
+    border: 1px solid rgba(250, 204, 21, 0.4);
     pointer-events: none;
   }
   .timeline-wrap {
     width: 100%;
-    max-width: 780px;
+    max-width: 1020px;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -209,8 +280,8 @@
     flex-wrap: wrap;
     justify-content: center;
     width: 100%;
-    max-width: 780px;
-    margin-top: 4px;
+    max-width: 1020px;
+    margin-top: 2px;
   }
   .vote-btn {
     flex: 1;
@@ -231,14 +302,14 @@
   }
   .vote-b:hover { background: rgba(244, 63, 94, 0.3); }
   .vote-tie {
-    flex: 0.6;
+    flex: 0.55;
     min-width: 110px;
   }
   .shortcuts {
     font-size: 12px;
     color: var(--muted);
     text-align: center;
-    line-height: 1.7;
+    line-height: 1.65;
   }
   kbd {
     background: #232736;
@@ -266,7 +337,7 @@
     font-size: 12px;
     color: var(--muted);
     cursor: pointer;
-    padding: 6px 10px;
+    padding: 5px 10px;
     border-radius: 8px;
     background: var(--panel);
     border: 1px solid var(--border);
@@ -275,7 +346,7 @@
 </head>
 <body>
 <header>
-  <h1>Mapperatorinator RLHF — Blind A/B Rater</h1>
+  <h1>Mapperatorinator RLHF — Side-by-Side A/B Rater</h1>
   <div class="stats">
     <span>Rated: <strong id="stat-rated">0</strong> / <strong id="stat-total">0</strong></span>
     <span>DPO pairs: <strong id="stat-dpo">0</strong></span>
@@ -293,28 +364,48 @@
 
   <div id="rater-root" class="stage-wrap">
     <div class="meta-bar">
-      <div>
+      <div class="meta-left">
         <span class="badge" id="pair-id">Pair #—</span>
         <span class="badge" id="pair-diff">—★</span>
-        <span id="pair-info" style="color: var(--muted);">Loading…</span>
+        <span class="song-title" id="pair-title">Loading…</span>
+        <span id="pair-info" style="color: var(--muted);"></span>
       </div>
-      <div style="display:flex; gap:8px; align-items:center;">
-        <label class="toggle"><input type="checkbox" id="chk-hitsound" checked> Hitsounds (<kbd>H</kbd>)</label>
+      <div class="meta-right">
         <label class="toggle"><input type="checkbox" id="chk-loop" checked> Loop</label>
         <button id="btn-speed" onclick="toggleSpeed()">1.00×</button>
       </div>
     </div>
 
-    <div class="mode-tabs">
-      <button id="tab-a" class="active-a" onclick="selectCandidate('A', true)">Candidate A</button>
-      <button id="tab-b" onclick="selectCandidate('B', true)">Candidate B</button>
-      <button id="tab-ref" onclick="selectCandidate('REF', true)" title="Human reference segment (for comparison)">Human Ref (optional)</button>
+    <div class="toolbar-row">
+      <div class="seg-group" aria-label="View mode">
+        <button id="view-sbs" class="active" onclick="setView('sbs')">Side-by-Side (<kbd>V</kbd>)</button>
+        <button id="view-a" onclick="setView('A')">Focus A</button>
+        <button id="view-b" onclick="setView('B')">Focus B</button>
+        <button id="view-ref" onclick="setView('REF')">Human Ref</button>
+      </div>
+
+      <div class="seg-group" aria-label="Hitsound ticks">
+        <button id="tick-off" class="active" onclick="setTicks('off')">Ticks: Off</button>
+        <button id="tick-a" onclick="setTicks('A')">Ticks: A</button>
+        <button id="tick-b" onclick="setTicks('B')">Ticks: B</button>
+        <button id="tick-ref" class="hidden" onclick="setTicks('REF')">Ticks: Ref</button>
+      </div>
     </div>
 
-    <div id="canvas-frame" class="canvas-frame cand-a">
-      <canvas id="stage" width="640" height="480"></canvas>
-      <div class="stage-label" id="stage-label">Candidate A</div>
-      <div class="stage-counts" id="stage-counts">0 objects</div>
+    <div id="stages-grid" class="stages-grid">
+      <div id="frame-left" class="canvas-frame cand-a" onclick="togglePlay()">
+        <canvas id="stage-left" width="640" height="480"></canvas>
+        <div class="stage-label" id="label-left">Candidate A</div>
+        <div class="stage-counts" id="counts-left">0 objects</div>
+        <div class="tick-indicator hidden" id="tick-badge-left">♪ Ticks</div>
+      </div>
+
+      <div id="frame-right" class="canvas-frame cand-b" onclick="togglePlay()">
+        <canvas id="stage-right" width="640" height="480"></canvas>
+        <div class="stage-label" id="label-right">Candidate B</div>
+        <div class="stage-counts" id="counts-right">0 objects</div>
+        <div class="tick-indicator hidden" id="tick-badge-right">♪ Ticks</div>
+      </div>
     </div>
 
     <div class="timeline-wrap">
@@ -326,7 +417,7 @@
     <div class="controls">
       <button id="btn-play" onclick="togglePlay()">Play (<kbd>Space</kbd>)</button>
       <button onclick="replayCurrent()">Replay (<kbd>R</kbd>)</button>
-      <button onclick="switchAB()">Switch A↔B (<kbd>Tab</kbd>)</button>
+      <button onclick="cycleTicks()">Cycle Ticks (<kbd>H</kbd>)</button>
       <button onclick="undoLast()">Undo (<kbd>Z</kbd>)</button>
     </div>
 
@@ -338,8 +429,8 @@
     </div>
 
     <div class="shortcuts">
-      Watch & listen to both <strong>Candidate A</strong> and <strong>Candidate B</strong> on rhythm, cursor flow, jump comfort, and slider quality.<br>
-      <kbd>Space</kbd> Play/Pause · <kbd>Tab</kbd> Switch A↔B · <kbd>R</kbd> Replay · <kbd>1</kbd>/<kbd>A</kbd> Prefer A · <kbd>2</kbd>/<kbd>B</kbd> Prefer B · <kbd>T</kbd> Tie · <kbd>S</kbd> Skip · <kbd>Z</kbd> Undo · <kbd>H</kbd> Hitsounds
+      Both candidates play simultaneously in sync with full-quality audio. Click either playfield or press <kbd>Space</kbd> to Play/Pause.<br>
+      <kbd>1</kbd>/<kbd>A</kbd> Prefer A · <kbd>2</kbd>/<kbd>B</kbd> Prefer B · <kbd>T</kbd> Tie · <kbd>S</kbd> Skip · <kbd>R</kbd> Replay · <kbd>H</kbd> Cycle Ticks (Off/A/B) · <kbd>V</kbd> Side-by-Side · <kbd>Tab</kbd> Focus A↔B · <kbd>Z</kbd> Undo
     </div>
   </div>
 </main>
@@ -353,17 +444,20 @@ const COMBO_COLORS = [
 
 let state = {
   pair: null,
-  active: "A",
+  view: "sbs",     // "sbs" | "A" | "B" | "REF"
+  ticks: "off",    // "off" | "A" | "B" | "REF"
   speed: 1.0,
   audioCtx: null,
   firedHits: new Set(),
   lastAudioMs: -1e9,
-  rafId: null,
+  styledCache: {},
 };
 
 const audioEl = document.getElementById("audio");
-const canvas = document.getElementById("stage");
-const ctx = canvas.getContext("2d");
+const canvasLeft = document.getElementById("stage-left");
+const ctxLeft = canvasLeft.getContext("2d");
+const canvasRight = document.getElementById("stage-right");
+const ctxRight = canvasRight.getContext("2d");
 const scrubber = document.getElementById("scrubber");
 
 function ensureAudioCtx() {
@@ -377,7 +471,6 @@ function ensureAudioCtx() {
 }
 
 function playTick(isSlider) {
-  if (!document.getElementById("chk-hitsound").checked) return;
   if (!state.audioCtx) return;
   const now = state.audioCtx.currentTime;
   const osc = state.audioCtx.createOscillator();
@@ -385,7 +478,7 @@ function playTick(isSlider) {
   osc.type = isSlider ? "triangle" : "sine";
   osc.frequency.setValueAtTime(isSlider ? 520 : 880, now);
   osc.frequency.exponentialRampToValueAtTime(160, now + 0.045);
-  gain.gain.setValueAtTime(0.16, now);
+  gain.gain.setValueAtTime(0.14, now);
   gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
   osc.connect(gain);
   gain.connect(state.audioCtx.destination);
@@ -393,11 +486,24 @@ function playTick(isSlider) {
   osc.stop(now + 0.055);
 }
 
-function getActiveObjects() {
-  if (!state.pair) return [];
-  if (state.active === "A") return state.pair.objects_a;
-  if (state.active === "B") return state.pair.objects_b;
-  return state.pair.objects_ref || [];
+function styleObjects(objs) {
+  let comboIdx = 0;
+  let comboNum = 0;
+  return (objs || []).map((o, i) => {
+    if (i === 0 || o.new_combo) {
+      comboIdx = (comboIdx + (i === 0 ? 0 : 1)) % COMBO_COLORS.length;
+      comboNum = 1;
+    } else {
+      comboNum += 1;
+    }
+    return { ...o, color: COMBO_COLORS[comboIdx], num: comboNum };
+  });
+}
+
+function countsText(objs) {
+  const circles = (objs || []).filter(o => o.kind === "circle").length;
+  const sliders = (objs || []).filter(o => o.kind === "slider").length;
+  return `${circles} circles · ${sliders} sliders`;
 }
 
 function currentSongMs() {
@@ -411,6 +517,84 @@ function updateStats(stats) {
   document.getElementById("stat-dpo").textContent = stats.dpo_pairs;
   const pct = stats.total > 0 ? (100 * stats.rated / stats.total) : 0;
   document.getElementById("progress-bar").style.width = `${pct.toFixed(1)}%`;
+}
+
+function updateViewChrome() {
+  const grid = document.getElementById("stages-grid");
+  const frameLeft = document.getElementById("frame-left");
+  const frameRight = document.getElementById("frame-right");
+
+  for (const id of ["view-sbs", "view-a", "view-b", "view-ref"]) {
+    const el = document.getElementById(id);
+    el.classList.remove("active", "active-a", "active-b", "active-ref");
+  }
+
+  frameLeft.classList.remove("cand-a", "cand-b", "cand-ref");
+  if (state.view === "sbs") {
+    grid.classList.remove("single");
+    frameRight.classList.remove("hidden");
+    frameLeft.classList.add("cand-a");
+    document.getElementById("view-sbs").classList.add("active");
+    document.getElementById("label-left").textContent = "Candidate A";
+    document.getElementById("label-right").textContent = "Candidate B";
+    if (state.pair) {
+      document.getElementById("counts-left").textContent = countsText(state.pair.objects_a);
+      document.getElementById("counts-right").textContent = countsText(state.pair.objects_b);
+    }
+  } else {
+    grid.classList.add("single");
+    frameRight.classList.add("hidden");
+    if (state.view === "A") {
+      frameLeft.classList.add("cand-a");
+      document.getElementById("view-a").classList.add("active-a");
+      document.getElementById("label-left").textContent = "Candidate A";
+      if (state.pair) document.getElementById("counts-left").textContent = countsText(state.pair.objects_a);
+    } else if (state.view === "B") {
+      frameLeft.classList.add("cand-b");
+      document.getElementById("view-b").classList.add("active-b");
+      document.getElementById("label-left").textContent = "Candidate B";
+      if (state.pair) document.getElementById("counts-left").textContent = countsText(state.pair.objects_b);
+    } else {
+      frameLeft.classList.add("cand-ref");
+      document.getElementById("view-ref").classList.add("active-ref");
+      document.getElementById("label-left").textContent = "Human Reference";
+      if (state.pair) document.getElementById("counts-left").textContent = countsText(state.pair.objects_ref);
+    }
+  }
+
+  for (const id of ["tick-off", "tick-a", "tick-b", "tick-ref"]) {
+    const el = document.getElementById(id);
+    el.classList.remove("active", "active-a", "active-b", "active-ref");
+  }
+  if (state.ticks === "off") document.getElementById("tick-off").classList.add("active");
+  else if (state.ticks === "A") document.getElementById("tick-a").classList.add("active-a");
+  else if (state.ticks === "B") document.getElementById("tick-b").classList.add("active-b");
+  else if (state.ticks === "REF") document.getElementById("tick-ref").classList.add("active-ref");
+
+  const leftKey = state.view === "sbs" ? "A" : state.view;
+  document.getElementById("tick-badge-left").classList.toggle("hidden", state.ticks !== leftKey);
+  document.getElementById("tick-badge-right").classList.toggle("hidden", !(state.view === "sbs" && state.ticks === "B"));
+}
+
+function setView(mode) {
+  state.view = mode;
+  if (mode === "REF") {
+    document.getElementById("tick-ref").classList.remove("hidden");
+  }
+  updateViewChrome();
+}
+
+function setTicks(mode) {
+  state.ticks = mode;
+  state.firedHits.clear();
+  state.lastAudioMs = currentSongMs();
+  updateViewChrome();
+}
+
+function cycleTicks() {
+  const order = state.view === "REF" ? ["off", "REF"] : ["off", "A", "B"];
+  const idx = order.indexOf(state.ticks);
+  setTicks(order[(idx + 1) % order.length]);
 }
 
 async function loadNext() {
@@ -429,58 +613,32 @@ async function loadNext() {
   document.getElementById("done-box").classList.add("hidden");
   document.getElementById("rater-root").classList.remove("hidden");
   state.pair = data.pair;
+  state.styledCache = {
+    A: styleObjects(data.pair.objects_a),
+    B: styleObjects(data.pair.objects_b),
+    REF: styleObjects(data.pair.objects_ref),
+  };
   state.firedHits.clear();
   state.lastAudioMs = -1e9;
 
   document.getElementById("pair-id").textContent = `Pair ${data.pair.id}`;
   document.getElementById("pair-diff").textContent = `${Number(data.pair.difficulty || 0).toFixed(2)}★`;
+  document.getElementById("pair-title").textContent = data.pair.song_title || `Clip ${data.pair.id}`;
   const durSec = (data.pair.audio_duration_ms / 1000).toFixed(1);
-  document.getElementById("pair-info").textContent =
-    `Window ${durSec}s · ${data.pair.objects_a.length} vs ${data.pair.objects_b.length} objects`;
+  document.getElementById("pair-info").textContent = `(${durSec}s)`;
 
-  audioEl.src = `/audio/${encodeURIComponent(data.pair.id)}.wav`;
+  const hasRef = Boolean(data.pair.objects_ref && data.pair.objects_ref.length);
+  document.getElementById("view-ref").classList.toggle("hidden", !hasRef);
+  if (!hasRef && state.view === "REF") state.view = "sbs";
+
+  audioEl.src = `/audio/${encodeURIComponent(data.pair.id)}.wav?t=${Date.now()}`;
   audioEl.playbackRate = state.speed;
   audioEl.currentTime = 0;
   scrubber.max = Math.max(100, Math.round(data.pair.audio_duration_ms));
   scrubber.value = 0;
   document.getElementById("time-end").textContent = `${(data.pair.audio_duration_ms / 1000).toFixed(2)}s`;
-  document.getElementById("tab-ref").classList.toggle("hidden", !(data.pair.objects_ref && data.pair.objects_ref.length));
 
-  selectCandidate("A", false);
-}
-
-function selectCandidate(which, autoplay) {
-  state.active = which;
-  state.firedHits.clear();
-  state.lastAudioMs = -1e9;
-
-  const frame = document.getElementById("canvas-frame");
-  frame.classList.remove("cand-a", "cand-b", "cand-ref");
-  document.getElementById("tab-a").classList.remove("active-a");
-  document.getElementById("tab-b").classList.remove("active-b");
-  document.getElementById("tab-ref").classList.remove("active-ref");
-
-  const objs = getActiveObjects();
-  const circles = objs.filter(o => o.kind === "circle").length;
-  const sliders = objs.filter(o => o.kind === "slider").length;
-  document.getElementById("stage-counts").textContent = `${circles} circles · ${sliders} sliders`;
-
-  if (which === "A") {
-    frame.classList.add("cand-a");
-    document.getElementById("tab-a").classList.add("active-a");
-    document.getElementById("stage-label").textContent = "Candidate A";
-  } else if (which === "B") {
-    frame.classList.add("cand-b");
-    document.getElementById("tab-b").classList.add("active-b");
-    document.getElementById("stage-label").textContent = "Candidate B";
-  } else {
-    frame.classList.add("cand-ref");
-    document.getElementById("tab-ref").classList.add("active-ref");
-    document.getElementById("stage-label").textContent = "Human Reference";
-  }
-  if (autoplay && state.pair) {
-    replayCurrent();
-  }
+  updateViewChrome();
 }
 
 function togglePlay() {
@@ -502,10 +660,6 @@ function replayCurrent() {
   audioEl.currentTime = 0;
   audioEl.playbackRate = state.speed;
   audioEl.play().catch(() => {});
-}
-
-function switchAB() {
-  selectCandidate(state.active === "A" ? "B" : "A", true);
 }
 
 function toggleSpeed() {
@@ -548,21 +702,20 @@ document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT") return;
   const k = e.key.toLowerCase();
   if (e.code === "Space") { e.preventDefault(); togglePlay(); }
-  else if (e.key === "Tab") { e.preventDefault(); switchAB(); }
+  else if (e.key === "Tab") {
+    e.preventDefault();
+    setView(state.view === "A" ? "B" : "A");
+  }
+  else if (k === "v") { e.preventDefault(); setView("sbs"); }
   else if (k === "r") { e.preventDefault(); replayCurrent(); }
   else if (k === "1" || k === "a") { e.preventDefault(); submitVote("A"); }
   else if (k === "2" || k === "b") { e.preventDefault(); submitVote("B"); }
   else if (k === "t" || k === "3") { e.preventDefault(); submitVote("tie"); }
   else if (k === "s") { e.preventDefault(); submitVote("skip"); }
   else if (k === "z" || e.key === "Backspace") { e.preventDefault(); undoLast(); }
-  else if (k === "h") {
-    e.preventDefault();
-    const c = document.getElementById("chk-hitsound");
-    c.checked = !c.checked;
-  }
+  else if (k === "h") { e.preventDefault(); cycleTicks(); }
 });
 
-// Coordinate mapping: 512x384 osu! playfield centered inside 640x480 canvas
 const PAD_X = 64, PAD_Y = 48;
 function toCanvasX(x) { return PAD_X + x; }
 function toCanvasY(y) { return PAD_Y + y; }
@@ -605,11 +758,9 @@ function cursorPosition(objs, t) {
   return last.kind === "slider" ? sliderBallPos(last, last.end_ms) : [last.x, last.y];
 }
 
-function draw() {
-  state.rafId = requestAnimationFrame(draw);
+function renderPlayfield(ctx, canvas, styled, t, diff) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  // Playfield border + subtle grid
   ctx.fillStyle = "#0b0e15";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.strokeStyle = "#1b2030";
@@ -630,49 +781,13 @@ function draw() {
   ctx.lineWidth = 1.5;
   ctx.strokeRect(PAD_X, PAD_Y, 512, 384);
 
-  if (!state.pair) return;
+  if (!styled || !styled.length) return;
 
-  const t = currentSongMs();
-  const relMs = audioEl.currentTime * 1000.0;
-  if (!audioEl.paused) {
-    scrubber.value = Math.round(relMs);
-  }
-  document.getElementById("time-cur").textContent = `${(relMs / 1000).toFixed(2)}s`;
-  document.getElementById("btn-play").innerHTML = audioEl.paused
-    ? 'Play (<kbd>Space</kbd>)' : 'Pause (<kbd>Space</kbd>)';
-
-  const objs = getActiveObjects();
-  const diff = Number(state.pair.difficulty || 5.0);
   const preempt = Math.max(480, Math.min(900, 960 - diff * 55));
   const fadeIn = preempt * 0.6;
   const radius = Math.max(24, Math.min(36, 36 - diff * 1.1));
 
-  // Trigger hitsounds when crossing obj.ms while playing
-  if (!audioEl.paused && t >= state.lastAudioMs) {
-    for (let i = 0; i < objs.length; i++) {
-      const o = objs[i];
-      if (!state.firedHits.has(i) && o.ms >= state.lastAudioMs - 5 && o.ms <= t + 12) {
-        state.firedHits.add(i);
-        playTick(o.kind === "slider");
-      }
-    }
-  }
-  state.lastAudioMs = t;
-
-  // Assign combo colors & numbers
-  let comboIdx = 0;
-  let comboNum = 0;
-  const styled = objs.map((o, i) => {
-    if (i === 0 || o.new_combo) {
-      comboIdx = (comboIdx + (i === 0 ? 0 : 1)) % COMBO_COLORS.length;
-      comboNum = 1;
-    } else {
-      comboNum += 1;
-    }
-    return { ...o, color: COMBO_COLORS[comboIdx], num: comboNum };
-  });
-
-  // Draw follow points between adjacent visible objects
+  // Follow points
   for (let i = 0; i < styled.length - 1; i++) {
     const a = styled[i], b = styled[i + 1];
     if (b.new_combo) continue;
@@ -691,7 +806,7 @@ function draw() {
     ctx.restore();
   }
 
-  // Draw hit objects back-to-front so earlier objects sit on top
+  // Hit objects back-to-front
   for (let i = styled.length - 1; i >= 0; i--) {
     const o = styled[i];
     const timeUntil = o.ms - t;
@@ -721,7 +836,6 @@ function draw() {
     }
 
     if (o.kind === "slider" && o.curve && o.curve.length >= 2) {
-      // Slider border
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
       ctx.beginPath();
@@ -733,19 +847,16 @@ function draw() {
       ctx.lineWidth = radius * 2;
       ctx.stroke();
 
-      // Slider inner track
       ctx.strokeStyle = "rgba(18,22,34,0.82)";
       ctx.lineWidth = radius * 1.75;
       ctx.stroke();
 
-      // Subtle tint
       ctx.strokeStyle = o.color;
       ctx.globalAlpha = alpha * 0.25;
       ctx.lineWidth = radius * 1.75;
       ctx.stroke();
       ctx.globalAlpha = alpha;
 
-      // Repeat badge if slides > 1
       if ((o.slides || 1) > 1) {
         const tail = o.curve[o.curve.length - 1];
         ctx.fillStyle = "#ffffff";
@@ -756,7 +867,6 @@ function draw() {
       }
     }
 
-    // Circle / Slider head
     const cx = toCanvasX(o.x), cy = toCanvasY(o.y);
     const popScale = (t >= o.ms && o.kind === "circle") ? (1 + 0.25 * Math.min(1, (t - o.ms) / 180)) : 1.0;
     const drawHead = (o.kind === "circle") || (t <= o.ms + 100);
@@ -777,7 +887,6 @@ function draw() {
       ctx.fillText(String(o.num), cx, cy + 1);
     }
 
-    // Approach circle
     if (timeUntil > 0) {
       const arRadius = radius * (1 + 2.4 * (timeUntil / preempt));
       ctx.beginPath();
@@ -787,7 +896,6 @@ function draw() {
       ctx.stroke();
     }
 
-    // Active slider ball + follow ring
     if (o.kind === "slider" && t >= o.ms && t <= o.end_ms) {
       const [bx, by] = sliderBallPos(o, t);
       ctx.beginPath();
@@ -807,23 +915,60 @@ function draw() {
     ctx.restore();
   }
 
-  // Draw cursor trail + auto-cursor
-  if (styled.length) {
-    for (let k = 8; k >= 1; k--) {
-      const [tx, ty] = cursorPosition(styled, t - k * 16);
-      ctx.beginPath();
-      ctx.arc(toCanvasX(tx), toCanvasY(ty), 9 - k * 0.7, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(250, 204, 21, ${(0.35 * (1 - k / 9)).toFixed(3)})`;
-      ctx.fill();
-    }
-    const [mx, my] = cursorPosition(styled, t);
+  // Cursor trail + auto-cursor
+  for (let k = 8; k >= 1; k--) {
+    const [tx, ty] = cursorPosition(styled, t - k * 16);
     ctx.beginPath();
-    ctx.arc(toCanvasX(mx), toCanvasY(my), 11, 0, Math.PI * 2);
-    ctx.fillStyle = "#fde047";
+    ctx.arc(toCanvasX(tx), toCanvasY(ty), 9 - k * 0.7, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(250, 204, 21, ${(0.35 * (1 - k / 9)).toFixed(3)})`;
     ctx.fill();
-    ctx.lineWidth = 2.5;
-    ctx.strokeStyle = "#ffffff";
-    ctx.stroke();
+  }
+  const [mx, my] = cursorPosition(styled, t);
+  ctx.beginPath();
+  ctx.arc(toCanvasX(mx), toCanvasY(my), 11, 0, Math.PI * 2);
+  ctx.fillStyle = "#fde047";
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  if (!state.pair) {
+    renderPlayfield(ctxLeft, canvasLeft, [], 0, 5.0);
+    renderPlayfield(ctxRight, canvasRight, [], 0, 5.0);
+    return;
+  }
+
+  const t = currentSongMs();
+  const relMs = audioEl.currentTime * 1000.0;
+  if (!audioEl.paused) {
+    scrubber.value = Math.round(relMs);
+  }
+  document.getElementById("time-cur").textContent = `${(relMs / 1000).toFixed(2)}s`;
+  document.getElementById("btn-play").innerHTML = audioEl.paused
+    ? 'Play (<kbd>Space</kbd>)' : 'Pause (<kbd>Space</kbd>)';
+
+  // Hitsound ticks for whichever side is selected
+  if (!audioEl.paused && state.ticks !== "off" && t >= state.lastAudioMs) {
+    const tickObjs = state.styledCache[state.ticks] || [];
+    for (let i = 0; i < tickObjs.length; i++) {
+      const o = tickObjs[i];
+      if (!state.firedHits.has(i) && o.ms >= state.lastAudioMs - 5 && o.ms <= t + 12) {
+        state.firedHits.add(i);
+        playTick(o.kind === "slider");
+      }
+    }
+  }
+  state.lastAudioMs = t;
+
+  const diff = Number(state.pair.difficulty || 5.0);
+  if (state.view === "sbs") {
+    renderPlayfield(ctxLeft, canvasLeft, state.styledCache.A, t, diff);
+    renderPlayfield(ctxRight, canvasRight, state.styledCache.B, t, diff);
+  } else {
+    renderPlayfield(ctxLeft, canvasLeft, state.styledCache[state.view], t, diff);
   }
 }
 

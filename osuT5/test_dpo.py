@@ -14,6 +14,7 @@ from osuT5.dpo import (
     decode_playfield,
     dpo_loss,
     dpo_step,
+    extract_hq_audio_segment,
     sample_candidates,
     sequence_logp,
     write_wav_segment,
@@ -90,6 +91,29 @@ class DpoTests(unittest.TestCase):
                 self.assertEqual(handle.getnchannels(), 1)
                 self.assertEqual(handle.getframerate(), 16000)
                 self.assertEqual(handle.getnframes(), 8000)
+
+            # Verify HQ stereo ffmpeg extraction preserves 44.1 kHz stereo channels.
+            src_stereo = Path(tmp) / "stereo_44k.wav"
+            with wave.open(str(src_stereo), "wb") as handle:
+                handle.setnchannels(2)
+                handle.setsampwidth(2)
+                handle.setframerate(44100)
+                handle.writeframes((torch.zeros(44100 * 2, dtype=torch.int16)).numpy().tobytes())
+            hq_out = Path(tmp) / "hq_slice.wav"
+            hq_start, hq_dur = extract_hq_audio_segment(
+                hq_out,
+                src_stereo,
+                start_ms=200,
+                end_ms=700,
+                fallback_wave=audio,
+                fallback_start_ms=100,
+                fallback_end_ms=600,
+            )
+            self.assertAlmostEqual(hq_start, 100.0, places=1)
+            self.assertAlmostEqual(hq_dur, 500.0, delta=15.0)
+            with wave.open(str(hq_out), "rb") as handle:
+                self.assertEqual(handle.getnchannels(), 2)
+                self.assertEqual(handle.getframerate(), 44100)
 
     def test_dpo_loss_and_step(self):
         torch.manual_seed(23)

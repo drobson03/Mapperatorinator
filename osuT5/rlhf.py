@@ -14,14 +14,16 @@ import torch
 from torch.utils.data import DataLoader
 
 from osuT5.auxiliary import Features, SOURCES, read_fusion_sources
+from osuT5.dataset.mmrs_dataset import BeatmapDatasetIterable
 from osuT5.dataset.osu_parser import OsuParser
 from osuT5.dpo import (
     decode_playfield,
     dpo_step,
+    extract_hq_audio_segment,
     sample_candidates,
     sequence_logp,
-    write_wav_segment,
 )
+from slider import Beatmap
 from osuT5.grpo import (
     build_optimizer,
     evaluate_ablation,
@@ -95,6 +97,46 @@ def _pair_time_bounds(objects_list):
     return min(starts), max(ends)
 
 
+def attach_audio_metadata(dataset):
+    """Wrap MMRSDataset's iterable factory so batches carry original audio path, offset, and song title."""
+    class _AudioMetaIterable(BeatmapDatasetIterable):
+        def _get_next_beatmap(self, audio_samples, i, beatmap_metadata, set_metadata, speed, flip=(False, False)):
+            track_path = self.path / "data" / beatmap_metadata["BeatmapSetFolder"]
+            self._cur_audio_path = str(track_path / beatmap_metadata["AudioFile"])
+            self._cur_audio_speed = float(speed)
+            beatmap_path = track_path / beatmap_metadata["BeatmapFile"]
+            try:
+                bm = Beatmap.from_path(beatmap_path)
+                self._cur_song_title = f"{bm.artist} - {bm.title} [{bm.version}]"
+            except Exception:
+                self._cur_song_title = ""
+            yield from super()._get_next_beatmap(audio_samples, i, beatmap_metadata, set_metadata, speed, flip)
+
+        def _create_sequences(self, frames, frame_times, out_context, in_context, extra_data=None):
+            seqs = super()._create_sequences(frames, frame_times, out_context, in_context, extra_data)
+            for seq in seqs:
+                seq["audio_path"] = getattr(self, "_cur_audio_path", "")
+                seq["audio_speed"] = torch.tensor(getattr(self, "_cur_audio_speed", 1.0), dtype=torch.float32)
+                seq["window_start_ms"] = torch.tensor(float(seq["special"]["time"]), dtype=torch.float32)
+                seq["song_title"] = getattr(self, "_cur_song_title", "")
+            return seqs
+
+    def _factory(metadata):
+        return _AudioMetaIterable(
+            metadata,
+            dataset.args,
+            dataset.path,
+            dataset.parser,
+            dataset.tokenizer,
+            dataset.test,
+            dataset.shared,
+            dataset.sample_weights,
+        )
+
+    dataset._iterable_factory = _factory
+    return dataset
+
+
 def cmd_generate(opts):
     if opts.lazer:
         from osuT5.dataset.lazer import index_lazer
@@ -161,6 +203,7 @@ def cmd_generate(opts):
 
     dataset = get_dataset(args, test=False, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
     dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
+    attach_audio_metadata(dataset)
 
     existing_pairs = _load_jsonl(opts.output / "pairs.jsonl") if opts.append else []
     next_idx = len(existing_pairs)
@@ -243,12 +286,20 @@ def cmd_generate(opts):
             min_ms, max_ms = _pair_time_bounds([objs_a, objs_b])
             clip_start = max(0, min_ms - 600)
             clip_end = max_ms + 700
-            actual_start_ms, duration_ms = write_wav_segment(
+            src_audio = batch["audio_path"][0] if "audio_path" in batch else None
+            win_start_ms = float(batch["window_start_ms"][0].item()) if "window_start_ms" in batch else 0.0
+            audio_speed = float(batch["audio_speed"][0].item()) if "audio_speed" in batch else 1.0
+            song_title = batch["song_title"][0] if "song_title" in batch else ""
+            actual_start_ms, duration_ms = extract_hq_audio_segment(
                 opts.output / "audio" / f"{pair_id}.wav",
-                raw_conditions["frames"][0],
-                sample_rate=args.model.spectrogram.sample_rate,
-                start_ms=clip_start,
-                end_ms=clip_end,
+                src_audio,
+                start_ms=win_start_ms + clip_start,
+                end_ms=win_start_ms + clip_end,
+                speed=audio_speed,
+                fallback_wave=raw_conditions["frames"][0],
+                fallback_sample_rate=args.model.spectrogram.sample_rate,
+                fallback_start_ms=clip_start,
+                fallback_end_ms=clip_end,
             )
 
             tensor_payload = {
@@ -272,6 +323,7 @@ def cmd_generate(opts):
                 "id": pair_id,
                 "swapped": bool(rng.getrandbits(1)),
                 "difficulty": round(diff_val, 2),
+                "song_title": song_title,
                 "audio_start_ms": round(actual_start_ms, 1),
                 "audio_duration_ms": round(duration_ms, 1),
                 "objects_a": objs_a,
@@ -320,6 +372,7 @@ def make_rater_handler(pairs_dir):
         return {
             "id": pair["id"],
             "difficulty": pair.get("difficulty", 5.0),
+            "song_title": pair.get("song_title", ""),
             "audio_start_ms": pair.get("audio_start_ms", 0.0),
             "audio_duration_ms": pair.get("audio_duration_ms", 4000.0),
             "objects_a": pair["objects_b"] if swapped else pair["objects_a"],
