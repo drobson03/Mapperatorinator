@@ -69,6 +69,7 @@
           export LD_LIBRARY_PATH="${libs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYTHONNOUSERSITE=1
           export PYWEBVIEW_GUI=qt
+          export MAPPER_FILE_PICKER=${pkgs.zenity}/bin/zenity
           if [[ "''${1:-}" == cuda-check ]]; then
             exec python - <<'PY'
           import torch

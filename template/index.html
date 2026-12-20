@@ -464,6 +464,7 @@
 
     <script>
         window.APP_BOOTSTRAP = {
+            localPicker: {{ local_picker | tojson }},
             csrfToken: {{ csrf_token | tojson }},
             csrfHeaderName: {{ csrf_header_name | tojson }},
             descriptorSets: {{ descriptor_sets | tojson }}

@@ -158,6 +158,7 @@ CSRF_PROTECTED_ENDPOINTS = {
     'cancel_inference',
     'save_config',
     'validate_paths',
+    'browse_path',
     'open_folder',
     'open_log_file',
 }
@@ -517,9 +518,43 @@ def index():
     return render_template(
         'index.html',
         csrf_token=LOCAL_UI_CSRF_TOKEN,
+        local_picker=bool(os.environ.get("MAPPER_FILE_PICKER")),
         csrf_header_name=CSRF_HEADER_NAME,
         descriptor_sets=DESCRIPTOR_SETS,
     )
+
+
+@app.post('/browse_path')
+def browse_path():
+    """Show the local desktop picker even when the UI has no pywebview bridge."""
+    picker = os.environ.get("MAPPER_FILE_PICKER")
+    if not picker:
+        return jsonify(message="No desktop picker configured."), 503
+
+    options = {
+        "audio_path": ["--file-filter=Audio | *.mp3 *.wav *.ogg *.m4a *.flac"],
+        "beatmap_path": ["--file-filter=Beatmaps | *.osu"],
+        "background_image": ["--file-filter=Images | *.jpg *.jpeg *.png *.bmp *.gif *.webp"],
+        "output_path": ["--directory"],
+        "lora_path": ["--directory"],
+    }.get(request.form.get("target"))
+    if options is None:
+        return jsonify(message="Unknown path field."), 400
+    if "--directory" not in options:
+        options.append("--file-filter=All files | *")
+    try:
+        result = subprocess.run(
+            [picker, "--file-selection", "--title=Mapperatorinator", *options],
+            stdout=subprocess.PIPE, text=True,
+        )
+    except OSError:
+        app.logger.exception("Could not start the desktop file picker")
+        return jsonify(message="Could not start the file picker. Enter the path manually."), 503
+    if result.returncode == 1:
+        return jsonify(path=None)
+    if result.returncode:
+        return jsonify(message="File picker failed. Enter the path manually."), 503
+    return jsonify(path=result.stdout.removesuffix("\n"))
 
 
 @app.route('/check_bf16_support', methods=['GET'])

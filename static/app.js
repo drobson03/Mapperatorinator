@@ -330,7 +330,10 @@ $(document).ready(function() {
                 try {
                     let path;
 
-                    if (browseType === 'folder') {
+                    if (window.APP_BOOTSTRAP?.localPicker) {
+                        const result = await $.post('/browse_path', { target: targetId });
+                        path = result.path;
+                    } else if (browseType === 'folder') {
                         path = await window.pywebview.api.browse_folder();
                     } else if (browseType === 'image') {
                         path = await window.pywebview.api.browse_image();
@@ -369,7 +372,7 @@ $(document).ready(function() {
                     }
                 } catch (error) {
                     console.error(`Error browsing for ${browseType}:`, error);
-                    alert(I18nUtils.message('error', 'browse_failed', 'Could not browse. Ensure the backend API is running.'));
+                    alert(error.responseJSON?.message || I18nUtils.message('error', 'browse_failed', 'Could not browse. Ensure the backend API is running.'));
                 }
             });
         }

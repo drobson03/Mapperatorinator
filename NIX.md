@@ -11,8 +11,8 @@ nix run . -- mai-mod --help     # MaiMod options
 nix develop                     # Same Python environment plus uv
 ```
 
-In browser mode, open the printed loopback URL and enter file paths manually.
-Native file dialogs require the embedded window. Press Ctrl+C to stop the server.
+In browser mode, open the printed loopback URL. Browse opens a file dialog
+on the machine running Mapperatorinator. Press Ctrl+C to stop the server.
 
 Run `nix run . -- cuda-check` to identify the GPU and test a CUDA matrix
 multiplication. The host must provide a compatible NVIDIA driver. The flake
