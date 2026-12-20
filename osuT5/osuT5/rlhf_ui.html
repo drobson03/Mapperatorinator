@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mapperatorinator RLHF — A/B Beatmap Rater</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a23;
+    --border: #262b38;
+    --text: #e6e9f2;
+    --muted: #8b93a7;
+    --accent-a: #3b82f6;
+    --accent-b: #f43f5e;
+    --accent-ok: #10b981;
+    --accent-warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  header h1 {
+    font-size: 16px;
+    margin: 0;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+  }
+  .stats {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .stats strong { color: var(--text); }
+  .progress-wrap {
+    width: 160px;
+    height: 8px;
+    background: #232736;
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .progress-bar {
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent-a), var(--accent-ok));
+    width: 0%;
+    transition: width 0.2s ease;
+  }
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 18px 20px 28px;
+    gap: 14px;
+    max-width: 1120px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  .meta-bar {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 16px;
+    font-size: 13px;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #222738;
+    color: var(--text);
+    font-weight: 600;
+    font-size: 12px;
+    margin-right: 6px;
+  }
+  .mode-tabs {
+    display: flex;
+    gap: 8px;
+    width: 100%;
+    justify-content: center;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  button {
+    background: #222738;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, transform 0.05s;
+  }
+  button:hover { background: #2c3348; }
+  button:active { transform: translateY(1px); }
+  button.active-a {
+    background: rgba(59, 130, 246, 0.22);
+    border-color: var(--accent-a);
+    color: #93c5fd;
+  }
+  button.active-b {
+    background: rgba(244, 63, 94, 0.22);
+    border-color: var(--accent-b);
+    color: #fda4af;
+  }
+  button.active-ref {
+    background: rgba(16, 185, 129, 0.2);
+    border-color: var(--accent-ok);
+    color: #6ee7b7;
+  }
+  .stage-wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .canvas-frame {
+    position: relative;
+    background: #090b10;
+    border: 2px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+    width: 100%;
+    max-width: 780px;
+    aspect-ratio: 4 / 3;
+  }
+  .canvas-frame.cand-a { border-color: rgba(59, 130, 246, 0.65); }
+  .canvas-frame.cand-b { border-color: rgba(244, 63, 94, 0.65); }
+  .canvas-frame.cand-ref { border-color: rgba(16, 185, 129, 0.65); }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .stage-label {
+    position: absolute;
+    top: 10px;
+    left: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 700;
+    background: rgba(15, 17, 23, 0.8);
+    border: 1px solid var(--border);
+    pointer-events: none;
+  }
+  .stage-counts {
+    position: absolute;
+    top: 10px;
+    right: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    background: rgba(15, 17, 23, 0.8);
+    border: 1px solid var(--border);
+    pointer-events: none;
+  }
+  .timeline-wrap {
+    width: 100%;
+    max-width: 780px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  input[type="range"] {
+    flex: 1;
+    accent-color: var(--accent-a);
+  }
+  .controls {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+  }
+  .vote-row {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    justify-content: center;
+    width: 100%;
+    max-width: 780px;
+    margin-top: 4px;
+  }
+  .vote-btn {
+    flex: 1;
+    min-width: 150px;
+    padding: 12px 18px;
+    font-size: 14px;
+  }
+  .vote-a {
+    background: rgba(59, 130, 246, 0.16);
+    border-color: var(--accent-a);
+    color: #bfdbfe;
+  }
+  .vote-a:hover { background: rgba(59, 130, 246, 0.3); }
+  .vote-b {
+    background: rgba(244, 63, 94, 0.16);
+    border-color: var(--accent-b);
+    color: #fecdd3;
+  }
+  .vote-b:hover { background: rgba(244, 63, 94, 0.3); }
+  .vote-tie {
+    flex: 0.6;
+    min-width: 110px;
+  }
+  .shortcuts {
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+    line-height: 1.7;
+  }
+  kbd {
+    background: #232736;
+    border: 1px solid #353c52;
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 11px;
+    color: var(--text);
+  }
+  .done-box {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 36px 28px;
+    text-align: center;
+    max-width: 560px;
+    margin-top: 40px;
+  }
+  .done-box h2 { margin-top: 0; color: var(--accent-ok); }
+  .hidden { display: none !important; }
+  label.toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mapperatorinator RLHF — Blind A/B Rater</h1>
+  <div class="stats">
+    <span>Rated: <strong id="stat-rated">0</strong> / <strong id="stat-total">0</strong></span>
+    <span>DPO pairs: <strong id="stat-dpo">0</strong></span>
+    <div class="progress-wrap"><div class="progress-bar" id="progress-bar"></div></div>
+  </div>
+</header>
+
+<main>
+  <div id="done-box" class="done-box hidden">
+    <h2>All pairs rated!</h2>
+    <p id="done-summary"></p>
+    <p style="color: var(--muted); font-size: 13px;">You can close this tab and run <code>rlhf train</code> to fine-tune with DPO.</p>
+    <button onclick="undoLast()">Undo last rating</button>
+  </div>
+
+  <div id="rater-root" class="stage-wrap">
+    <div class="meta-bar">
+      <div>
+        <span class="badge" id="pair-id">Pair #—</span>
+        <span class="badge" id="pair-diff">—★</span>
+        <span id="pair-info" style="color: var(--muted);">Loading…</span>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <label class="toggle"><input type="checkbox" id="chk-hitsound" checked> Hitsounds (<kbd>H</kbd>)</label>
+        <label class="toggle"><input type="checkbox" id="chk-loop" checked> Loop</label>
+        <button id="btn-speed" onclick="toggleSpeed()">1.00×</button>
+      </div>
+    </div>
+
+    <div class="mode-tabs">
+      <button id="tab-a" class="active-a" onclick="selectCandidate('A', true)">Candidate A</button>
+      <button id="tab-b" onclick="selectCandidate('B', true)">Candidate B</button>
+      <button id="tab-ref" onclick="selectCandidate('REF', true)" title="Human reference segment (for comparison)">Human Ref (optional)</button>
+    </div>
+
+    <div id="canvas-frame" class="canvas-frame cand-a">
+      <canvas id="stage" width="640" height="480"></canvas>
+      <div class="stage-label" id="stage-label">Candidate A</div>
+      <div class="stage-counts" id="stage-counts">0 objects</div>
+    </div>
+
+    <div class="timeline-wrap">
+      <span id="time-cur">0.00s</span>
+      <input type="range" id="scrubber" min="0" max="1000" value="0" step="1">
+      <span id="time-end">0.00s</span>
+    </div>
+
+    <div class="controls">
+      <button id="btn-play" onclick="togglePlay()">Play (<kbd>Space</kbd>)</button>
+      <button onclick="replayCurrent()">Replay (<kbd>R</kbd>)</button>
+      <button onclick="switchAB()">Switch A↔B (<kbd>Tab</kbd>)</button>
+      <button onclick="undoLast()">Undo (<kbd>Z</kbd>)</button>
+    </div>
+
+    <div class="vote-row">
+      <button class="vote-btn vote-a" onclick="submitVote('A')">Prefer A (<kbd>1</kbd> / <kbd>A</kbd>)</button>
+      <button class="vote-btn vote-tie" onclick="submitVote('tie')">Tie (<kbd>T</kbd>)</button>
+      <button class="vote-btn vote-tie" onclick="submitVote('skip')">Skip (<kbd>S</kbd>)</button>
+      <button class="vote-btn vote-b" onclick="submitVote('B')">Prefer B (<kbd>2</kbd> / <kbd>B</kbd>)</button>
+    </div>
+
+    <div class="shortcuts">
+      Watch & listen to both <strong>Candidate A</strong> and <strong>Candidate B</strong> on rhythm, cursor flow, jump comfort, and slider quality.<br>
+      <kbd>Space</kbd> Play/Pause · <kbd>Tab</kbd> Switch A↔B · <kbd>R</kbd> Replay · <kbd>1</kbd>/<kbd>A</kbd> Prefer A · <kbd>2</kbd>/<kbd>B</kbd> Prefer B · <kbd>T</kbd> Tie · <kbd>S</kbd> Skip · <kbd>Z</kbd> Undo · <kbd>H</kbd> Hitsounds
+    </div>
+  </div>
+</main>
+
+<audio id="audio" preload="auto"></audio>
+
+<script>
+const COMBO_COLORS = [
+  "#38bdf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#fb7185"
+];
+
+let state = {
+  pair: null,
+  active: "A",
+  speed: 1.0,
+  audioCtx: null,
+  firedHits: new Set(),
+  lastAudioMs: -1e9,
+  rafId: null,
+};
+
+const audioEl = document.getElementById("audio");
+const canvas = document.getElementById("stage");
+const ctx = canvas.getContext("2d");
+const scrubber = document.getElementById("scrubber");
+
+function ensureAudioCtx() {
+  if (!state.audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) state.audioCtx = new AC();
+  }
+  if (state.audioCtx && state.audioCtx.state === "suspended") {
+    state.audioCtx.resume();
+  }
+}
+
+function playTick(isSlider) {
+  if (!document.getElementById("chk-hitsound").checked) return;
+  if (!state.audioCtx) return;
+  const now = state.audioCtx.currentTime;
+  const osc = state.audioCtx.createOscillator();
+  const gain = state.audioCtx.createGain();
+  osc.type = isSlider ? "triangle" : "sine";
+  osc.frequency.setValueAtTime(isSlider ? 520 : 880, now);
+  osc.frequency.exponentialRampToValueAtTime(160, now + 0.045);
+  gain.gain.setValueAtTime(0.16, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+  osc.connect(gain);
+  gain.connect(state.audioCtx.destination);
+  osc.start(now);
+  osc.stop(now + 0.055);
+}
+
+function getActiveObjects() {
+  if (!state.pair) return [];
+  if (state.active === "A") return state.pair.objects_a;
+  if (state.active === "B") return state.pair.objects_b;
+  return state.pair.objects_ref || [];
+}
+
+function currentSongMs() {
+  if (!state.pair) return 0;
+  return state.pair.audio_start_ms + audioEl.currentTime * 1000.0;
+}
+
+function updateStats(stats) {
+  document.getElementById("stat-rated").textContent = stats.rated;
+  document.getElementById("stat-total").textContent = stats.total;
+  document.getElementById("stat-dpo").textContent = stats.dpo_pairs;
+  const pct = stats.total > 0 ? (100 * stats.rated / stats.total) : 0;
+  document.getElementById("progress-bar").style.width = `${pct.toFixed(1)}%`;
+}
+
+async function loadNext() {
+  audioEl.pause();
+  const resp = await fetch("/api/next");
+  const data = await resp.json();
+  updateStats(data.stats);
+  if (!data.pair) {
+    document.getElementById("rater-root").classList.add("hidden");
+    document.getElementById("done-box").classList.remove("hidden");
+    document.getElementById("done-summary").textContent =
+      `Rated ${data.stats.rated} / ${data.stats.total} pairs (${data.stats.dpo_pairs} usable A/B preference pairs for DPO).`;
+    state.pair = null;
+    return;
+  }
+  document.getElementById("done-box").classList.add("hidden");
+  document.getElementById("rater-root").classList.remove("hidden");
+  state.pair = data.pair;
+  state.firedHits.clear();
+  state.lastAudioMs = -1e9;
+
+  document.getElementById("pair-id").textContent = `Pair ${data.pair.id}`;
+  document.getElementById("pair-diff").textContent = `${Number(data.pair.difficulty || 0).toFixed(2)}★`;
+  const durSec = (data.pair.audio_duration_ms / 1000).toFixed(1);
+  document.getElementById("pair-info").textContent =
+    `Window ${durSec}s · ${data.pair.objects_a.length} vs ${data.pair.objects_b.length} objects`;
+
+  audioEl.src = `/audio/${encodeURIComponent(data.pair.id)}.wav`;
+  audioEl.playbackRate = state.speed;
+  audioEl.currentTime = 0;
+  scrubber.max = Math.max(100, Math.round(data.pair.audio_duration_ms));
+  scrubber.value = 0;
+  document.getElementById("time-end").textContent = `${(data.pair.audio_duration_ms / 1000).toFixed(2)}s`;
+  document.getElementById("tab-ref").classList.toggle("hidden", !(data.pair.objects_ref && data.pair.objects_ref.length));
+
+  selectCandidate("A", false);
+}
+
+function selectCandidate(which, autoplay) {
+  state.active = which;
+  state.firedHits.clear();
+  state.lastAudioMs = -1e9;
+
+  const frame = document.getElementById("canvas-frame");
+  frame.classList.remove("cand-a", "cand-b", "cand-ref");
+  document.getElementById("tab-a").classList.remove("active-a");
+  document.getElementById("tab-b").classList.remove("active-b");
+  document.getElementById("tab-ref").classList.remove("active-ref");
+
+  const objs = getActiveObjects();
+  const circles = objs.filter(o => o.kind === "circle").length;
+  const sliders = objs.filter(o => o.kind === "slider").length;
+  document.getElementById("stage-counts").textContent = `${circles} circles · ${sliders} sliders`;
+
+  if (which === "A") {
+    frame.classList.add("cand-a");
+    document.getElementById("tab-a").classList.add("active-a");
+    document.getElementById("stage-label").textContent = "Candidate A";
+  } else if (which === "B") {
+    frame.classList.add("cand-b");
+    document.getElementById("tab-b").classList.add("active-b");
+    document.getElementById("stage-label").textContent = "Candidate B";
+  } else {
+    frame.classList.add("cand-ref");
+    document.getElementById("tab-ref").classList.add("active-ref");
+    document.getElementById("stage-label").textContent = "Human Reference";
+  }
+  if (autoplay && state.pair) {
+    replayCurrent();
+  }
+}
+
+function togglePlay() {
+  if (!state.pair) return;
+  ensureAudioCtx();
+  if (audioEl.paused) {
+    audioEl.playbackRate = state.speed;
+    audioEl.play().catch(() => {});
+  } else {
+    audioEl.pause();
+  }
+}
+
+function replayCurrent() {
+  if (!state.pair) return;
+  ensureAudioCtx();
+  state.firedHits.clear();
+  state.lastAudioMs = -1e9;
+  audioEl.currentTime = 0;
+  audioEl.playbackRate = state.speed;
+  audioEl.play().catch(() => {});
+}
+
+function switchAB() {
+  selectCandidate(state.active === "A" ? "B" : "A", true);
+}
+
+function toggleSpeed() {
+  state.speed = state.speed === 1.0 ? 0.75 : 1.0;
+  audioEl.playbackRate = state.speed;
+  document.getElementById("btn-speed").textContent = `${state.speed.toFixed(2)}×`;
+}
+
+async function submitVote(choice) {
+  if (!state.pair) return;
+  audioEl.pause();
+  await fetch("/api/rate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: state.pair.id, choice }),
+  });
+  await loadNext();
+}
+
+async function undoLast() {
+  audioEl.pause();
+  await fetch("/api/undo", { method: "POST" });
+  await loadNext();
+}
+
+audioEl.addEventListener("ended", () => {
+  if (document.getElementById("chk-loop").checked && state.pair) {
+    replayCurrent();
+  }
+});
+
+scrubber.addEventListener("input", () => {
+  if (!state.pair) return;
+  audioEl.currentTime = Number(scrubber.value) / 1000.0;
+  state.firedHits.clear();
+  state.lastAudioMs = currentSongMs();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  const k = e.key.toLowerCase();
+  if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+  else if (e.key === "Tab") { e.preventDefault(); switchAB(); }
+  else if (k === "r") { e.preventDefault(); replayCurrent(); }
+  else if (k === "1" || k === "a") { e.preventDefault(); submitVote("A"); }
+  else if (k === "2" || k === "b") { e.preventDefault(); submitVote("B"); }
+  else if (k === "t" || k === "3") { e.preventDefault(); submitVote("tie"); }
+  else if (k === "s") { e.preventDefault(); submitVote("skip"); }
+  else if (k === "z" || e.key === "Backspace") { e.preventDefault(); undoLast(); }
+  else if (k === "h") {
+    e.preventDefault();
+    const c = document.getElementById("chk-hitsound");
+    c.checked = !c.checked;
+  }
+});
+
+// Coordinate mapping: 512x384 osu! playfield centered inside 640x480 canvas
+const PAD_X = 64, PAD_Y = 48;
+function toCanvasX(x) { return PAD_X + x; }
+function toCanvasY(y) { return PAD_Y + y; }
+
+function sliderBallPos(obj, t) {
+  const curve = obj.curve;
+  if (!curve || curve.length < 2) return [obj.x, obj.y];
+  const dur = Math.max(1, obj.end_ms - obj.ms);
+  const slides = Math.max(1, obj.slides || 1);
+  const raw = Math.min(1, Math.max(0, (t - obj.ms) / dur)) * slides;
+  const spanIdx = Math.min(slides - 1, Math.floor(raw));
+  let p = raw - spanIdx;
+  if (spanIdx % 2 === 1) p = 1 - p;
+  const f = p * (curve.length - 1);
+  const i = Math.min(curve.length - 2, Math.floor(f));
+  const frac = f - i;
+  return [
+    curve[i][0] + (curve[i + 1][0] - curve[i][0]) * frac,
+    curve[i][1] + (curve[i + 1][1] - curve[i][1]) * frac,
+  ];
+}
+
+function cursorPosition(objs, t) {
+  if (!objs.length) return [256, 192];
+  for (let i = 0; i < objs.length; i++) {
+    const o = objs[i];
+    if (o.kind === "slider" && t >= o.ms && t <= o.end_ms) {
+      return sliderBallPos(o, t);
+    }
+    if (t <= o.ms) {
+      if (i === 0) return [o.x, o.y];
+      const prev = objs[i - 1];
+      const pEnd = prev.kind === "slider" ? sliderBallPos(prev, prev.end_ms) : [prev.x, prev.y];
+      const span = Math.max(1, o.ms - prev.end_ms);
+      const u = Math.min(1, Math.max(0, (t - prev.end_ms) / span));
+      return [pEnd[0] + (o.x - pEnd[0]) * u, pEnd[1] + (o.y - pEnd[1]) * u];
+    }
+  }
+  const last = objs[objs.length - 1];
+  return last.kind === "slider" ? sliderBallPos(last, last.end_ms) : [last.x, last.y];
+}
+
+function draw() {
+  state.rafId = requestAnimationFrame(draw);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Playfield border + subtle grid
+  ctx.fillStyle = "#0b0e15";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = "#1b2030";
+  ctx.lineWidth = 1;
+  for (let gx = 0; gx <= 512; gx += 64) {
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(gx), toCanvasY(0));
+    ctx.lineTo(toCanvasX(gx), toCanvasY(384));
+    ctx.stroke();
+  }
+  for (let gy = 0; gy <= 384; gy += 64) {
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(0), toCanvasY(gy));
+    ctx.lineTo(toCanvasX(512), toCanvasY(gy));
+    ctx.stroke();
+  }
+  ctx.strokeStyle = "#2d3548";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(PAD_X, PAD_Y, 512, 384);
+
+  if (!state.pair) return;
+
+  const t = currentSongMs();
+  const relMs = audioEl.currentTime * 1000.0;
+  if (!audioEl.paused) {
+    scrubber.value = Math.round(relMs);
+  }
+  document.getElementById("time-cur").textContent = `${(relMs / 1000).toFixed(2)}s`;
+  document.getElementById("btn-play").innerHTML = audioEl.paused
+    ? 'Play (<kbd>Space</kbd>)' : 'Pause (<kbd>Space</kbd>)';
+
+  const objs = getActiveObjects();
+  const diff = Number(state.pair.difficulty || 5.0);
+  const preempt = Math.max(480, Math.min(900, 960 - diff * 55));
+  const fadeIn = preempt * 0.6;
+  const radius = Math.max(24, Math.min(36, 36 - diff * 1.1));
+
+  // Trigger hitsounds when crossing obj.ms while playing
+  if (!audioEl.paused && t >= state.lastAudioMs) {
+    for (let i = 0; i < objs.length; i++) {
+      const o = objs[i];
+      if (!state.firedHits.has(i) && o.ms >= state.lastAudioMs - 5 && o.ms <= t + 12) {
+        state.firedHits.add(i);
+        playTick(o.kind === "slider");
+      }
+    }
+  }
+  state.lastAudioMs = t;
+
+  // Assign combo colors & numbers
+  let comboIdx = 0;
+  let comboNum = 0;
+  const styled = objs.map((o, i) => {
+    if (i === 0 || o.new_combo) {
+      comboIdx = (comboIdx + (i === 0 ? 0 : 1)) % COMBO_COLORS.length;
+      comboNum = 1;
+    } else {
+      comboNum += 1;
+    }
+    return { ...o, color: COMBO_COLORS[comboIdx], num: comboNum };
+  });
+
+  // Draw follow points between adjacent visible objects
+  for (let i = 0; i < styled.length - 1; i++) {
+    const a = styled[i], b = styled[i + 1];
+    if (b.new_combo) continue;
+    const dt = b.ms - t;
+    if (dt < -100 || dt > preempt) continue;
+    const pA = a.kind === "slider" ? sliderBallPos(a, a.end_ms) : [a.x, a.y];
+    const alpha = Math.max(0, Math.min(0.45, (1 - Math.abs(dt) / preempt) * 0.5));
+    ctx.save();
+    ctx.strokeStyle = `rgba(226, 232, 240, ${alpha.toFixed(3)})`;
+    ctx.setLineDash([4, 8]);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(pA[0]), toCanvasY(pA[1]));
+    ctx.lineTo(toCanvasX(b.x), toCanvasY(b.y));
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Draw hit objects back-to-front so earlier objects sit on top
+  for (let i = styled.length - 1; i >= 0; i--) {
+    const o = styled[i];
+    const timeUntil = o.ms - t;
+    const timeAfterEnd = t - o.end_ms;
+    if (timeUntil > preempt || timeAfterEnd > 220) continue;
+
+    let alpha = 1.0;
+    if (timeUntil > preempt - fadeIn) {
+      alpha = Math.max(0, (preempt - timeUntil) / fadeIn);
+    } else if (timeAfterEnd > 0) {
+      alpha = Math.max(0, 1 - timeAfterEnd / 220);
+    }
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    if (o.kind === "spinner") {
+      const progress = Math.max(0, Math.min(1, (t - o.ms) / Math.max(1, o.end_ms - o.ms)));
+      const r = 140 * (1 - 0.7 * progress);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(toCanvasX(256), toCanvasY(192), r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      continue;
+    }
+
+    if (o.kind === "slider" && o.curve && o.curve.length >= 2) {
+      // Slider border
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(toCanvasX(o.curve[0][0]), toCanvasY(o.curve[0][1]));
+      for (let k = 1; k < o.curve.length; k++) {
+        ctx.lineTo(toCanvasX(o.curve[k][0]), toCanvasY(o.curve[k][1]));
+      }
+      ctx.strokeStyle = "rgba(255,255,255,0.85)";
+      ctx.lineWidth = radius * 2;
+      ctx.stroke();
+
+      // Slider inner track
+      ctx.strokeStyle = "rgba(18,22,34,0.82)";
+      ctx.lineWidth = radius * 1.75;
+      ctx.stroke();
+
+      // Subtle tint
+      ctx.strokeStyle = o.color;
+      ctx.globalAlpha = alpha * 0.25;
+      ctx.lineWidth = radius * 1.75;
+      ctx.stroke();
+      ctx.globalAlpha = alpha;
+
+      // Repeat badge if slides > 1
+      if ((o.slides || 1) > 1) {
+        const tail = o.curve[o.curve.length - 1];
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 14px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`↺${o.slides}`, toCanvasX(tail[0]), toCanvasY(tail[1]));
+      }
+    }
+
+    // Circle / Slider head
+    const cx = toCanvasX(o.x), cy = toCanvasY(o.y);
+    const popScale = (t >= o.ms && o.kind === "circle") ? (1 + 0.25 * Math.min(1, (t - o.ms) / 180)) : 1.0;
+    const drawHead = (o.kind === "circle") || (t <= o.ms + 100);
+    if (drawHead) {
+      const hr = radius * popScale;
+      ctx.beginPath();
+      ctx.arc(cx, cy, hr, 0, Math.PI * 2);
+      ctx.fillStyle = o.color;
+      ctx.fill();
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = "#ffffff";
+      ctx.stroke();
+
+      ctx.fillStyle = "#0b0e15";
+      ctx.font = `bold ${Math.round(radius * 0.72)}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(o.num), cx, cy + 1);
+    }
+
+    // Approach circle
+    if (timeUntil > 0) {
+      const arRadius = radius * (1 + 2.4 * (timeUntil / preempt));
+      ctx.beginPath();
+      ctx.arc(cx, cy, arRadius, 0, Math.PI * 2);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = o.color;
+      ctx.stroke();
+    }
+
+    // Active slider ball + follow ring
+    if (o.kind === "slider" && t >= o.ms && t <= o.end_ms) {
+      const [bx, by] = sliderBallPos(o, t);
+      ctx.beginPath();
+      ctx.arc(toCanvasX(bx), toCanvasY(by), radius * 1.45, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(255,255,255,0.5)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(toCanvasX(bx), toCanvasY(by), radius * 0.88, 0, Math.PI * 2);
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+      ctx.strokeStyle = o.color;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Draw cursor trail + auto-cursor
+  if (styled.length) {
+    for (let k = 8; k >= 1; k--) {
+      const [tx, ty] = cursorPosition(styled, t - k * 16);
+      ctx.beginPath();
+      ctx.arc(toCanvasX(tx), toCanvasY(ty), 9 - k * 0.7, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(250, 204, 21, ${(0.35 * (1 - k / 9)).toFixed(3)})`;
+      ctx.fill();
+    }
+    const [mx, my] = cursorPosition(styled, t);
+    ctx.beginPath();
+    ctx.arc(toCanvasX(mx), toCanvasY(my), 11, 0, Math.PI * 2);
+    ctx.fillStyle = "#fde047";
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = "#ffffff";
+    ctx.stroke();
+  }
+}
+
+loadNext();
+draw();
+</script>
+</body>
+</html>

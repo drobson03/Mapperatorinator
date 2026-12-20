@@ -101,6 +101,7 @@
           fi
           case "''${1:-}" in
             grpo) shift; exec python "$root/app/osuT5/train_grpo.py" "$@" ;;
+            rlhf) shift; exec python "$root/app/osuT5/rlhf.py" "$@" ;;
             cli) shift; script=inference.py ;;
             mai-mod) shift; script=mai_mod.py ;;
             *) script=web-ui.py ;;
@@ -146,7 +147,7 @@
         app = QApplication([])
         page = QWebEnginePage()
         PY
-        (cd osuT5 && PYTHONPATH=${muscriptor} HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m unittest test_auxiliary test_grpo)
+        (cd osuT5 && PYTHONPATH=${muscriptor} HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m unittest test_auxiliary test_grpo test_dpo)
         touch "$out"
       '';
     };

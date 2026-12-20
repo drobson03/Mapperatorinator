@@ -1,0 +1,205 @@
+"""Offline CPU tests for RLHF playfield decoding, DPO training, and the blind A/B rater API."""
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from urllib.request import Request, urlopen
+import wave
+
+import torch
+
+from osuT5.dpo import (
+    decode_playfield,
+    dpo_loss,
+    dpo_step,
+    sample_candidates,
+    sequence_logp,
+    write_wav_segment,
+)
+from osuT5.event import ContextType, Event, EventType as E
+from osuT5.grpo import build_optimizer
+from rlhf import load_active_ratings, make_rater_handler
+from test_grpo import tiny_base
+from train_grpo import config, load_or_init_model
+
+
+class RichTokens:
+    pad_id, eos_id = 0, 2
+    context_sos = {ContextType.MAP: 3}
+    context_eos = {ContextType.MAP: 4}
+
+    def decode(self, token):
+        table = {
+            5: Event(E.TIME_SHIFT, 10),         # 100 ms
+            6: Event(E.POS, 8 + 33 * 8),        # (0, 0) + refine
+            7: Event(E.POS_REFINE, 17),
+            8: Event(E.CIRCLE),
+            9: Event(E.NEW_COMBO),
+            10: Event(E.TIME_SHIFT, 30),        # 300 ms
+            11: Event(E.SLIDER_HEAD),
+            12: Event(E.POS, 12 + 33 * 10),
+            13: Event(E.BEZIER_ANCHOR),
+            14: Event(E.POS, 16 + 33 * 12),
+            15: Event(E.TIME_SHIFT, 50),        # 500 ms (span = 200 ms)
+            16: Event(E.LAST_ANCHOR),
+            17: Event(E.TIME_SHIFT, 70),        # 700 ms (total = 400 ms -> 2 slides)
+            18: Event(E.SLIDER_END),
+            19: Event(E.TIME_SHIFT, 90),        # 900 ms
+            20: Event(E.SPINNER),
+            21: Event(E.TIME_SHIFT, 140),       # 1400 ms
+            22: Event(E.SPINNER_END),
+        }
+        if token not in table:
+            raise ValueError(f"Unknown token: {token}")
+        return table[token]
+
+
+class DpoTests(unittest.TestCase):
+    def test_decode_playfield_and_wav(self):
+        args = config(Path("."), 1, "cpu")
+        tok = RichTokens()
+        seq = [
+            9, 5, 6, 7, 8,                 # NC circle at 100 ms
+            10, 6, 7, 11,                  # slider head at 300 ms
+            12, 13,                        # bezier anchor
+            15, 14, 16,                    # last anchor at 500 ms
+            17, 14, 18,                    # slider end at 700 ms (2 slides)
+            19, 20, 21, 22,                # spinner 900..1400 ms
+        ]
+        objects, errors = decode_playfield(seq, tok, args.data)
+        self.assertEqual(errors, 0)
+        self.assertEqual([o["kind"] for o in objects], ["circle", "slider", "spinner"])
+        self.assertTrue(objects[0]["new_combo"])
+        self.assertEqual(objects[0]["ms"], 100)
+        self.assertEqual(objects[1]["ms"], 300)
+        self.assertEqual(objects[1]["end_ms"], 700)
+        self.assertEqual(objects[1]["slides"], 2)
+        self.assertGreaterEqual(len(objects[1]["curve"]), 20)
+        self.assertEqual(objects[2]["ms"], 900)
+        self.assertEqual(objects[2]["end_ms"], 1400)
+
+        with TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "clip.wav"
+            audio = torch.sin(torch.linspace(0, 20, 16000)) * 1.5
+            start_ms, dur_ms = write_wav_segment(wav_path, audio, sample_rate=16000, start_ms=250, end_ms=750)
+            self.assertAlmostEqual(start_ms, 250.0, places=1)
+            self.assertAlmostEqual(dur_ms, 500.0, places=1)
+            with wave.open(str(wav_path), "rb") as handle:
+                self.assertEqual(handle.getnchannels(), 1)
+                self.assertEqual(handle.getframerate(), 16000)
+                self.assertEqual(handle.getnframes(), 8000)
+
+    def test_dpo_loss_and_step(self):
+        torch.manual_seed(23)
+        loss_good, acc_good, margin_good, _, _ = dpo_loss(
+            torch.tensor(-1.0), torch.tensor(-2.0),
+            torch.tensor(-1.5), torch.tensor(-1.5),
+            beta=2.0, label_smoothing=0.05,
+        )
+        self.assertEqual(acc_good.item(), 1.0)
+        self.assertGreater(margin_good.item(), 0.0)
+        self.assertGreater(loss_good.item(), 0.0)
+
+        args = config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(
+            base, args, names=["parakeet", "muscriptor"], decoder_only=True, device="cpu"
+        )
+        with torch.no_grad():
+            model.audio_fusion.gates["parakeet"].fill_(0.05)
+            model.audio_fusion.gates["muscriptor"].fill_(0.05)
+            encoded = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+        cond = {
+            "encoder_outputs": encoded,
+            "aux_features": {
+                "parakeet": torch.randn(1, 3, 1024),
+                "muscriptor": torch.randn(1, 3, 768),
+            },
+        }
+        prefix = torch.tensor([[1, 3]])
+        chosen = torch.tensor([5, 6, 7, 8])
+        rejected = torch.tensor([6, 5, 8, 7])
+        with torch.no_grad():
+            _, ref_w = sequence_logp(model, prefix, cond, chosen, 0)
+            _, ref_l = sequence_logp(model, prefix, cond, rejected, 0)
+            draws = sample_candidates(model, prefix, cond, RichTokens(), 2, 4, temperature=1.0, top_p=0.9)
+        self.assertEqual(len(draws), 2)
+
+        optimizer = build_optimizer(model, lr=1e-2, proj_lr=1e-2, gate_lr=5e-2)
+        pair = {
+            "prefix": prefix,
+            "conditions": cond,
+            "chosen": chosen,
+            "rejected": rejected,
+            "ref_chosen_logp": ref_w.item(),
+            "ref_rejected_logp": ref_l.item(),
+        }
+        m1 = dpo_step(model, optimizer, [pair], 0, beta=2.0, label_smoothing=0.05)
+        m2 = dpo_step(model, optimizer, [pair], 0, beta=2.0, label_smoothing=0.05)
+        self.assertGreater(m1.lora_grad_norm, 0.0)
+        self.assertGreater(m1.proj_grad_norm, 0.0)
+        self.assertGreater(m1.gate_grad_norm, 0.0)
+        self.assertGreater(m2.margin, m1.margin)
+        self.assertLess(m2.loss, m1.loss)
+
+    def test_rater_server_blind_swap_and_undo(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_wav_segment(root / "audio" / "0001.wav", torch.zeros(1600), sample_rate=16000)
+            pair = {
+                "id": "0001",
+                "swapped": True,
+                "difficulty": 5.5,
+                "audio_start_ms": 0.0,
+                "audio_duration_ms": 100.0,
+                "objects_a": [{"kind": "circle", "ms": 50, "end_ms": 50, "x": 100, "y": 100, "new_combo": True}],
+                "objects_b": [{"kind": "circle", "ms": 50, "end_ms": 50, "x": 400, "y": 200, "new_combo": True}],
+                "objects_ref": [],
+            }
+            (root / "pairs.jsonl").write_text(json.dumps(pair) + "\n", encoding="utf-8")
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_rater_handler(root))
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                with urlopen(f"{base_url}/api/next") as resp:
+                    nxt = json.loads(resp.read().decode("utf-8"))
+                # Because swapped=True, UI Candidate A must correspond to canonical objects_b (x=400).
+                self.assertEqual(nxt["pair"]["objects_a"][0]["x"], 400)
+                self.assertEqual(nxt["stats"]["total"], 1)
+
+                req = Request(
+                    f"{base_url}/api/rate",
+                    data=json.dumps({"id": "0001", "choice": "A"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req) as resp:
+                    voted = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(voted["ok"])
+                self.assertEqual(voted["stats"]["dpo_pairs"], 1)
+
+                active, _ = load_active_ratings(root)
+                self.assertEqual(len(active), 1)
+                self.assertEqual(active[0]["winner"], "b")  # UI "A" with swapped=True -> canonical "b"
+
+                # Undo restores pair 0001 to unrated.
+                undo_req = Request(f"{base_url}/api/undo", data=b"{}", method="POST")
+                with urlopen(undo_req) as resp:
+                    undone = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(undone["stats"]["rated"], 0)
+                with urlopen(f"{base_url}/api/next") as resp:
+                    again = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(again["pair"]["id"], "0001")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

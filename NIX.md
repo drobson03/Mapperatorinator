@@ -103,6 +103,20 @@ before RL, pass `--sft-steps N` (with `--sft-accum`, `--sft-target fusion|all`,
 and `--sft-optim adamw|muon`). Set `--steps 0` with `--sft-steps N` to run
 supervised warm-up alone and inspect held-out NLL before launching GRPO.
 
+### Human-in-the-loop RLHF (Blind A/B Rater + DPO)
+
+Generate candidate A/B pairs with synced audio clips from an SFT-warmed adapter,
+rate them in a local browser playfield previewer (animated hit circles, sliders,
+approach circles, cursor trail, and optional hitsound ticks), and fine-tune with
+Direct Preference Optimization (DPO):
+
+```sh
+nix run . -- rlhf generate --lazer "$HOME/.local/share/osu" "$HOME/rlhf-pairs" \
+  --resume "$HOME/sft-both" --cache "$HOME/features" --count 60
+nix run . -- rlhf rate "$HOME/rlhf-pairs" --open
+nix run . -- rlhf train "$HOME/rlhf-pairs" "$HOME/v32-dpo" --cache "$HOME/features"
+```
+
 Use `--save-every N` to write periodic checkpoints (`grpo_state.pt` alongside
 the adapter) and `--resume <dir>` to continue training from an existing adapter
 or checkpoint (pass the same output directory to continue in-place). Existing
