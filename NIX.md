@@ -38,6 +38,29 @@ development shell and rebuild with `nix build`. When updating
 Slider is pinned to the upstream author's fork. QtPy and PyQtWebEngine select
 the Qt 5 backend for pywebview.
 
+## Training from osu!lazer
+
+Close lazer first. Point `--lazer` at the directory containing `client.realm` and
+`files/`. Replace the example path if you moved your library or use Flatpak.
+
+```sh
+nix run . -- grpo --lazer "$HOME/.local/share/osu" --index-only
+nix run . -- grpo --lazer "$HOME/.local/share/osu" "$HOME/v32-lazer" --tracks 10 --steps 10
+```
+
+The first command refreshes the index and prints counts without loading model
+weights. The second reuses it or builds it if necessary. The reader opens a
+temporary copy of the database read-only. Allow space for one database copy.
+Audio and beatmap files stay in place. Keep the library unchanged during training.
+The metadata cache lives under `$XDG_CACHE_HOME/mapperatorinator/lazer` (usually
+`~/.cache/mapperatorinator/lazer`). A changed database creates a new index.
+
+Only osu!standard maps with both files present and positive local star ratings
+are indexed. Difficulties sharing a set and audio file form one track. Speed
+augmentation is disabled because lazer provides the normal-speed rating only.
+For local maps without a submission or ranking date, the import date supplies
+the year. No osu! API credentials or separate MMRS export are required.
+
 ## Experimental GRPO fine-tuning
 
 Use a training machine with a compatible NVIDIA GPU and a local MMRS dataset

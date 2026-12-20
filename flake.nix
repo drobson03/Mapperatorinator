@@ -69,9 +69,10 @@
         xcbutilimage xcbutilkeysyms xcbutilrenderutil xcbutilwm xcbutilcursor
         freetype krb5 libpulseaudio alsa-lib libsndfile cups at-spi2-core pango cairo expat
       ]);
+      lazer = pkgs.callPackage ./lazer { };
       launcher = pkgs.writeShellApplication {
         name = "mapperatorinator";
-        runtimeInputs = [ env pkgs.ffmpeg_7 pkgs.xdg-utils ];
+        runtimeInputs = [ lazer env pkgs.ffmpeg_7 pkgs.xdg-utils ];
         text = ''
           export LD_LIBRARY_PATH="${libs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYTHONNOUSERSITE=1
@@ -109,9 +110,9 @@
         '';
       };
     in {
-      packages.${system}.default = launcher;
+      packages.${system} = { default = launcher; inherit lazer; };
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ launcher env pkgs.uv pkgs.ffmpeg_7 ];
+        packages = [ launcher lazer env pkgs.uv pkgs.ffmpeg_7 ];
         LD_LIBRARY_PATH = libs;
         PYTHONPATH = "${muscriptor}";
         UV_NO_SYNC = "1";
@@ -127,6 +128,9 @@
         python -c 'import torch; assert torch.version.cuda == "12.8"; assert torch.backends.cudnn.is_available(); print(torch.ones(2).sum())'
         python -c 'from pygments.lexers import PythonLexer; assert list(PythonLexer().get_tokens("x = 1"))'
         mapperatorinator cli --help > /dev/null
+        mkdir "$TMPDIR/library"
+        NODE_PATH=${lazer}/lib/node_modules ${pkgs.nodejs}/bin/node ${./lazer/fixture.cjs} "$TMPDIR/library"
+        mapperatorinator grpo --lazer "$TMPDIR/library" --index-only | grep -F "1 osu!standard"
         cd ${self.outPath}
         python -c 'import runpy, torchcodec, torchaudio; runpy.run_path("web-ui.py"); import webview.platforms.qt'
         QT_QPA_PLATFORM=offscreen python - <<'PY'

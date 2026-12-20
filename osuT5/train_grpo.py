@@ -39,7 +39,9 @@ def rate(notes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", type=Path, help="Local MMRS dataset directory")
+    parser.add_argument("dataset", type=Path, help="Local MMRS dataset or lazer root with --lazer")
+    parser.add_argument("--lazer", action="store_true", help="Read a closed osu!lazer library")
+    parser.add_argument("--index-only", action="store_true", help="Refresh the lazer index without models")
     parser.add_argument("output", type=Path, nargs="?", help="New directory for the adapter")
     parser.add_argument("--aux", choices=[*SOURCES, "both"], help="Frozen auxiliary audio features")
     parser.add_argument("--decoder-only", action="store_true", help="Freeze V32 encoder for a matched baseline")
@@ -57,6 +59,20 @@ def main():
     parser.add_argument("--beta", type=float, default=.04, help="KL penalty")
     parser.add_argument("--rate", action="store_true", help="Blend manual ratings with automatic rewards")
     opts = parser.parse_args()
+    if opts.index_only and (not opts.lazer or opts.output or opts.precompute or opts.cached_only):
+        parser.error("Use --index-only with --lazer and no adapter output or feature mode")
+    if opts.lazer:
+        from osuT5.dataset.lazer import index_lazer
+        try:
+            opts.dataset = index_lazer(opts.dataset, refresh=opts.index_only)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(f"Lazer metadata: {opts.dataset}")
+        if opts.index_only:
+            import pandas as pd
+            maps = pd.read_parquet(opts.dataset / "metadata.parquet", columns=["BeatmapSetId"])
+            print(f"{len(maps)} osu!standard map(s) across {maps.BeatmapSetId.nunique()} audio group(s)")
+            return
     if opts.group < 2 or min(opts.tracks, opts.steps, opts.tokens, opts.epochs) < 1:
         parser.error("Use at least two candidates and positive counts")
     if not 0 < opts.lr < 1 or not 0 <= opts.beta < float("inf"):
@@ -76,6 +92,10 @@ def main():
     if opts.device == "cuda" and not torch.cuda.is_available():
         parser.error("No CUDA device available")
     args = config(opts.dataset, opts.tracks, opts.device)
+    if opts.lazer:
+        # Lazer stores a single normal-speed star rating.
+        args.data.dt_augment_prob = 0
+        args.data.ranked_statuses = None
     setup_args(args)
     names = list(SOURCES) if opts.aux == "both" else ([opts.aux] if opts.aux else [])
     features = Features(names, opts.cache, require_cached=opts.cached_only)
