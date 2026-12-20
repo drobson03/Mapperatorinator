@@ -15,16 +15,21 @@ from torch.utils.data import DataLoader
 from osuT5.auxiliary import Features, Fusion, SOURCES, load_fusion, read_fusion_sources
 from osuT5.grpo import (
     build_optimizer,
+    build_sft_optimizers,
     evaluate_ablation,
     evaluate_windows,
     format_eval_table,
     hits,
     load_training_state,
     map_window,
+    parameter_groups,
     reward_breakdown,
     sample,
     save_training_state,
+    set_cosine_lrs,
     set_optimizer_lrs,
+    sft_step,
+    sft_window,
     update,
 )
 from osuT5.utils import setup_args
@@ -34,7 +39,7 @@ from osuT5.dataset.osu_parser import OsuParser
 ABLATION_VARIANTS = ("decoder_only", "parakeet", "muscriptor", "both")
 
 
-def config(dataset, tracks, device, *, eval_start=0, eval_end=0, seed=None):
+def config(dataset, tracks, device, *, eval_start=0, eval_end=0, seed=None, cycle_length=16):
     root = Path(__file__).resolve().parents[1] / "configs/train"
     with initialize_config_dir(config_dir=str(root), version_base="1.1"):
         args = OmegaConf.to_object(compose(config_name="lora_v32"))
@@ -46,6 +51,7 @@ def config(dataset, tracks, device, *, eval_start=0, eval_end=0, seed=None):
     args.data.test_dataset_path = resolved
     args.data.test_dataset_start = eval_start
     args.data.test_dataset_end = eval_end
+    args.data.cycle_length = max(1, min(cycle_length, tracks))
     args.data.timing_random_offset = args.data.timing_random_offset_2 = 0
     args.data.snapping_random_prob = 0
     # The reference must be the unmodified checkpoint, even with adapters disabled.
@@ -177,22 +183,22 @@ def collect_eval_windows(
 ):
     windows = []
     count = 0
-    for batch in DataLoader(dataset, batch_size=1):
+
+    def record_batch(batch):
+        nonlocal count
         window = map_window(batch, tokenizer, tokens)
         if window is None:
-            continue
+            return False
         prefix, conditions, target = window
         reference, _ = hits(target, tokenizer, args.data)
         if len(reference) < 2:
-            continue
+            return False
         if precompute:
             if features is not None and features.names:
                 features(conditions["frames"].to(device))
             count += 1
             print(f"Cached eval window {count}", flush=True)
-            if count >= max_windows:
-                break
-            continue
+            return True
         prefix = prefix.to(device)
         conditions = {k: v.to(device) for k, v in conditions.items()}
         if base_encoder is not None:
@@ -205,8 +211,32 @@ def collect_eval_windows(
         else:
             cond = conditions
         windows.append((prefix, cond, target, reference))
-        if len(windows) >= max_windows:
-            break
+        count += 1
+        return True
+
+    if hasattr(dataset, "start") and hasattr(dataset, "end") and dataset.end - dataset.start > 1:
+        # Spread held-out windows evenly across distinct tracks instead of exhausting the first song.
+        orig_start, orig_end = dataset.start, dataset.end
+        num_tracks = orig_end - orig_start
+        per_track = max(1, (max_windows + num_tracks - 1) // num_tracks)
+        try:
+            for track_idx in range(orig_start, orig_end):
+                dataset.start = track_idx
+                dataset.end = track_idx + 1
+                taken = 0
+                for batch in DataLoader(dataset, batch_size=1):
+                    if record_batch(batch):
+                        taken += 1
+                        if count >= max_windows or taken >= per_track:
+                            break
+                if count >= max_windows:
+                    break
+        finally:
+            dataset.start, dataset.end = orig_start, orig_end
+    else:
+        for batch in DataLoader(dataset, batch_size=1):
+            if record_batch(batch) and count >= max_windows:
+                break
     return count if precompute else windows
 
 
@@ -244,6 +274,25 @@ def format_step_log(group, metrics, scores, has_fusion):
         else:
             parts.append(f"grad={metrics.grad_norm:.3f}")
         parts.append(f"clip={metrics.clip_frac:.2f}")
+    if metrics.gates:
+        gate_str = ", ".join(f"{k}: {v:.5f}" for k, v in metrics.gates.items())
+        parts.append(f"gates={{{gate_str}}}")
+    return " ".join(parts)
+
+
+def format_sft_log(step, total_steps, metrics, has_fusion):
+    parts = [
+        f"sft={step}/{total_steps}",
+        f"loss={metrics.loss:.4f}",
+        f"tokens={metrics.tokens}",
+    ]
+    if has_fusion:
+        parts.append(
+            f"grad={metrics.grad_norm:.3f} "
+            f"(lora={metrics.lora_grad_norm:.3f} proj={metrics.proj_grad_norm:.3f} gate={metrics.gate_grad_norm:.3f})"
+        )
+    else:
+        parts.append(f"grad={metrics.grad_norm:.3f}")
     if metrics.gates:
         gate_str = ", ".join(f"{k}: {v:.5f}" for k, v in metrics.gates.items())
         parts.append(f"gates={{{gate_str}}}")
@@ -305,7 +354,7 @@ def run_training(
     pending_metrics = []
     checkpoint_written = output.exists()
 
-    def run_eval(step_label):
+    def run_eval(step_label, *, phase="grpo"):
         if not eval_windows:
             return None
         if ablate_eval and names:
@@ -344,13 +393,107 @@ def run_training(
             policy_res["reward_delta"] = policy_res["reward"] - base_res["reward"]
             policy_res["nll_delta"] = policy_res["nll"] - base_res["nll"]
             results = {"base": base_res, "policy": policy_res}
-        print(f"\nHeld-out eval @ group={step_label}:\n{format_eval_table(results)}\n", flush=True)
-        pending_metrics.append({"type": "eval", "group": step_label, "results": results})
+        print(f"\nHeld-out eval @ {phase}={step_label}:\n{format_eval_table(results)}\n", flush=True)
+        pending_metrics.append({"type": "eval", "phase": phase, "group": step_label, "results": results})
         if checkpoint_written:
             append_metrics(output, pending_metrics)
         return results
 
-    if eval_windows and opts.eval_every > 0:
+    sft_completed = 0
+    sft_eval = None
+    interrupted = False
+
+    if opts.sft_steps > 0:
+        if opts.sft_target == "fusion" and not names:
+            print("Skipping fusion-only SFT warm-up (no auxiliary encoders active)", flush=True)
+        else:
+            print(
+                f"Starting SFT warm-up: steps={opts.sft_steps}, accum={opts.sft_accum}, "
+                f"target={opts.sft_target}, optim={opts.sft_optim}",
+                flush=True,
+            )
+            lora_params_to_restore = []
+            if opts.sft_target == "fusion":
+                lora_params_to_restore, _, _ = parameter_groups(model)
+                for param in lora_params_to_restore:
+                    param.requires_grad_(False)
+            try:
+                sft_optimizers, sft_base_lrs = build_sft_optimizers(
+                    model,
+                    target=opts.sft_target,
+                    optim=opts.sft_optim,
+                    lr=opts.sft_lr,
+                    proj_lr=opts.sft_proj_lr,
+                    gate_lr=opts.sft_gate_lr,
+                )
+                examples = []
+                while sft_completed < opts.sft_steps and not interrupted:
+                    pass_usable = 0
+                    for batch in DataLoader(dataset, batch_size=1):
+                        window = map_window(batch, tokenizer, opts.tokens)
+                        if window is None:
+                            continue
+                        _, _, target = window
+                        reference, _ = hits(target, tokenizer, args.data)
+                        if len(reference) < 2:
+                            continue
+                        sft_ex = sft_window(batch)
+                        if sft_ex is None:
+                            continue
+                        pass_usable += 1
+                        dec_in, labels, conditions = sft_ex
+                        dec_in = dec_in.to(opts.device)
+                        labels = labels.to(opts.device)
+                        conditions = {k: v.to(opts.device) for k, v in conditions.items()}
+                        if names or decoder_only:
+                            auxiliary = features(conditions["frames"]) if names else None
+                            with torch.no_grad():
+                                encoded = base.get_encoder()(**conditions, return_dict=True)
+                            conditions = {"encoder_outputs": encoded}
+                            if auxiliary is not None:
+                                conditions["aux_features"] = auxiliary
+                        examples.append((dec_in, labels, conditions))
+                        if len(examples) < opts.sft_accum:
+                            continue
+                        set_cosine_lrs(sft_optimizers, sft_base_lrs, sft_completed, opts.sft_steps)
+                        sft_metrics = sft_step(model, sft_optimizers, examples, tokenizer.pad_id)
+                        examples.clear()
+                        sft_completed += 1
+                        pending_metrics.append({
+                            "type": "sft",
+                            "step": sft_completed,
+                            **sft_metrics.to_dict(),
+                        })
+                        print(format_sft_log(sft_completed, opts.sft_steps, sft_metrics, bool(names)), flush=True)
+                        if checkpoint_written:
+                            append_metrics(output, pending_metrics)
+                        if opts.sft_eval_every > 0 and eval_windows and sft_completed % opts.sft_eval_every == 0 and sft_completed < opts.sft_steps:
+                            run_eval(sft_completed, phase="sft")
+                        if sft_completed >= opts.sft_steps:
+                            break
+                    if pass_usable == 0:
+                        break
+                if examples and sft_completed < opts.sft_steps and not interrupted:
+                    set_cosine_lrs(sft_optimizers, sft_base_lrs, sft_completed, opts.sft_steps)
+                    sft_metrics = sft_step(model, sft_optimizers, examples, tokenizer.pad_id)
+                    examples.clear()
+                    sft_completed += 1
+                    pending_metrics.append({
+                        "type": "sft",
+                        "step": sft_completed,
+                        **sft_metrics.to_dict(),
+                    })
+                    print(format_sft_log(sft_completed, opts.sft_steps, sft_metrics, bool(names)), flush=True)
+            except KeyboardInterrupt:
+                interrupted = True
+                print("\nInterrupted during SFT warm-up; saving latest progress if available...", flush=True)
+            finally:
+                for param in lora_params_to_restore:
+                    param.requires_grad_(True)
+            if not interrupted and eval_windows and sft_completed > 0:
+                sft_eval = run_eval(sft_completed, phase="sft")
+
+    if not interrupted and eval_windows and opts.eval_every > 0 and opts.steps > 0 and sft_eval is None:
         run_eval(start_groups)
 
     seen_usable = 0
@@ -358,98 +501,111 @@ def run_training(
     run_updates = 0
     total_groups = start_groups
     total_updates = start_updates
-    interrupted = False
 
-    try:
-        for batch in DataLoader(dataset, batch_size=1):
-            window = map_window(batch, tokenizer, opts.tokens)
-            if window is None:
-                continue
-            prefix, conditions, target = window
-            reference, _ = hits(target, tokenizer, args.data)
-            if len(reference) < 2:
-                continue
-            if seen_usable < skip_windows:
+    if opts.steps > 0 and not interrupted:
+        # Reset deterministic window order for GRPO after any SFT warm-up passes.
+        if sft_completed > 0:
+            setup_args(args)
+            dataset = get_dataset(args, test=False, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
+            dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
+        try:
+            for batch in DataLoader(dataset, batch_size=1):
+                window = map_window(batch, tokenizer, opts.tokens)
+                if window is None:
+                    continue
+                prefix, conditions, target = window
+                reference, _ = hits(target, tokenizer, args.data)
+                if len(reference) < 2:
+                    continue
+                if seen_usable < skip_windows:
+                    seen_usable += 1
+                    continue
                 seen_usable += 1
-                continue
-            seen_usable += 1
-            prefix = prefix.to(opts.device)
-            conditions = {k: v.to(opts.device) for k, v in conditions.items()}
-            if names or decoder_only:
-                auxiliary = features(conditions["frames"]) if names else None
-                with torch.no_grad():
-                    encoded = base.get_encoder()(**conditions, return_dict=True)
-                conditions = {"encoder_outputs": encoded}
-                if auxiliary is not None:
-                    conditions["aux_features"] = auxiliary
-            group = sample(model, prefix, conditions, tokenizer, opts.group, len(target), generator)
-            scores = []
-            breakdowns = []
-            for actions in group:
-                notes, errors = hits(actions.tolist(), tokenizer, args.data)
-                breakdown = reward_breakdown(notes, errors, reference)
-                score = breakdown["total"]
-                if opts.rate:
-                    score = .5 * (score + rate(notes))
-                scores.append(score)
-                breakdowns.append(breakdown)
-            metrics = update(
-                model, optimizer, prefix, conditions, group, scores,
-                tokenizer.pad_id, opts.beta, opts.epochs,
-            )
-            run_groups += 1
-            total_groups = start_groups + run_groups
-            if metrics.updated:
-                run_updates += 1
-                total_updates = start_updates + run_updates
-            record = {
-                "type": "train",
-                "group": total_groups,
-                "rewards": scores,
-                "reward_mean": mean(scores),
-                "reward_max": max(scores),
-                "reward_std": pstdev(scores),
-                "timing": mean(b["timing"] for b in breakdowns),
-                "density": mean(b["density"] for b in breakdowns),
-                "flow": mean(b["flow"] for b in breakdowns),
-                "variety": mean(b["variety"] for b in breakdowns),
-                "penalty": mean(b["penalty"] for b in breakdowns),
-                "valid_rate": mean(b["valid"] for b in breakdowns),
-                **metrics.to_dict(),
-            }
-            pending_metrics.append(record)
-            print(format_step_log(total_groups, metrics, scores, bool(names)), flush=True)
-            if checkpoint_written:
-                append_metrics(output, pending_metrics)
-            if opts.save_every > 0 and run_groups % opts.save_every == 0 and run_groups < opts.steps and total_updates > 0:
-                save_checkpoint(
-                    output, model, optimizer, args,
-                    groups=total_groups, updates=total_updates, seed=args.seed,
-                    names=names, generator=generator, pending_metrics=pending_metrics,
+                prefix = prefix.to(opts.device)
+                conditions = {k: v.to(opts.device) for k, v in conditions.items()}
+                if names or decoder_only:
+                    auxiliary = features(conditions["frames"]) if names else None
+                    with torch.no_grad():
+                        encoded = base.get_encoder()(**conditions, return_dict=True)
+                    conditions = {"encoder_outputs": encoded}
+                    if auxiliary is not None:
+                        conditions["aux_features"] = auxiliary
+                group = sample(model, prefix, conditions, tokenizer, opts.group, len(target), generator)
+                scores = []
+                breakdowns = []
+                for actions in group:
+                    notes, errors = hits(actions.tolist(), tokenizer, args.data)
+                    breakdown = reward_breakdown(notes, errors, reference)
+                    score = breakdown["total"]
+                    if opts.rate:
+                        score = .5 * (score + rate(notes))
+                    scores.append(score)
+                    breakdowns.append(breakdown)
+                metrics = update(
+                    model, optimizer, prefix, conditions, group, scores,
+                    tokenizer.pad_id, opts.beta, opts.epochs,
                 )
-                checkpoint_written = True
-                print(f"Saved checkpoint at group={total_groups} to {output}", flush=True)
-            if eval_windows and opts.eval_every > 0 and run_groups % opts.eval_every == 0 and run_groups < opts.steps:
-                run_eval(total_groups)
-            if run_groups >= opts.steps:
-                break
-    except KeyboardInterrupt:
-        interrupted = True
-        print("\nInterrupted; saving latest progress if available...", flush=True)
+                run_groups += 1
+                total_groups = start_groups + run_groups
+                if metrics.updated:
+                    run_updates += 1
+                    total_updates = start_updates + run_updates
+                record = {
+                    "type": "train",
+                    "group": total_groups,
+                    "rewards": scores,
+                    "reward_mean": mean(scores),
+                    "reward_max": max(scores),
+                    "reward_std": pstdev(scores),
+                    "timing": mean(b["timing"] for b in breakdowns),
+                    "density": mean(b["density"] for b in breakdowns),
+                    "flow": mean(b["flow"] for b in breakdowns),
+                    "variety": mean(b["variety"] for b in breakdowns),
+                    "penalty": mean(b["penalty"] for b in breakdowns),
+                    "valid_rate": mean(b["valid"] for b in breakdowns),
+                    **metrics.to_dict(),
+                }
+                pending_metrics.append(record)
+                print(format_step_log(total_groups, metrics, scores, bool(names)), flush=True)
+                if checkpoint_written:
+                    append_metrics(output, pending_metrics)
+                if opts.save_every > 0 and run_groups % opts.save_every == 0 and run_groups < opts.steps and total_updates > 0:
+                    save_checkpoint(
+                        output, model, optimizer, args,
+                        groups=total_groups, updates=total_updates, seed=args.seed,
+                        names=names, generator=generator, pending_metrics=pending_metrics,
+                    )
+                    checkpoint_written = True
+                    print(f"Saved checkpoint at group={total_groups} to {output}", flush=True)
+                if eval_windows and opts.eval_every > 0 and run_groups % opts.eval_every == 0 and run_groups < opts.steps:
+                    run_eval(total_groups)
+                if run_groups >= opts.steps:
+                    break
+        except KeyboardInterrupt:
+            interrupted = True
+            print("\nInterrupted; saving latest progress if available...", flush=True)
 
-    final_eval = None
-    if not interrupted and eval_windows and total_updates > 0:
+    final_eval = sft_eval
+    if not interrupted and eval_windows and opts.steps > 0 and total_updates > 0:
         final_eval = run_eval(total_groups)
 
-    if not total_updates:
-        raise SystemExit("No informative groups. Check the MMRS data or increase --tokens/--group.")
+    if not total_updates and not sft_completed:
+        raise SystemExit("No informative groups or SFT steps. Check the MMRS data or increase --tokens/--group.")
 
     save_checkpoint(
         output, model, optimizer, args,
         groups=total_groups, updates=total_updates, seed=args.seed,
         names=names, generator=generator, pending_metrics=pending_metrics,
     )
-    print(f"Saved adapter from {total_updates} informative groups to {output}", flush=True)
+    if opts.steps == 0:
+        print(f"Saved SFT-warmed adapter from {sft_completed} step(s) to {output}", flush=True)
+    elif sft_completed > 0:
+        print(
+            f"Saved adapter from {sft_completed} SFT step(s) and {total_updates} informative group(s) to {output}",
+            flush=True,
+        )
+    else:
+        print(f"Saved adapter from {total_updates} informative groups to {output}", flush=True)
     return model, final_eval
 
 
@@ -479,6 +635,7 @@ def build_parser():
     mode.add_argument("--cached-only", action="store_true", help="Fail on cache miss instead of loading encoders")
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     parser.add_argument("--tracks", type=int, default=10, help="Exclusive training dataset end index")
+    parser.add_argument("--cycle-length", type=int, default=16, help="Interleaved training tracks per pass (1 = sequential)")
     parser.add_argument("--steps", type=int, default=10, help="Groups to run in this invocation, including ties")
     parser.add_argument("--group", type=int, default=4)
     parser.add_argument("--tokens", type=int, default=96)
@@ -487,6 +644,24 @@ def build_parser():
     parser.add_argument("--proj-lr", type=float, default=1e-4, help="Fusion projection learning rate")
     parser.add_argument("--gate-lr", type=float, default=1e-3, help="Fusion gate learning rate")
     parser.add_argument("--beta", type=float, default=.04, help="KL penalty")
+    parser.add_argument("--sft-steps", type=int, default=0, help="Supervised warm-up optimizer steps before GRPO")
+    parser.add_argument("--sft-accum", type=int, default=4, help="Usable windows accumulated per SFT optimizer step")
+    parser.add_argument(
+        "--sft-target",
+        choices=["fusion", "all"],
+        default="fusion",
+        help="Parameters trained during SFT warm-up (fusion only, or LoRA + fusion)",
+    )
+    parser.add_argument(
+        "--sft-optim",
+        choices=["adamw", "muon"],
+        default="adamw",
+        help="Optimizer for SFT warm-up (muon applies torch.optim.Muon to 2D matrices)",
+    )
+    parser.add_argument("--sft-lr", type=float, default=5e-5, help="LoRA learning rate during SFT (--sft-target all)")
+    parser.add_argument("--sft-proj-lr", type=float, default=3e-4, help="Fusion projection learning rate during SFT")
+    parser.add_argument("--sft-gate-lr", type=float, default=1e-3, help="Fusion gate learning rate during SFT")
+    parser.add_argument("--sft-eval-every", type=int, default=0, help="Run held-out eval every N SFT steps (0 = end only)")
     parser.add_argument("--rate", action="store_true", help="Blend manual ratings with automatic rewards")
     parser.add_argument("--seed", type=int, default=None, help="Random seed override")
     parser.add_argument("--resume", type=Path, help="Existing adapter/checkpoint directory to resume or evaluate")
@@ -563,15 +738,21 @@ def main():
         parser.error("--ablate-variants requires training --ablate (without --eval-only)")
     if opts.eval_out and not opts.eval_only:
         parser.error("--eval-out requires --eval-only")
-    if opts.group < 2 or min(opts.tracks, opts.steps, opts.tokens, opts.epochs, opts.eval_windows, opts.eval_samples) < 1:
+    if opts.group < 2 or min(opts.tracks, opts.cycle_length, opts.tokens, opts.epochs, opts.eval_windows, opts.eval_samples, opts.sft_accum) < 1:
         parser.error("Use at least two candidates and positive counts")
-    if min(opts.save_every, opts.eval_tracks, opts.eval_every) < 0:
+    if opts.steps < 0 or (opts.steps == 0 and opts.sft_steps == 0 and not opts.eval_only):
+        parser.error("Use positive --steps (or --steps 0 together with --sft-steps > 0)")
+    if min(opts.save_every, opts.eval_tracks, opts.eval_every, opts.sft_steps, opts.sft_eval_every) < 0:
         parser.error("Counts must be non-negative")
     if opts.eval_start is not None and opts.eval_start < 0:
         parser.error("--eval-start must be non-negative")
     if opts.skip_groups is not None and opts.skip_groups < 0:
         parser.error("--skip-groups must be non-negative")
-    if not (0 < opts.lr < 1 and 0 < opts.proj_lr < 1 and 0 < opts.gate_lr < 1) or not 0 <= opts.beta < float("inf"):
+    if (
+        not (0 < opts.lr < 1 and 0 < opts.proj_lr < 1 and 0 < opts.gate_lr < 1)
+        or not (0 < opts.sft_lr < 1 and 0 < opts.sft_proj_lr < 1 and 0 < opts.sft_gate_lr < 1)
+        or not 0 <= opts.beta < float("inf")
+    ):
         parser.error("Invalid learning rate or KL penalty")
 
     if opts.eval_only:
@@ -604,6 +785,10 @@ def main():
     ablation_aux = [n for n in SOURCES if any(n in variant_spec(v)[0] for v in variants)]
     effective_aux = ablation_aux if training_ablation else names
 
+    if opts.sft_steps > 0 and opts.steps == 0 and opts.sft_target == "fusion" and not effective_aux and not opts.eval_only:
+        parser.error("--sft-target fusion with --steps 0 requires auxiliary encoders (--aux, resumed fusion, or --ablate)")
+    if training_ablation and opts.steps == 0 and opts.sft_target == "fusion" and "decoder_only" in variants:
+        parser.error("decoder_only has no fusion layers for fusion-only SFT (--steps 0); omit decoder_only via --ablate-variants or use --sft-target all")
     if (opts.precompute or opts.cached_only) and not (opts.cache and effective_aux):
         parser.error("Cache modes require --cache and auxiliary encoders (--aux, resumed fusion, or --ablate)")
     if opts.precompute and opts.output:
@@ -641,6 +826,7 @@ def main():
         eval_start=eval_start,
         eval_end=eval_end,
         seed=opts.seed,
+        cycle_length=opts.cycle_length,
     )
     if opts.lazer:
         # Lazer stores a single normal-speed star rating.

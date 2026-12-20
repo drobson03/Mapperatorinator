@@ -1,13 +1,14 @@
 """Group-relative policy updates for V32 osu!standard MAP continuations."""
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
-from math import dist, sqrt
+from math import cos, dist, pi, sqrt
 import os
 from pathlib import Path
 from statistics import mean
 from tempfile import TemporaryDirectory
 
 import torch
+from torch.nn import functional as F
 from transformers.modeling_outputs import BaseModelOutput
 
 from .event import ContextType, EventType as E
@@ -39,6 +40,21 @@ class UpdateMetrics:
 
     def __bool__(self):
         return self.updated
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass
+class SftMetrics:
+    loss: float = 0.0
+    grad_norm: float = 0.0
+    lora_grad_norm: float = 0.0
+    proj_grad_norm: float = 0.0
+    gate_grad_norm: float = 0.0
+    tokens: int = 0
+    gates: dict[str, float] = field(default_factory=dict)
+    proj_norms: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self):
         return asdict(self)
@@ -153,6 +169,20 @@ def map_window(batch, tokenizer, limit):
     return prefix, conditions, target
 
 
+def sft_window(batch):
+    """Trim decoder inputs and labels to the last supervised target token in the window."""
+    labels = batch["labels"]
+    valid = labels[0].ne(-100).nonzero(as_tuple=False)
+    if valid.numel() < 2:
+        return None
+    end = int(valid[-1].item()) + 1
+    decoder_input_ids = batch["decoder_input_ids"][:, :end]
+    trimmed_labels = labels[:, :end]
+    conditions = {k: v for k, v in batch.items()
+                  if k in ("frames", "beatmap_idx", "difficulty", "mapper_idx", "song_position")}
+    return decoder_input_ids, trimmed_labels, conditions
+
+
 def parameter_groups(model):
     """Partition trainable parameters into LoRA, fusion projections, and fusion gates."""
     proj_params = []
@@ -197,6 +227,132 @@ def _grad_norm(params):
         if param.grad is not None:
             sq += param.grad.detach().float().pow(2).sum().item()
     return sqrt(sq)
+
+
+def _clip_param_groups(lora_params, proj_params, gate_params, max_norm=1.0):
+    """Clip LoRA, fusion projections, and scalar gates independently so gates cannot throttle matrices."""
+    lora_grad = float(
+        torch.nn.utils.clip_grad_norm_(lora_params, max_norm, error_if_nonfinite=True)
+    ) if lora_params else 0.0
+    proj_grad = float(
+        torch.nn.utils.clip_grad_norm_(proj_params, max_norm, error_if_nonfinite=True)
+    ) if proj_params else 0.0
+    gate_grad = float(
+        torch.nn.utils.clip_grad_norm_(gate_params, max_norm, error_if_nonfinite=True)
+    ) if gate_params else 0.0
+    total_grad = sqrt(lora_grad ** 2 + proj_grad ** 2 + gate_grad ** 2)
+    return total_grad, lora_grad, proj_grad, gate_grad
+
+
+def build_sft_optimizers(
+    model,
+    *,
+    target="fusion",
+    optim="adamw",
+    lr=5e-5,
+    proj_lr=3e-4,
+    gate_lr=1e-3,
+    weight_decay=0.01,
+):
+    """Build optimizer(s) for supervised warm-up (AdamW or Muon for 2D matrices + AdamW for scalars)."""
+    if target not in ("fusion", "all"):
+        raise ValueError(f"Unsupported SFT target: {target}")
+    if optim not in ("adamw", "muon"):
+        raise ValueError(f"Unsupported SFT optimizer: {optim}")
+
+    lora_params, proj_params, gate_params = parameter_groups(model)
+    selected_lora = lora_params if target == "all" else []
+    selected_proj = proj_params
+    selected_gate = gate_params
+
+    if optim == "adamw":
+        groups = []
+        if selected_lora:
+            groups.append({"name": "lora", "params": selected_lora, "lr": lr, "weight_decay": weight_decay})
+        if selected_proj:
+            groups.append({"name": "fusion_proj", "params": selected_proj, "lr": proj_lr, "weight_decay": weight_decay})
+        if selected_gate:
+            groups.append({"name": "fusion_gate", "params": selected_gate, "lr": gate_lr, "weight_decay": 0.0})
+        if not groups:
+            raise ValueError("No trainable parameters selected for SFT warm-up")
+        optimizers = [torch.optim.AdamW(groups)]
+    else:
+        muon_groups = []
+        adam_groups = []
+        for name, params, group_lr, wd in (
+            ("lora", selected_lora, lr, weight_decay),
+            ("fusion_proj", selected_proj, proj_lr, weight_decay),
+            ("fusion_gate", selected_gate, gate_lr, 0.0),
+        ):
+            matrix_params = [p for p in params if p.ndim == 2]
+            other_params = [p for p in params if p.ndim != 2]
+            if matrix_params:
+                muon_groups.append({"name": name, "params": matrix_params, "lr": group_lr, "weight_decay": wd})
+            if other_params:
+                adam_groups.append({"name": name, "params": other_params, "lr": group_lr, "weight_decay": 0.0})
+        optimizers = []
+        if muon_groups:
+            optimizers.append(torch.optim.Muon(muon_groups, adjust_lr_fn="match_rms_adamw"))
+        if adam_groups:
+            optimizers.append(torch.optim.AdamW(adam_groups))
+        if not optimizers:
+            raise ValueError("No trainable parameters selected for SFT warm-up")
+
+    base_lrs = [[group["lr"] for group in opt.param_groups] for opt in optimizers]
+    return optimizers, base_lrs
+
+
+def set_cosine_lrs(optimizers, base_lrs, step, total_steps, *, min_ratio=0.1):
+    """Apply cosine decay across SFT steps."""
+    if total_steps <= 1:
+        scale = 1.0
+    else:
+        progress = min(1.0, max(0.0, step / (total_steps - 1)))
+        scale = min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + cos(pi * progress))
+    for opt, lrs in zip(optimizers, base_lrs):
+        for group, base_lr in zip(opt.param_groups, lrs):
+            group["lr"] = base_lr * scale
+
+
+def sft_step(model, optimizers, examples, pad, *, max_grad_norm=1.0):
+    """Run one gradient-accumulated supervised teacher-forced step."""
+    if not examples:
+        raise ValueError("No SFT examples provided")
+    for opt in optimizers:
+        opt.zero_grad(set_to_none=True)
+    opt_param_ids = {id(p) for opt in optimizers for group in opt.param_groups for p in group["params"]}
+    lora_params, proj_params, gate_params = parameter_groups(model)
+    lora_params = [p for p in lora_params if id(p) in opt_param_ids]
+    proj_params = [p for p in proj_params if id(p) in opt_param_ids]
+    gate_params = [p for p in gate_params if id(p) in opt_param_ids]
+    total_loss = 0.0
+    total_tokens = 0
+    for decoder_input_ids, labels, conditions in examples:
+        logits = forward(model, decoder_input_ids, conditions, pad).logits
+        loss = F.cross_entropy(
+            logits.float().reshape(-1, logits.size(-1)),
+            labels.reshape(-1),
+            ignore_index=-100,
+        )
+        (loss / len(examples)).backward()
+        total_loss += loss.item() / len(examples)
+        total_tokens += int(labels.ne(-100).sum().item())
+    total_grad, lora_grad, proj_grad, gate_grad = _clip_param_groups(
+        lora_params, proj_params, gate_params, max_norm=max_grad_norm
+    )
+    for opt in optimizers:
+        opt.step()
+    gates, proj_norms = _fusion_snapshot(model)
+    return SftMetrics(
+        loss=total_loss,
+        grad_norm=total_grad,
+        lora_grad_norm=lora_grad,
+        proj_grad_norm=proj_grad,
+        gate_grad_norm=gate_grad,
+        tokens=total_tokens,
+        gates=gates,
+        proj_norms=proj_norms,
+    )
 
 
 def _fusion_snapshot(model):
@@ -285,11 +441,13 @@ def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epoc
             (loss / len(group)).backward()
             epoch_loss += loss.item() / len(group)
             epoch_kl += kl.mean().item() / len(group)
-        lora_grads.append(_grad_norm(lora_params))
-        proj_grads.append(_grad_norm(proj_params))
-        gate_grads.append(_grad_norm(gate_params))
-        total_grad = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
-        total_grads.append(float(total_grad))
+        total_grad, lora_grad, proj_grad, gate_grad = _clip_param_groups(
+            lora_params, proj_params, gate_params, max_norm=1.0
+        )
+        lora_grads.append(lora_grad)
+        proj_grads.append(proj_grad)
+        gate_grads.append(gate_grad)
+        total_grads.append(total_grad)
         optimizer.step()
         losses.append(epoch_loss)
         kls.append(epoch_kl)

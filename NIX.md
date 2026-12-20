@@ -92,9 +92,16 @@ GRPO normalizes rewards within each group, clips probability ratios at 0.8–1.2
 and penalizes KL divergence from the frozen base. Each group gets two optimizer
 steps by default. Ties count toward the group limit but skip optimization.
 Training uses separate AdamW learning rates for V32 LoRA (`--lr 1e-5`), fusion
-projections (`--proj-lr 1e-4`), and fusion gates (`--gate-lr 1e-3`).
+projections (`--proj-lr 1e-4`), and fusion gates (`--gate-lr 1e-3`), with
+independent gradient clipping per component so scalar gates do not throttle
+LoRA or projection updates.
 Each group logs rewards, KL divergence, component gradient norms, clip fraction,
 and gate values to stdout and `<output>/metrics.jsonl`.
+
+To align newly initialized fusion projections with dense next-token supervision
+before RL, pass `--sft-steps N` (with `--sft-accum`, `--sft-target fusion|all`,
+and `--sft-optim adamw|muon`). Set `--steps 0` with `--sft-steps N` to run
+supervised warm-up alone and inspect held-out NLL before launching GRPO.
 
 Use `--save-every N` to write periodic checkpoints (`grpo_state.pt` alongside
 the adapter) and `--resume <dir>` to continue training from an existing adapter

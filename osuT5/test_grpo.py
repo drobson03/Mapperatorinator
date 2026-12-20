@@ -20,7 +20,9 @@ from train_grpo import (
 from osuT5.auxiliary import Fusion
 from osuT5.grpo import (
     Hit,
+    _clip_param_groups,
     build_optimizer,
+    build_sft_optimizers,
     evaluate_ablation,
     evaluate_windows,
     format_eval_table,
@@ -28,10 +30,14 @@ from osuT5.grpo import (
     load_training_state,
     log_probs,
     map_window,
+    parameter_groups,
     reward,
     reward_breakdown,
     sample,
+    set_cosine_lrs,
     set_optimizer_lrs,
+    sft_step,
+    sft_window,
     update,
 )
 from osuT5.event import ContextType, Event, EventType as E
@@ -301,6 +307,90 @@ class Tests(unittest.TestCase):
                 resolve_track_splits(root, train_tracks=4, eval_tracks=2, eval_start=2, eval_only=False)
             with self.assertRaises(ValueError):
                 resolve_track_splits(root, train_tracks=5, eval_tracks=2, eval_start=None, eval_only=False)
+
+    def test_sft_warmup_and_independent_clipping(self):
+        torch.manual_seed(19)
+        batch = dict(
+            labels=torch.tensor([[-100, 3, -100, 5, 6, 7, 8, -100, -100]]),
+            decoder_input_ids=torch.tensor([[1, 1, 3, 1, 5, 6, 7, 0, 0]]),
+            frames=torch.ones(1, 4, 16),
+        )
+        dec_in, labels, cond = sft_window(batch)
+        self.assertEqual(dec_in.shape, (1, 7))
+        self.assertEqual(labels.shape, (1, 7))
+        self.assertIn("frames", cond)
+        self.assertIsNone(sft_window({"labels": torch.tensor([[-100, 5, -100]]), "decoder_input_ids": torch.tensor([[1, 1, 0]])}))
+
+        # Verify scalar gate clipping does not shrink LoRA or projection gradients.
+        lora_p = torch.nn.Parameter(torch.zeros(2, 2))
+        proj_p = torch.nn.Parameter(torch.zeros(2, 2))
+        gate_p = torch.nn.Parameter(torch.zeros(()))
+        lora_p.grad = torch.full((2, 2), 0.2)   # norm = 0.4 < 1.0
+        proj_p.grad = torch.full((2, 2), 0.25)  # norm = 0.5 < 1.0
+        gate_p.grad = torch.tensor(10.0)        # norm = 10.0 > 1.0
+        total_g, lora_g, proj_g, gate_g = _clip_param_groups([lora_p], [proj_p], [gate_p], max_norm=1.0)
+        self.assertAlmostEqual(lora_g, 0.4, places=5)
+        self.assertAlmostEqual(proj_g, 0.5, places=5)
+        self.assertAlmostEqual(gate_g, 10.0, places=5)
+        self.assertGreater(total_g, 10.0)
+        torch.testing.assert_close(lora_p.grad, torch.full((2, 2), 0.2))
+        torch.testing.assert_close(proj_p.grad, torch.full((2, 2), 0.25))
+        self.assertAlmostEqual(gate_p.grad.item(), 1.0, places=5)
+
+        # Fusion-only SFT with AdamW leaves LoRA untouched while training gates & projections.
+        args = config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(
+            base, args, names=["parakeet", "muscriptor"], decoder_only=False, device="cpu"
+        )
+        lora_params, _, _ = parameter_groups(model)
+        lora_before = [p.detach().clone() for p in lora_params]
+        with torch.no_grad():
+            encoded = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+        examples = [
+            (
+                dec_in,
+                labels,
+                {
+                    "encoder_outputs": encoded,
+                    "aux_features": {
+                        "parakeet": torch.randn(1, 3, 1024),
+                        "muscriptor": torch.randn(1, 3, 768),
+                    },
+                },
+            )
+            for _ in range(2)
+        ]
+
+        optimizers, base_lrs = build_sft_optimizers(
+            model, target="fusion", optim="adamw", proj_lr=1e-2, gate_lr=5e-2
+        )
+        self.assertEqual(len(optimizers), 1)
+        first = sft_step(model, optimizers, examples, 0)
+        self.assertGreater(first.loss, 0)
+        self.assertEqual(first.lora_grad_norm, 0.0)
+        self.assertGreater(first.gate_grad_norm, 0.0)
+        self.assertEqual(first.tokens, 10)
+        # Second step now has non-zero gates, so projections also receive gradients.
+        set_cosine_lrs(optimizers, base_lrs, 1, 3)
+        second = sft_step(model, optimizers, examples, 0)
+        self.assertGreater(second.proj_grad_norm, 0.0)
+        for before, param in zip(lora_before, lora_params):
+            torch.testing.assert_close(before, param)
+
+        # Muon + AdamW hybrid SFT with target="all" updates both 2D matrices and scalar gates.
+        muon_opts, muon_base_lrs = build_sft_optimizers(
+            model, target="all", optim="muon", lr=1e-2, proj_lr=1e-2, gate_lr=5e-2
+        )
+        self.assertEqual(len(muon_opts), 2)
+        self.assertIsInstance(muon_opts[0], torch.optim.Muon)
+        self.assertIsInstance(muon_opts[1], torch.optim.AdamW)
+        set_cosine_lrs(muon_opts, muon_base_lrs, 0, 2)
+        muon_metrics = sft_step(model, muon_opts, examples, 0)
+        self.assertGreater(muon_metrics.lora_grad_norm, 0.0)
+        self.assertGreater(muon_metrics.proj_grad_norm, 0.0)
+        self.assertTrue(any(not torch.equal(b, p) for b, p in zip(lora_before, lora_params)))
 
 
 if __name__ == "__main__":
