@@ -37,6 +37,51 @@ from osuT5.utils.model_utils import get_dataset, load_model_loaders, save_lora_c
 from osuT5.dataset.osu_parser import OsuParser
 
 ABLATION_VARIANTS = ("decoder_only", "parakeet", "muscriptor", "both")
+DEFAULT_LAZER_RANKED_STATUSES = [1, 2, 3, 4]  # ranked, approved, qualified, loved
+_STATUS_ALIASES = {
+    "graveyard": [-2],
+    "wip": [-1],
+    "pending": [0],
+    "ranked": [1],
+    "approved": [2],
+    "qualified": [3],
+    "loved": [4],
+    "rql": [1, 2, 3, 4],
+}
+
+
+def parse_ranked_statuses(spec):
+    """Parse --ranked-statuses into a list of osu! status ints, or None for all statuses."""
+    if spec is None:
+        return None
+    text = str(spec).strip().lower()
+    if not text or text in ("all", "any", "none"):
+        return None
+    statuses = []
+    for raw in text.split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        if token in _STATUS_ALIASES:
+            statuses.extend(_STATUS_ALIASES[token])
+        else:
+            try:
+                statuses.append(int(token))
+            except ValueError as error:
+                raise ValueError(
+                    f"Invalid status {raw!r} in --ranked-statuses "
+                    "(use integers like 1,2,3,4, names like ranked,qualified,loved, or 'all')"
+                ) from error
+    if not statuses:
+        return None
+    return sorted(set(statuses))
+
+
+def resolve_ranked_statuses(spec, *, is_lazer=False):
+    """Resolve effective ranked_statuses list (lazer defaults to Ranked/Approved/Qualified/Loved)."""
+    if spec is None:
+        return list(DEFAULT_LAZER_RANKED_STATUSES) if is_lazer else None
+    return parse_ranked_statuses(spec)
 
 
 def config(dataset, tracks, device, *, eval_start=0, eval_end=0, seed=None, cycle_length=16):
@@ -401,7 +446,29 @@ def run_training(
 
     sft_completed = 0
     sft_eval = None
+    best_sft_nll = float("inf")
     interrupted = False
+
+    def maybe_save_best_sft(eval_res, step_num):
+        nonlocal best_sft_nll
+        if not eval_res:
+            return
+        key = "full" if "full" in eval_res else ("policy" if "policy" in eval_res else None)
+        if key is None:
+            return
+        nll = eval_res[key].get("nll")
+        if nll is not None and nll < best_sft_nll:
+            best_sft_nll = nll
+            best_dir = output / "best_sft"
+            best_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(best_dir)
+            if names and hasattr(model, "audio_fusion"):
+                model.audio_fusion.save(best_dir)
+            save_lora_checkpoint_metadata(best_dir, args)
+            print(
+                f"Saved best SFT checkpoint at sft={step_num} ({key} nll={nll:.4f}) to {best_dir}",
+                flush=True,
+            )
 
     if opts.sft_steps > 0:
         if opts.sft_target == "fusion" and not names:
@@ -468,7 +535,8 @@ def run_training(
                         if checkpoint_written:
                             append_metrics(output, pending_metrics)
                         if opts.sft_eval_every > 0 and eval_windows and sft_completed % opts.sft_eval_every == 0 and sft_completed < opts.sft_steps:
-                            run_eval(sft_completed, phase="sft")
+                            mid_eval = run_eval(sft_completed, phase="sft")
+                            maybe_save_best_sft(mid_eval, sft_completed)
                         if sft_completed >= opts.sft_steps:
                             break
                     if pass_usable == 0:
@@ -492,6 +560,7 @@ def run_training(
                     param.requires_grad_(True)
             if not interrupted and eval_windows and sft_completed > 0:
                 sft_eval = run_eval(sft_completed, phase="sft")
+                maybe_save_best_sft(sft_eval, sft_completed)
 
     if not interrupted and eval_windows and opts.eval_every > 0 and opts.steps > 0 and sft_eval is None:
         run_eval(start_groups)
@@ -625,6 +694,11 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="Local MMRS dataset or lazer root with --lazer")
     parser.add_argument("--lazer", action="store_true", help="Read a closed osu!lazer library")
+    parser.add_argument(
+        "--ranked-statuses",
+        default=None,
+        help="Comma-separated osu! statuses (e.g. 1,2,3,4 or ranked,qualified,loved, or 'all'; --lazer defaults to 1,2,3,4)",
+    )
     parser.add_argument("--index-only", action="store_true", help="Refresh the lazer index without models")
     parser.add_argument("output", type=Path, nargs="?", help="Output directory for adapter or ablation suite")
     parser.add_argument("--aux", choices=[*SOURCES, "both"], help="Frozen auxiliary audio features")
@@ -729,8 +803,12 @@ def main():
         print(f"Lazer metadata: {opts.dataset}")
         if opts.index_only:
             import pandas as pd
-            maps = pd.read_parquet(opts.dataset / "metadata.parquet", columns=["BeatmapSetId"])
-            print(f"{len(maps)} osu!standard map(s) across {maps.BeatmapSetId.nunique()} audio group(s)")
+            maps = pd.read_parquet(opts.dataset / "metadata.parquet", columns=["BeatmapSetId", "Ranked"])
+            rql = maps[maps["Ranked"].isin(DEFAULT_LAZER_RANKED_STATUSES)]
+            print(
+                f"{len(maps)} osu!standard map(s) across {maps.BeatmapSetId.nunique()} audio group(s) "
+                f"({len(rql)} map(s) across {rql.BeatmapSetId.nunique()} group(s) ranked/approved/qualified/loved)"
+            )
             return
 
     training_ablation = opts.ablate and not opts.eval_only
@@ -831,7 +909,21 @@ def main():
     if opts.lazer:
         # Lazer stores a single normal-speed star rating.
         args.data.dt_augment_prob = 0
-        args.data.ranked_statuses = None
+    try:
+        ranked_statuses = resolve_ranked_statuses(opts.ranked_statuses, is_lazer=opts.lazer)
+    except ValueError as error:
+        parser.error(str(error))
+    if opts.lazer or opts.ranked_statuses is not None:
+        args.data.ranked_statuses = ranked_statuses
+    if args.data.ranked_statuses is not None:
+        import pandas as pd
+        meta = pd.read_parquet(opts.dataset / "metadata.parquet", columns=["BeatmapSetId", "Ranked"])
+        kept = meta[meta["Ranked"].isin(args.data.ranked_statuses)]
+        print(
+            f"Ranked status filter {args.data.ranked_statuses}: "
+            f"{len(kept)}/{len(meta)} map(s) across {kept.BeatmapSetId.nunique()}/{meta.BeatmapSetId.nunique()} track(s)",
+            flush=True,
+        )
     setup_args(args)
 
     features = Features(effective_aux, opts.cache, require_cached=opts.cached_only)

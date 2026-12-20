@@ -58,6 +58,9 @@ The metadata cache lives under `$XDG_CACHE_HOME/mapperatorinator/lazer` (usually
 Only osu!standard maps with both files present and positive local star ratings
 are indexed. Difficulties sharing a set and audio file form one track. Speed
 augmentation is disabled because lazer provides the normal-speed rating only.
+By default, `--lazer` training and RLHF filter to Ranked, Approved, Qualified,
+and Loved beatmaps (`--ranked-statuses 1,2,3,4`); pass `--ranked-statuses all`
+to include unranked/graveyard/local maps.
 For local maps without a submission or ranking date, the import date supplies
 the year. No osu! API credentials or separate MMRS export are required.
 

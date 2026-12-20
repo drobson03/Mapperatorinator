@@ -12,6 +12,8 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from train_grpo import (
     config,
     load_or_init_model,
+    parse_ranked_statuses,
+    resolve_ranked_statuses,
     resolve_track_splits,
     restore_optimizer,
     save_checkpoint,
@@ -391,6 +393,16 @@ class Tests(unittest.TestCase):
         self.assertGreater(muon_metrics.lora_grad_norm, 0.0)
         self.assertGreater(muon_metrics.proj_grad_norm, 0.0)
         self.assertTrue(any(not torch.equal(b, p) for b, p in zip(lora_before, lora_params)))
+
+    def test_ranked_statuses_parsing(self):
+        self.assertEqual(resolve_ranked_statuses(None, is_lazer=True), [1, 2, 3, 4])
+        self.assertIsNone(resolve_ranked_statuses(None, is_lazer=False))
+        self.assertIsNone(resolve_ranked_statuses("all", is_lazer=True))
+        self.assertEqual(parse_ranked_statuses("ranked,qualified,loved"), [1, 3, 4])
+        self.assertEqual(parse_ranked_statuses("rql"), [1, 2, 3, 4])
+        self.assertEqual(parse_ranked_statuses("1, 2, 3, 4"), [1, 2, 3, 4])
+        with self.assertRaises(ValueError):
+            parse_ranked_statuses("ranked,bogus")
 
 
 if __name__ == "__main__":

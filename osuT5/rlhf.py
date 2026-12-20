@@ -42,6 +42,7 @@ from train_grpo import (
     collect_eval_windows,
     config,
     load_or_init_model,
+    resolve_ranked_statuses,
     resolve_track_splits,
     write_json_atomic,
 )
@@ -175,7 +176,18 @@ def cmd_generate(opts):
     )
     if opts.lazer:
         args.data.dt_augment_prob = 0
-        args.data.ranked_statuses = None
+    ranked_statuses = resolve_ranked_statuses(opts.ranked_statuses, is_lazer=opts.lazer)
+    if opts.lazer or opts.ranked_statuses is not None:
+        args.data.ranked_statuses = ranked_statuses
+    if args.data.ranked_statuses is not None:
+        import pandas as pd
+        meta = pd.read_parquet(opts.dataset / "metadata.parquet", columns=["BeatmapSetId", "Ranked"])
+        kept = meta[meta["Ranked"].isin(args.data.ranked_statuses)]
+        print(
+            f"Ranked status filter {args.data.ranked_statuses}: "
+            f"{len(kept)}/{len(meta)} map(s) across {kept.BeatmapSetId.nunique()}/{meta.BeatmapSetId.nunique()} track(s)",
+            flush=True,
+        )
     setup_args(args)
 
     features = Features(names, opts.cache, require_cached=opts.cached_only)
@@ -572,7 +584,18 @@ def cmd_train(opts):
     )
     if opts.lazer:
         args.data.dt_augment_prob = 0
-        args.data.ranked_statuses = None
+    ranked_statuses = resolve_ranked_statuses(opts.ranked_statuses, is_lazer=opts.lazer)
+    if opts.lazer or opts.ranked_statuses is not None:
+        args.data.ranked_statuses = ranked_statuses
+    if eval_dataset_path is not None and args.data.ranked_statuses is not None:
+        import pandas as pd
+        meta = pd.read_parquet(eval_dataset_path / "metadata.parquet", columns=["BeatmapSetId", "Ranked"])
+        kept = meta[meta["Ranked"].isin(args.data.ranked_statuses)]
+        print(
+            f"Ranked status filter {args.data.ranked_statuses}: "
+            f"{len(kept)}/{len(meta)} map(s) across {kept.BeatmapSetId.nunique()}/{meta.BeatmapSetId.nunique()} track(s)",
+            flush=True,
+        )
     setup_args(args)
 
     features = Features(names, opts.cache, require_cached=opts.cached_only)
@@ -743,6 +766,11 @@ def build_parser():
     gen.add_argument("dataset", type=Path, help="Local MMRS dataset or osu!lazer root with --lazer")
     gen.add_argument("output", type=Path, help="Output directory for pairs, audio clips, and tensors")
     gen.add_argument("--lazer", action="store_true", help="Read a closed osu!lazer library")
+    gen.add_argument(
+        "--ranked-statuses",
+        default=None,
+        help="Comma-separated osu! statuses (e.g. 1,2,3,4 or ranked,qualified,loved, or 'all'; --lazer defaults to 1,2,3,4)",
+    )
     gen.add_argument("--resume", type=Path, help="Existing LoRA/SFT adapter to sample from")
     gen.add_argument("--aux", choices=[*SOURCES, "both"], help="Auxiliary audio encoders (inferred from --resume)")
     gen.add_argument("--cache", type=Path, help="Directory for cached auxiliary feature tensors")
@@ -785,6 +813,11 @@ def build_parser():
     tr.add_argument("--gate-lr", type=float, default=3e-4, help="Fusion gate learning rate")
     tr.add_argument("--dataset", type=Path, help="Optional dataset path for held-out eval before/after DPO")
     tr.add_argument("--lazer", action="store_true", help="Treat --dataset as osu!lazer root")
+    tr.add_argument(
+        "--ranked-statuses",
+        default=None,
+        help="Comma-separated osu! statuses for held-out eval (default: 1,2,3,4 with --lazer)",
+    )
     tr.add_argument("--eval-tracks", type=int, default=0)
     tr.add_argument("--eval-start", type=int, default=None)
     tr.add_argument("--eval-windows", type=int, default=20)
