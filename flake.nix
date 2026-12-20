@@ -32,6 +32,13 @@
         (pkgs.lib.composeManyExtensions [
           pyproject-build-systems.overlays.wheel
           (workspace.mkPyprojectOverlay { sourcePreference = "wheel"; })
+          # uv 0.13.13 can segfault unpacking Pygments on some hosts.
+          (final: prev: {
+            pygments = prev.pygments.overrideAttrs (old: {
+              nativeBuildInputs = old.nativeBuildInputs ++ [ final.hooks.pyprojectPypaInstallHook ];
+              installPhase = "pyprojectPypaInstallPhase";
+            });
+          })
           # These wheels load shared libraries from sibling wheels at runtime.
           (final: prev: pkgs.lib.genAttrs (cudaWheels ++ [
             "pyqt5" "pyqt5-qt5" "pyqtwebengine" "pyqtwebengine-qt5"
@@ -106,6 +113,7 @@
       } ''
         export HOME="$TMPDIR"
         python -c 'import torch; assert torch.version.cuda == "12.8"; assert torch.backends.cudnn.is_available(); print(torch.ones(2).sum())'
+        python -c 'from pygments.lexers import PythonLexer; assert list(PythonLexer().get_tokens("x = 1"))'
         mapperatorinator cli --help > /dev/null
         cd ${self.outPath}
         python -c 'import runpy, torchcodec, torchaudio; runpy.run_path("web-ui.py"); import webview.platforms.qt'
