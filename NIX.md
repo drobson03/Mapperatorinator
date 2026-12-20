@@ -91,9 +91,48 @@ the automatic reward. This is a text review, not an audio or gameplay preview.
 GRPO normalizes rewards within each group, clips probability ratios at 0.8–1.2
 and penalizes KL divergence from the frozen base. Each group gets two optimizer
 steps by default. Ties count toward the group limit but skip optimization.
-Training stops at the group limit or the end of one dataset pass. The adapter
-is saved only at the end and only if at least one group had differing rewards.
-Evaluate it on held-out songs before relying on it.
+Training uses separate AdamW learning rates for V32 LoRA (`--lr 1e-5`), fusion
+projections (`--proj-lr 1e-4`), and fusion gates (`--gate-lr 1e-3`).
+Each group logs rewards, KL divergence, component gradient norms, clip fraction,
+and gate values to stdout and `<output>/metrics.jsonl`.
+
+Use `--save-every N` to write periodic checkpoints (`grpo_state.pt` alongside
+the adapter) and `--resume <dir>` to continue training from an existing adapter
+or checkpoint (pass the same output directory to continue in-place). Existing
+weight-only adapters without `grpo_state.pt` also resume cleanly.
+Training stops at the group limit, the end of one dataset pass, or Ctrl+C
+(saving the latest progress when at least one group updated).
+
+### Held-out evaluation and encoder ablations
+
+Pass `--eval-tracks N` to reserve disjoint tracks after `--tracks` and evaluate
+teacher-forced NLL, KL divergence, and sampled reward breakdowns on deterministic
+held-out windows (`--eval-windows`, `--eval-samples`, `--eval-every`).
+When auxiliary encoders are active, evaluation reports post-hoc branch ablations
+(`base`, `lora_only`, `lora+parakeet`, `lora+muscriptor`, `full`) and relative
+residual RMS per encoder.
+
+Evaluate an existing adapter without training:
+
+```sh
+nix run . -- grpo --lazer "$HOME/.local/share/osu" \
+  --resume "$HOME/my-adapter" \
+  --eval-only --ablate \
+  --cache "$HOME/features" \
+  --eval-start 100 --eval-tracks 20 --eval-windows 16
+```
+
+Run a controlled training ablation across `decoder_only`, `parakeet`,
+`muscriptor`, and `both` on identical splits, seeds, and cached features:
+
+```sh
+nix run . -- grpo --lazer "$HOME/.local/share/osu" "$HOME/ablation-runs" \
+  --ablate --cache "$HOME/features" \
+  --tracks 100 --eval-tracks 20 --eval-windows 16 --steps 100
+```
+
+Pass `--ablate-variants decoder_only parakeet` to run a subset of variants.
+The summary table is written to `<output>/ablation_summary.json`.
 
 Run the tiny offline CPU tests from a checkout with
 `nix develop -c python osuT5/test_grpo.py`. No V32 weights or dataset are needed.

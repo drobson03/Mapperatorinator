@@ -106,28 +106,75 @@ class Fusion(nn.Module):
         self.projections = nn.ModuleDict({n: nn.Linear(SOURCES[n][2], width, bias=False) for n in names})
         self.gates = nn.ParameterDict({n: nn.Parameter(torch.zeros(())) for n in names})
 
-    def forward(self, hidden, features):
-        for name, projection in self.projections.items():
-            x = features[name].to(projection.weight)
-            x = F.layer_norm(x, (x.size(-1),))
-            x = F.interpolate(x.transpose(1, 2), size=hidden.size(1), mode="linear", align_corners=False)
-            residual = self.gates[name].tanh() * projection(x.transpose(1, 2))
+    def _residual(self, name, hidden, features):
+        projection = self.projections[name]
+        x = features[name].to(projection.weight)
+        x = F.layer_norm(x, (x.size(-1),))
+        x = F.interpolate(x.transpose(1, 2), size=hidden.size(1), mode="linear", align_corners=False)
+        return self.gates[name].tanh() * projection(x.transpose(1, 2))
+
+    def forward(self, hidden, features, active=None):
+        names = list(self.projections) if active is None else list(active)
+        for name in names:
+            if name not in self.projections:
+                raise KeyError(f"Unknown auxiliary encoder for fusion: {name}")
+            residual = self._residual(name, hidden, features)
             hidden = hidden + residual.to(hidden)
         return hidden
 
+    @torch.no_grad()
+    def stats(self, hidden=None, features=None, active=None):
+        names = list(self.projections) if active is None else list(active)
+        hidden_rms = hidden.detach().float().pow(2).mean().sqrt().clamp_min(1e-8).item() if hidden is not None else None
+        result = {}
+        for name in names:
+            if name not in self.projections:
+                raise KeyError(f"Unknown auxiliary encoder for fusion: {name}")
+            entry = {
+                "gate": self.gates[name].detach().tanh().item(),
+                "proj_norm": self.projections[name].weight.detach().float().norm().item(),
+            }
+            if hidden is not None and features is not None and name in features:
+                residual_rms = self._residual(name, hidden, features).detach().float().pow(2).mean().sqrt().item()
+                entry["residual_rms"] = residual_rms
+                entry["relative_rms"] = residual_rms / hidden_rms
+            result[name] = entry
+        return result
+
     def save(self, directory):
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
         names = list(self.projections)
         manifest = {"version": VERSION, "sources": {n: list(SOURCES[n]) for n in names}}
-        save_file(self.state_dict(), Path(directory) / "fusion.safetensors")
-        (Path(directory) / "fusion.json").write_text(json.dumps(manifest, indent=2))
+        with TemporaryDirectory(dir=directory) as tmp:
+            weights_tmp = Path(tmp) / "fusion.safetensors"
+            manifest_tmp = Path(tmp) / "fusion.json"
+            save_file(self.state_dict(), weights_tmp)
+            manifest_tmp.write_text(json.dumps(manifest, indent=2))
+            os.replace(weights_tmp, directory / "fusion.safetensors")
+            os.replace(manifest_tmp, directory / "fusion.json")
 
 
-def load_fusion(model, directory):
-    manifest = json.loads((directory / "fusion.json").read_text())
+def read_fusion_sources(directory):
+    manifest_path = Path(directory) / "fusion.json"
+    if not manifest_path.is_file():
+        return None
+    manifest = json.loads(manifest_path.read_text())
     names = list(manifest["sources"])
     if manifest["version"] != VERSION or any(manifest["sources"][n] != list(SOURCES[n]) for n in names):
         raise ValueError("Incompatible auxiliary encoder versions")
+    return names
+
+
+def load_fusion(model, directory, *, trainable=False):
+    directory = Path(directory)
+    names = read_fusion_sources(directory)
+    if names is None:
+        raise FileNotFoundError(f"Missing fusion.json in {directory}")
     fusion = Fusion(names, model.config.hidden_size)
     fusion.load_state_dict(load_file(directory / "fusion.safetensors"))
-    model.audio_fusion = fusion.requires_grad_(False).eval().to(model.device)
-    model.audio_features = Features(names, os.getenv("MAPPER_FEATURE_CACHE"))
+    if trainable:
+        model.audio_fusion = fusion.requires_grad_(True).to(model.device)
+    else:
+        model.audio_fusion = fusion.requires_grad_(False).eval().to(model.device)
+        model.audio_features = Features(names, os.getenv("MAPPER_FEATURE_CACHE"))

@@ -1,31 +1,57 @@
-"""Single-device V32 LoRA fine-tuning on short osu!standard map continuations."""
+"""Single-device V32 LoRA fine-tuning, evaluation, and ablation on short MAP continuations."""
 import argparse
+import json
+import os
 from pathlib import Path
+from statistics import mean, pstdev
+from tempfile import TemporaryDirectory
 
 import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from torch.utils.data import DataLoader
 
-from osuT5.auxiliary import Features, Fusion, SOURCES
-from osuT5.grpo import hits, map_window, reward, sample, update
+from osuT5.auxiliary import Features, Fusion, SOURCES, load_fusion, read_fusion_sources
+from osuT5.grpo import (
+    build_optimizer,
+    evaluate_ablation,
+    evaluate_windows,
+    format_eval_table,
+    hits,
+    load_training_state,
+    map_window,
+    reward_breakdown,
+    sample,
+    save_training_state,
+    set_optimizer_lrs,
+    update,
+)
 from osuT5.utils import setup_args
 from osuT5.utils.model_utils import get_dataset, load_model_loaders, save_lora_checkpoint_metadata
 from osuT5.dataset.osu_parser import OsuParser
 
+ABLATION_VARIANTS = ("decoder_only", "parakeet", "muscriptor", "both")
 
-def config(dataset, tracks, device):
+
+def config(dataset, tracks, device, *, eval_start=0, eval_end=0, seed=None):
     root = Path(__file__).resolve().parents[1] / "configs/train"
     with initialize_config_dir(config_dir=str(root), version_base="1.1"):
         args = OmegaConf.to_object(compose(config_name="lora_v32"))
     args.device = "gpu" if device == "cuda" else "cpu"
-    args.data.train_dataset_path = str(dataset.resolve())
+    resolved = str(dataset.resolve())
+    args.data.train_dataset_path = resolved
+    args.data.train_dataset_start = 0
     args.data.train_dataset_end = tracks
+    args.data.test_dataset_path = resolved
+    args.data.test_dataset_start = eval_start
+    args.data.test_dataset_end = eval_end
     args.data.timing_random_offset = args.data.timing_random_offset_2 = 0
     args.data.snapping_random_prob = 0
     # The reference must be the unmodified checkpoint, even with adapters disabled.
     args.lora.update(init_lora_weights=True, lora_dropout=0.0)
+    if seed is not None:
+        args.seed = seed
     return args
 
 
@@ -37,12 +63,414 @@ def rate(notes):
             return int(value) / 5
 
 
-def main():
+def aux_names(aux):
+    if aux == "both":
+        return list(SOURCES)
+    return [aux] if aux else []
+
+
+def variant_spec(variant):
+    if variant == "decoder_only":
+        return [], True
+    return aux_names(variant), True
+
+
+def load_or_init_model(base, args, *, names, decoder_only, device, resume=None):
+    """Attach fresh or resumed LoRA + optional auxiliary fusion to a loaded base model."""
+    state = None
+    if resume is not None:
+        resume = Path(resume)
+        resumed_aux = read_fusion_sources(resume)
+        if resumed_aux is not None:
+            if names and set(names) != set(resumed_aux):
+                raise ValueError(
+                    f"Checkpoint fusion encoders {resumed_aux} do not match requested --aux {names}"
+                )
+            names = resumed_aux
+        model = PeftModel.from_pretrained(base, resume, is_trainable=True)
+        if resumed_aux is not None:
+            load_fusion(model, resume, trainable=True)
+        elif names:
+            if any(".encoder." in n for n, p in model.named_parameters() if p.requires_grad):
+                raise ValueError(
+                    "Cannot attach auxiliary fusion to a resumed adapter that trains V32 encoder weights"
+                )
+            model.audio_fusion = Fusion(names, base.config.hidden_size).to(device)
+        model.eval()
+        state = load_training_state(resume)
+        return model, names, state
+
+    lora_cfg = dict(args.lora)
+    if names or decoder_only:
+        # The same frozen V32 encoder state is shared by policy and reference.
+        lora_cfg["target_modules"] = r".*\.decoder\..*\.(Wq|Wkv|Wqkv|Wo)"
+    model = get_peft_model(base, LoraConfig(**lora_cfg))
+    if names:
+        model.audio_fusion = Fusion(names, base.config.hidden_size).to(device)
+    model.eval()
+    return model, names, state
+
+
+def restore_optimizer(optimizer, state, *, lr, proj_lr, gate_lr):
+    """Restore saved AdamW moments when compatible, then enforce current CLI learning rates."""
+    if state is None or "optimizer" not in state:
+        return False
+    try:
+        optimizer.load_state_dict(state["optimizer"])
+    except (ValueError, KeyError) as error:
+        print(f"Warning: starting fresh optimizer state ({error})", flush=True)
+        return False
+    set_optimizer_lrs(optimizer, lr=lr, proj_lr=proj_lr, gate_lr=gate_lr)
+    return True
+
+
+def append_metrics(output, records):
+    if not records:
+        return
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / "metrics.jsonl").open("a", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+    records.clear()
+
+
+def save_checkpoint(output, model, optimizer, args, *, groups, updates, seed, names, generator, pending_metrics):
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(output)
+    if names and hasattr(model, "audio_fusion"):
+        model.audio_fusion.save(output)
+    save_lora_checkpoint_metadata(output, args)
+    save_training_state(
+        output,
+        optimizer=optimizer,
+        groups=groups,
+        updates=updates,
+        seed=seed,
+        aux=names,
+        generator=generator,
+    )
+    append_metrics(output, pending_metrics)
+
+
+def write_json_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        temp = Path(tmp) / path.name
+        temp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temp, path)
+
+
+def collect_eval_windows(
+    dataset,
+    tokenizer,
+    args,
+    *,
+    max_windows,
+    tokens,
+    device,
+    base_encoder=None,
+    features=None,
+    precompute=False,
+):
+    windows = []
+    count = 0
+    for batch in DataLoader(dataset, batch_size=1):
+        window = map_window(batch, tokenizer, tokens)
+        if window is None:
+            continue
+        prefix, conditions, target = window
+        reference, _ = hits(target, tokenizer, args.data)
+        if len(reference) < 2:
+            continue
+        if precompute:
+            if features is not None and features.names:
+                features(conditions["frames"].to(device))
+            count += 1
+            print(f"Cached eval window {count}", flush=True)
+            if count >= max_windows:
+                break
+            continue
+        prefix = prefix.to(device)
+        conditions = {k: v.to(device) for k, v in conditions.items()}
+        if base_encoder is not None:
+            auxiliary = features(conditions["frames"]) if (features is not None and features.names) else None
+            with torch.no_grad():
+                encoded = base_encoder(**conditions, return_dict=True)
+            cond = {"encoder_outputs": encoded}
+            if auxiliary is not None:
+                cond["aux_features"] = auxiliary
+        else:
+            cond = conditions
+        windows.append((prefix, cond, target, reference))
+        if len(windows) >= max_windows:
+            break
+    return count if precompute else windows
+
+
+def filter_eval_windows(windows, names):
+    """Project shared eval windows down to a specific variant's auxiliary feature subset."""
+    filtered = []
+    for prefix, conditions, target, reference in windows:
+        if names:
+            cond = {
+                "encoder_outputs": conditions["encoder_outputs"],
+                "aux_features": {n: conditions["aux_features"][n] for n in names},
+            }
+        elif "encoder_outputs" in conditions:
+            cond = {"encoder_outputs": conditions["encoder_outputs"]}
+        else:
+            cond = conditions
+        filtered.append((prefix, cond, target, reference))
+    return filtered
+
+
+def format_step_log(group, metrics, scores, has_fusion):
+    reward_str = ", ".join(f"{s:.3f}" for s in scores)
+    parts = [
+        f"group={group}",
+        f"updated={metrics.updated}",
+        f"reward={mean(scores):.4f} [{reward_str}]",
+    ]
+    if metrics.updated:
+        parts.append(f"kl={metrics.kl:.5f}")
+        if has_fusion:
+            parts.append(
+                f"grad={metrics.grad_norm:.3f} "
+                f"(lora={metrics.lora_grad_norm:.3f} proj={metrics.proj_grad_norm:.3f} gate={metrics.gate_grad_norm:.3f})"
+            )
+        else:
+            parts.append(f"grad={metrics.grad_norm:.3f}")
+        parts.append(f"clip={metrics.clip_frac:.2f}")
+    if metrics.gates:
+        gate_str = ", ".join(f"{k}: {v:.5f}" for k, v in metrics.gates.items())
+        parts.append(f"gates={{{gate_str}}}")
+    return " ".join(parts)
+
+
+def run_training(
+    *,
+    base,
+    tokenizer,
+    args,
+    opts,
+    names,
+    decoder_only,
+    output,
+    features,
+    eval_windows=None,
+    resume=None,
+    ablate_eval=False,
+):
+    model, names, state = load_or_init_model(
+        base,
+        args,
+        names=names,
+        decoder_only=decoder_only,
+        device=opts.device,
+        resume=resume,
+    )
+    optimizer = build_optimizer(model, lr=opts.lr, proj_lr=opts.proj_lr, gate_lr=opts.gate_lr)
+    start_groups = int(state.get("groups", 0)) if state else 0
+    start_updates = int(state.get("updates", 0)) if state else 0
+    resumed_opt = restore_optimizer(
+        optimizer, state, lr=opts.lr, proj_lr=opts.proj_lr, gate_lr=opts.gate_lr
+    )
+    if resume is not None:
+        print(
+            f"Resumed adapter from {resume} "
+            f"(prior_groups={start_groups}, prior_updates={start_updates}, optimizer_restored={resumed_opt})",
+            flush=True,
+        )
+
+    # Reproduce the same shuffled, augmented windows as the precompute pass.
+    setup_args(args)
+    generator = torch.Generator(device=opts.device).manual_seed(args.seed)
+    if state is not None and state.get("generator_state") is not None and opts.seed is None:
+        generator.set_state(state["generator_state"])
+
+    skip_windows = (
+        opts.skip_groups
+        if opts.skip_groups is not None
+        else (start_groups if (state is not None and opts.seed is None) else 0)
+    )
+
+    dataset = get_dataset(args, test=False, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
+    dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
+    if not dataset.end:
+        raise ValueError("Empty MMRS dataset")
+
+    pending_metrics = []
+    checkpoint_written = output.exists()
+
+    def run_eval(step_label):
+        if not eval_windows:
+            return None
+        if ablate_eval and names:
+            results = evaluate_ablation(
+                model,
+                eval_windows,
+                tokenizer,
+                args.data,
+                samples_per_window=opts.eval_samples,
+                seed=args.seed,
+            )
+        else:
+            ref_cache = []
+            base_res = evaluate_windows(
+                model,
+                eval_windows,
+                tokenizer,
+                args.data,
+                samples_per_window=opts.eval_samples,
+                seed=args.seed,
+                disable_adapter=True,
+                collect_ref_log_probs=ref_cache,
+            )
+            policy_res = evaluate_windows(
+                model,
+                eval_windows,
+                tokenizer,
+                args.data,
+                samples_per_window=opts.eval_samples,
+                seed=args.seed,
+                disable_adapter=False,
+                ref_log_probs=ref_cache,
+            )
+            base_res["reward_delta"] = 0.0
+            base_res["nll_delta"] = 0.0
+            policy_res["reward_delta"] = policy_res["reward"] - base_res["reward"]
+            policy_res["nll_delta"] = policy_res["nll"] - base_res["nll"]
+            results = {"base": base_res, "policy": policy_res}
+        print(f"\nHeld-out eval @ group={step_label}:\n{format_eval_table(results)}\n", flush=True)
+        pending_metrics.append({"type": "eval", "group": step_label, "results": results})
+        if checkpoint_written:
+            append_metrics(output, pending_metrics)
+        return results
+
+    if eval_windows and opts.eval_every > 0:
+        run_eval(start_groups)
+
+    seen_usable = 0
+    run_groups = 0
+    run_updates = 0
+    total_groups = start_groups
+    total_updates = start_updates
+    interrupted = False
+
+    try:
+        for batch in DataLoader(dataset, batch_size=1):
+            window = map_window(batch, tokenizer, opts.tokens)
+            if window is None:
+                continue
+            prefix, conditions, target = window
+            reference, _ = hits(target, tokenizer, args.data)
+            if len(reference) < 2:
+                continue
+            if seen_usable < skip_windows:
+                seen_usable += 1
+                continue
+            seen_usable += 1
+            prefix = prefix.to(opts.device)
+            conditions = {k: v.to(opts.device) for k, v in conditions.items()}
+            if names or decoder_only:
+                auxiliary = features(conditions["frames"]) if names else None
+                with torch.no_grad():
+                    encoded = base.get_encoder()(**conditions, return_dict=True)
+                conditions = {"encoder_outputs": encoded}
+                if auxiliary is not None:
+                    conditions["aux_features"] = auxiliary
+            group = sample(model, prefix, conditions, tokenizer, opts.group, len(target), generator)
+            scores = []
+            breakdowns = []
+            for actions in group:
+                notes, errors = hits(actions.tolist(), tokenizer, args.data)
+                breakdown = reward_breakdown(notes, errors, reference)
+                score = breakdown["total"]
+                if opts.rate:
+                    score = .5 * (score + rate(notes))
+                scores.append(score)
+                breakdowns.append(breakdown)
+            metrics = update(
+                model, optimizer, prefix, conditions, group, scores,
+                tokenizer.pad_id, opts.beta, opts.epochs,
+            )
+            run_groups += 1
+            total_groups = start_groups + run_groups
+            if metrics.updated:
+                run_updates += 1
+                total_updates = start_updates + run_updates
+            record = {
+                "type": "train",
+                "group": total_groups,
+                "rewards": scores,
+                "reward_mean": mean(scores),
+                "reward_max": max(scores),
+                "reward_std": pstdev(scores),
+                "timing": mean(b["timing"] for b in breakdowns),
+                "density": mean(b["density"] for b in breakdowns),
+                "flow": mean(b["flow"] for b in breakdowns),
+                "variety": mean(b["variety"] for b in breakdowns),
+                "penalty": mean(b["penalty"] for b in breakdowns),
+                "valid_rate": mean(b["valid"] for b in breakdowns),
+                **metrics.to_dict(),
+            }
+            pending_metrics.append(record)
+            print(format_step_log(total_groups, metrics, scores, bool(names)), flush=True)
+            if checkpoint_written:
+                append_metrics(output, pending_metrics)
+            if opts.save_every > 0 and run_groups % opts.save_every == 0 and run_groups < opts.steps and total_updates > 0:
+                save_checkpoint(
+                    output, model, optimizer, args,
+                    groups=total_groups, updates=total_updates, seed=args.seed,
+                    names=names, generator=generator, pending_metrics=pending_metrics,
+                )
+                checkpoint_written = True
+                print(f"Saved checkpoint at group={total_groups} to {output}", flush=True)
+            if eval_windows and opts.eval_every > 0 and run_groups % opts.eval_every == 0 and run_groups < opts.steps:
+                run_eval(total_groups)
+            if run_groups >= opts.steps:
+                break
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\nInterrupted; saving latest progress if available...", flush=True)
+
+    final_eval = None
+    if not interrupted and eval_windows and total_updates > 0:
+        final_eval = run_eval(total_groups)
+
+    if not total_updates:
+        raise SystemExit("No informative groups. Check the MMRS data or increase --tokens/--group.")
+
+    save_checkpoint(
+        output, model, optimizer, args,
+        groups=total_groups, updates=total_updates, seed=args.seed,
+        names=names, generator=generator, pending_metrics=pending_metrics,
+    )
+    print(f"Saved adapter from {total_updates} informative groups to {output}", flush=True)
+    return model, final_eval
+
+
+def unwrap_base_model(model):
+    """Strip LoRA adapters and auxiliary fusion so the base model can be reused cleanly."""
+    if hasattr(model, "audio_fusion"):
+        delattr(model, "audio_fusion")
+    base = model.unload() if hasattr(model, "unload") else model
+    for attr in ("audio_fusion", "peft_config", "_hf_peft_config_loaded"):
+        if attr in vars(base) or attr in getattr(base, "_modules", {}):
+            delattr(base, attr)
+    base.eval()
+    return base
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="Local MMRS dataset or lazer root with --lazer")
     parser.add_argument("--lazer", action="store_true", help="Read a closed osu!lazer library")
     parser.add_argument("--index-only", action="store_true", help="Refresh the lazer index without models")
-    parser.add_argument("output", type=Path, nargs="?", help="New directory for the adapter")
+    parser.add_argument("output", type=Path, nargs="?", help="Output directory for adapter or ablation suite")
     parser.add_argument("--aux", choices=[*SOURCES, "both"], help="Frozen auxiliary audio features")
     parser.add_argument("--decoder-only", action="store_true", help="Freeze V32 encoder for a matched baseline")
     parser.add_argument("--cache", type=Path, help="Directory for per-window feature tensors")
@@ -50,17 +478,73 @@ def main():
     mode.add_argument("--precompute", action="store_true", help="Populate cache without loading V32 weights")
     mode.add_argument("--cached-only", action="store_true", help="Fail on cache miss instead of loading encoders")
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
-    parser.add_argument("--tracks", type=int, default=10, help="Exclusive dataset end index")
-    parser.add_argument("--steps", type=int, default=10, help="Maximum groups, including ties")
+    parser.add_argument("--tracks", type=int, default=10, help="Exclusive training dataset end index")
+    parser.add_argument("--steps", type=int, default=10, help="Groups to run in this invocation, including ties")
     parser.add_argument("--group", type=int, default=4)
     parser.add_argument("--tokens", type=int, default=96)
     parser.add_argument("--epochs", type=int, default=2, help="Policy updates per rollout group")
-    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--lr", type=float, default=1e-5, help="V32 LoRA learning rate")
+    parser.add_argument("--proj-lr", type=float, default=1e-4, help="Fusion projection learning rate")
+    parser.add_argument("--gate-lr", type=float, default=1e-3, help="Fusion gate learning rate")
     parser.add_argument("--beta", type=float, default=.04, help="KL penalty")
     parser.add_argument("--rate", action="store_true", help="Blend manual ratings with automatic rewards")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed override")
+    parser.add_argument("--resume", type=Path, help="Existing adapter/checkpoint directory to resume or evaluate")
+    parser.add_argument("--skip-groups", type=int, default=None, help="Usable windows to skip before training")
+    parser.add_argument("--save-every", type=int, default=0, help="Save checkpoint every N groups (0 = end only)")
+    parser.add_argument("--eval-tracks", type=int, default=0, help="Number of held-out tracks to evaluate")
+    parser.add_argument("--eval-start", type=int, default=None, help="Held-out start track index (default: --tracks)")
+    parser.add_argument("--eval-windows", type=int, default=16, help="Held-out map windows to evaluate")
+    parser.add_argument("--eval-samples", type=int, default=2, help="Sampled continuations per held-out window")
+    parser.add_argument("--eval-every", type=int, default=0, help="Run held-out eval every N groups (0 = end only)")
+    parser.add_argument("--eval-only", action="store_true", help="Evaluate --resume (or stock V32) without training")
+    parser.add_argument("--eval-out", type=Path, help="Optional JSON path for --eval-only results")
+    parser.add_argument(
+        "--ablate",
+        action="store_true",
+        help="With --eval-only: post-hoc gate ablation; otherwise: train & compare encoder variants",
+    )
+    parser.add_argument(
+        "--ablate-variants",
+        nargs="+",
+        choices=list(ABLATION_VARIANTS),
+        default=None,
+        help="Variants to run in training --ablate mode",
+    )
+    return parser
+
+
+def resolve_track_splits(dataset_path, *, train_tracks, eval_tracks, eval_start, eval_only):
+    import pandas as pd
+    total_tracks = pd.read_parquet(dataset_path / "metadata.parquet", columns=["BeatmapSetId"])["BeatmapSetId"].nunique()
+    if not total_tracks:
+        raise ValueError("Empty MMRS dataset")
+    train_end = min(train_tracks, total_tracks)
+    if eval_tracks == 0:
+        return train_end, 0, 0
+    if eval_start is None:
+        start = 0 if eval_only else train_end
+    else:
+        start = eval_start
+    if not eval_only and start < train_end:
+        raise ValueError(
+            f"Held-out --eval-start ({start}) overlaps training tracks [0, {train_end})"
+        )
+    if start >= total_tracks:
+        raise ValueError(
+            f"Dataset has {total_tracks} track(s); reduce --tracks or --eval-start so held-out tracks exist"
+        )
+    end = min(start + eval_tracks, total_tracks)
+    return train_end, start, end
+
+
+def main():
+    parser = build_parser()
     opts = parser.parse_args()
-    if opts.index_only and (not opts.lazer or opts.output or opts.precompute or opts.cached_only):
-        parser.error("Use --index-only with --lazer and no adapter output or feature mode")
+    if opts.index_only and (
+        not opts.lazer or opts.output or opts.precompute or opts.cached_only or opts.eval_only or opts.ablate
+    ):
+        parser.error("Use --index-only with --lazer and no adapter output, eval, ablation, or feature mode")
     if opts.lazer:
         from osuT5.dataset.lazer import index_lazer
         try:
@@ -73,103 +557,278 @@ def main():
             maps = pd.read_parquet(opts.dataset / "metadata.parquet", columns=["BeatmapSetId"])
             print(f"{len(maps)} osu!standard map(s) across {maps.BeatmapSetId.nunique()} audio group(s)")
             return
-    if opts.group < 2 or min(opts.tracks, opts.steps, opts.tokens, opts.epochs) < 1:
+
+    training_ablation = opts.ablate and not opts.eval_only
+    if opts.ablate_variants and not training_ablation:
+        parser.error("--ablate-variants requires training --ablate (without --eval-only)")
+    if opts.eval_out and not opts.eval_only:
+        parser.error("--eval-out requires --eval-only")
+    if opts.group < 2 or min(opts.tracks, opts.steps, opts.tokens, opts.epochs, opts.eval_windows, opts.eval_samples) < 1:
         parser.error("Use at least two candidates and positive counts")
-    if not 0 < opts.lr < 1 or not 0 <= opts.beta < float("inf"):
+    if min(opts.save_every, opts.eval_tracks, opts.eval_every) < 0:
+        parser.error("Counts must be non-negative")
+    if opts.eval_start is not None and opts.eval_start < 0:
+        parser.error("--eval-start must be non-negative")
+    if opts.skip_groups is not None and opts.skip_groups < 0:
+        parser.error("--skip-groups must be non-negative")
+    if not (0 < opts.lr < 1 and 0 < opts.proj_lr < 1 and 0 < opts.gate_lr < 1) or not 0 <= opts.beta < float("inf"):
         parser.error("Invalid learning rate or KL penalty")
-    if (opts.precompute or opts.cached_only) and not (opts.cache and opts.aux):
-        parser.error("Cache modes require --aux and --cache")
+
+    if opts.eval_only:
+        if opts.precompute or opts.rate or opts.output:
+            parser.error("--eval-only cannot be combined with --precompute, --rate, or positional output")
+        if opts.eval_tracks < 1:
+            parser.error("--eval-only requires --eval-tracks >= 1")
+    if training_ablation:
+        if opts.aux or opts.decoder_only or opts.resume or opts.precompute or opts.rate:
+            parser.error("Training --ablate manages variants automatically; omit --aux, --decoder-only, --resume, --precompute, and --rate")
+        if opts.eval_tracks < 1:
+            parser.error("Training --ablate requires --eval-tracks >= 1 to compare variants on held-out tracks")
+
+    if opts.resume is not None:
+        if not (opts.resume / "adapter_config.json").is_file():
+            parser.error(f"Expected adapter_config.json inside --resume directory: {opts.resume}")
+        if opts.precompute:
+            parser.error("Cannot combine --resume with --precompute")
+
+    resumed_aux = read_fusion_sources(opts.resume) if opts.resume is not None else None
+    requested_names = aux_names(opts.aux)
+    if resumed_aux is not None:
+        if requested_names and set(requested_names) != set(resumed_aux):
+            parser.error(f"--aux {opts.aux} conflicts with checkpoint fusion encoders {resumed_aux}")
+        names = resumed_aux
+    else:
+        names = requested_names
+
+    variants = list(opts.ablate_variants or ABLATION_VARIANTS) if training_ablation else []
+    ablation_aux = [n for n in SOURCES if any(n in variant_spec(v)[0] for v in variants)]
+    effective_aux = ablation_aux if training_ablation else names
+
+    if (opts.precompute or opts.cached_only) and not (opts.cache and effective_aux):
+        parser.error("Cache modes require --cache and auxiliary encoders (--aux, resumed fusion, or --ablate)")
     if opts.precompute and opts.output:
         parser.error("Omit the adapter output directory for --precompute")
-    if opts.cache and not opts.aux:
-        parser.error("--cache requires --aux")
+    if opts.cache and not effective_aux:
+        parser.error("--cache requires auxiliary encoders (--aux, resumed fusion, or --ablate)")
     if opts.cache and opts.output and opts.cache.resolve().is_relative_to(opts.output.resolve()):
-        parser.error("Keep the cache outside the new adapter directory")
-    if not opts.precompute and (not opts.output or opts.output.exists()):
-        parser.error("Provide an existing dataset directory and a new output path")
+        parser.error("Keep the cache outside the output directory")
+    if not opts.precompute and not opts.eval_only:
+        if not opts.output:
+            parser.error("Provide an output directory")
+        in_place_resume = opts.resume is not None and opts.output.resolve() == opts.resume.resolve()
+        if opts.output.exists() and not in_place_resume:
+            parser.error("Output directory already exists (pass --resume with the same path to continue in-place)")
     if not (opts.dataset / "metadata.parquet").is_file():
         parser.error("Expected metadata.parquet in the MMRS dataset directory")
     if opts.device == "cuda" and not torch.cuda.is_available():
         parser.error("No CUDA device available")
-    args = config(opts.dataset, opts.tracks, opts.device)
+
+    try:
+        train_end, eval_start, eval_end = resolve_track_splits(
+            opts.dataset,
+            train_tracks=opts.tracks,
+            eval_tracks=opts.eval_tracks,
+            eval_start=opts.eval_start,
+            eval_only=opts.eval_only,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+
+    args = config(
+        opts.dataset,
+        train_end,
+        opts.device,
+        eval_start=eval_start,
+        eval_end=eval_end,
+        seed=opts.seed,
+    )
     if opts.lazer:
         # Lazer stores a single normal-speed star rating.
         args.data.dt_augment_prob = 0
         args.data.ranked_statuses = None
     setup_args(args)
-    names = list(SOURCES) if opts.aux == "both" else ([opts.aux] if opts.aux else [])
-    features = Features(names, opts.cache, require_cached=opts.cached_only)
+
+    features = Features(effective_aux, opts.cache, require_cached=opts.cached_only)
     model_loader, tokenizer_loader = load_model_loaders(
-        args.pretrained_path, args, device=torch.device(opts.device),
-        attn_implementation="sdpa", gamemode=0)
+        args.pretrained_path,
+        args,
+        device=torch.device(opts.device),
+        attn_implementation="sdpa",
+        gamemode=0,
+    )
     tokenizer = tokenizer_loader()
-    if not opts.precompute:
-        base = model_loader()
-        if names or opts.decoder_only:
-            # The same frozen V32 encoder state is shared by policy and reference.
-            args.lora["target_modules"] = r".*\.decoder\..*\.(Wq|Wkv|Wqkv|Wo)"
-        model = get_peft_model(base, LoraConfig(**args.lora))
-        if names:
-            model.audio_fusion = Fusion(names, base.config.hidden_size).to(opts.device)
-        model.eval()
-        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
-                                      lr=opts.lr, weight_decay=0)
-    # Reproduce the same shuffled, augmented windows in the separate cache pass.
-    setup_args(args)
-    generator = torch.Generator(device=opts.device).manual_seed(args.seed)
-    dataset = get_dataset(args, test=False, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
-    dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
-    if not dataset.end:
-        parser.error("Empty MMRS dataset")
-    groups = updates = 0
-    for batch in DataLoader(dataset, batch_size=1):
-        window = map_window(batch, tokenizer, opts.tokens)
-        if window is None:
-            continue
-        prefix, conditions, target = window
-        reference, _ = hits(target, tokenizer, args.data)
-        if len(reference) < 2:
-            continue
-        prefix = prefix.to(opts.device)
-        conditions = {k: v.to(opts.device) for k, v in conditions.items()}
-        if names:
-            auxiliary = features(conditions["frames"])
-            if opts.precompute:
-                groups += 1
-                print(f"Cached window {groups}", flush=True)
-                if groups >= opts.steps:
-                    break
-                continue
-            with torch.no_grad():
-                encoded = base.get_encoder()(**conditions, return_dict=True)
-            conditions = {"encoder_outputs": encoded, "aux_features": auxiliary}
-        group = sample(model, prefix, conditions, tokenizer, opts.group, len(target), generator)
-        scores = []
-        for actions in group:
-            notes, errors = hits(actions.tolist(), tokenizer, args.data)
-            score = reward(notes, errors, reference)
-            if opts.rate:
-                score = .5 * (score + rate(notes))
-            scores.append(score)
-        changed = update(model, optimizer, prefix, conditions, group, scores,
-                         tokenizer.pad_id, opts.beta, opts.epochs)
-        groups += 1
-        updates += int(changed)
-        print(f"group={groups} updated={changed} rewards={scores}", flush=True)
-        if groups >= opts.steps:
-            break
+
     if opts.precompute:
+        setup_args(args)
+        dataset = get_dataset(args, test=False, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
+        dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
+        groups = 0
+        for batch in DataLoader(dataset, batch_size=1):
+            window = map_window(batch, tokenizer, opts.tokens)
+            if window is None:
+                continue
+            _, conditions, target = window
+            reference, _ = hits(target, tokenizer, args.data)
+            if len(reference) < 2:
+                continue
+            features(conditions["frames"].to(opts.device))
+            groups += 1
+            print(f"Cached window {groups}", flush=True)
+            if groups >= opts.steps:
+                break
+        if eval_end > eval_start:
+            eval_dataset = get_dataset(args, test=True, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
+            collect_eval_windows(
+                eval_dataset,
+                tokenizer,
+                args,
+                max_windows=opts.eval_windows,
+                tokens=opts.tokens,
+                device=opts.device,
+                features=features,
+                precompute=True,
+            )
         if not groups:
             raise SystemExit("No usable map windows found")
         return
-    if not updates:
-        raise SystemExit("No informative groups. Check the MMRS data or increase --tokens/--group.")
-    opts.output.mkdir(parents=True)
-    model.save_pretrained(opts.output)
-    if names:
-        model.audio_fusion.save(opts.output)
-    save_lora_checkpoint_metadata(opts.output, args)
-    print(f"Saved adapter from {updates} informative groups to {opts.output}")
+
+    base = model_loader()
+
+    eval_windows = None
+    if eval_end > eval_start:
+        eval_dataset = get_dataset(args, test=True, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
+        freeze_encoder_for_eval = bool(effective_aux) or opts.decoder_only or training_ablation
+        eval_windows = collect_eval_windows(
+            eval_dataset,
+            tokenizer,
+            args,
+            max_windows=opts.eval_windows,
+            tokens=opts.tokens,
+            device=opts.device,
+            base_encoder=base.get_encoder() if freeze_encoder_for_eval else None,
+            features=features if effective_aux else None,
+        )
+        if not eval_windows:
+            raise SystemExit("No usable held-out eval windows found")
+        print(
+            f"Prepared {len(eval_windows)} held-out window(s) from tracks [{eval_start}, {eval_end})",
+            flush=True,
+        )
+
+    if opts.eval_only:
+        if opts.resume is not None:
+            model, names, _ = load_or_init_model(
+                base,
+                args,
+                names=names,
+                decoder_only=opts.decoder_only,
+                device=opts.device,
+                resume=opts.resume,
+            )
+            if opts.ablate:
+                results = evaluate_ablation(
+                    model,
+                    eval_windows,
+                    tokenizer,
+                    args.data,
+                    samples_per_window=opts.eval_samples,
+                    seed=args.seed,
+                )
+            else:
+                ref_cache = []
+                base_res = evaluate_windows(
+                    model,
+                    eval_windows,
+                    tokenizer,
+                    args.data,
+                    samples_per_window=opts.eval_samples,
+                    seed=args.seed,
+                    disable_adapter=True,
+                    collect_ref_log_probs=ref_cache,
+                )
+                policy_res = evaluate_windows(
+                    model,
+                    eval_windows,
+                    tokenizer,
+                    args.data,
+                    samples_per_window=opts.eval_samples,
+                    seed=args.seed,
+                    disable_adapter=False,
+                    ref_log_probs=ref_cache,
+                )
+                base_res["reward_delta"] = 0.0
+                base_res["nll_delta"] = 0.0
+                policy_res["reward_delta"] = policy_res["reward"] - base_res["reward"]
+                policy_res["nll_delta"] = policy_res["nll"] - base_res["nll"]
+                results = {"base": base_res, "policy": policy_res}
+        else:
+            base_res = evaluate_windows(
+                base,
+                eval_windows,
+                tokenizer,
+                args.data,
+                samples_per_window=opts.eval_samples,
+                seed=args.seed,
+                disable_adapter=True,
+            )
+            base_res["reward_delta"] = 0.0
+            base_res["nll_delta"] = 0.0
+            results = {"base": base_res}
+        print(f"\nHeld-out evaluation:\n{format_eval_table(results)}", flush=True)
+        if opts.eval_out:
+            write_json_atomic(opts.eval_out, results)
+            print(f"Saved evaluation results to {opts.eval_out}", flush=True)
+        return
+
+    if training_ablation:
+        opts.output.mkdir(parents=True, exist_ok=True)
+        summary = {}
+        posthoc = {}
+        for variant in variants:
+            v_names, v_decoder_only = variant_spec(variant)
+            print(f"\n=== Ablation variant: {variant} (aux={v_names or 'none'}) ===", flush=True)
+            v_features = Features(v_names, opts.cache, require_cached=opts.cached_only)
+            v_features.providers = {k: v for k, v in features.providers.items() if k in v_names}
+            v_eval_windows = filter_eval_windows(eval_windows, v_names)
+            model, v_eval = run_training(
+                base=base,
+                tokenizer=tokenizer,
+                args=args,
+                opts=opts,
+                names=v_names,
+                decoder_only=v_decoder_only,
+                output=opts.output / variant,
+                features=v_features,
+                eval_windows=v_eval_windows,
+                ablate_eval=(len(v_names) > 1),
+            )
+            features.providers.update(v_features.providers)
+            if v_eval is not None:
+                if "base" not in summary:
+                    summary["base"] = v_eval["base"]
+                key = "full" if "full" in v_eval else "policy"
+                summary[variant] = v_eval[key]
+                if len(v_names) > 1:
+                    posthoc[variant] = v_eval
+            base = unwrap_base_model(model)
+        print(f"\n=== Ablation comparison ===\n{format_eval_table(summary)}", flush=True)
+        write_json_atomic(opts.output / "ablation_summary.json", {"variants": summary, "posthoc": posthoc})
+        print(f"Saved ablation summary to {opts.output / 'ablation_summary.json'}", flush=True)
+        return
+
+    run_training(
+        base=base,
+        tokenizer=tokenizer,
+        args=args,
+        opts=opts,
+        names=names,
+        decoder_only=opts.decoder_only,
+        output=opts.output,
+        features=features,
+        eval_windows=eval_windows,
+        resume=opts.resume,
+        ablate_eval=bool(names),
+    )
 
 
 if __name__ == "__main__":

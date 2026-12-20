@@ -9,7 +9,7 @@ import torch
 from transformers import ParakeetEncoderConfig, ParakeetEncoder, ParakeetFeatureExtractor
 from muscriptor.transcription_model import TranscriptionModel, _build_model, _ModelConfig
 from muscriptor.tokenizer.mt3 import MT3Tokenizer
-from osuT5.auxiliary import Features, Fusion, SOURCES, load_fusion, music_states, parakeet
+from osuT5.auxiliary import Features, Fusion, SOURCES, load_fusion, music_states, parakeet, read_fusion_sources
 from osuT5.model.configuration_mapperatorinator import MapperatorinatorConfig, VarWhisperConfig
 from osuT5.model.modeling_mapperatorinator import Mapperatorinator
 
@@ -81,11 +81,38 @@ class AuxiliaryTests(unittest.TestCase):
                 with torch.no_grad():
                     gate.fill_(.5)
             fusion.save(directory)
+            self.assertEqual(read_fusion_sources(directory), list(SOURCES))
+            with TemporaryDirectory() as empty:
+                self.assertIsNone(read_fusion_sources(empty))
+
+            # Active-subset ablation and branch RMS diagnostics.
+            torch.testing.assert_close(fusion(hidden, inputs, active=()), hidden)
+            only_p = fusion(hidden, inputs, active=("parakeet",))
+            only_m = fusion(hidden, inputs, active=("muscriptor",))
+            both = fusion(hidden, inputs)
+            self.assertFalse(torch.equal(only_p, hidden))
+            self.assertFalse(torch.equal(only_m, hidden))
+            torch.testing.assert_close(both, hidden + (only_p - hidden) + (only_m - hidden))
+            with self.assertRaises(KeyError):
+                fusion(hidden, inputs, active=("unknown",))
+            stats = fusion.stats(hidden, inputs)
+            self.assertEqual(set(stats), set(SOURCES))
+            for name in SOURCES:
+                self.assertAlmostEqual(stats[name]["gate"], torch.tensor(.5).tanh().item(), places=6)
+                self.assertGreater(stats[name]["proj_norm"], 0)
+                self.assertGreater(stats[name]["relative_rms"], 0)
+
             target = SimpleNamespace(config=SimpleNamespace(hidden_size=16), device="cpu")
             load_fusion(target, directory)
             actual = target.audio_fusion(hidden, inputs)
             self.assertFalse(torch.equal(hidden, actual))
             torch.testing.assert_close(actual, fusion(hidden, inputs))
+            self.assertTrue(all(not p.requires_grad for p in target.audio_fusion.parameters()))
+
+            trainable_target = SimpleNamespace(config=SimpleNamespace(hidden_size=16), device="cpu")
+            load_fusion(trainable_target, directory, trainable=True)
+            self.assertTrue(all(p.requires_grad for p in trainable_target.audio_fusion.parameters()))
+            torch.testing.assert_close(trainable_target.audio_fusion(hidden, inputs), both)
 
 
 if __name__ == "__main__":
