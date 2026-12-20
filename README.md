@@ -293,6 +293,8 @@ This is useful for songs with variable BPM, or songs with BPM changes. The resul
 
 ## Training
 
+For experimental V32 LoRA reinforcement learning, see [GRPO fine-tuning](NIX.md#experimental-grpo-fine-tuning).
+
 The instruction below creates a training environment on your local machine.
 
 ### 1. Clone the repository

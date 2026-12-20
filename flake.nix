@@ -91,6 +91,7 @@
             mv -Tn "$tmp" "$root/app"
           fi
           case "''${1:-}" in
+            grpo) shift; exec python "$root/app/osuT5/train_grpo.py" "$@" ;;
             cli) shift; script=inference.py ;;
             mai-mod) shift; script=mai_mod.py ;;
             *) script=web-ui.py ;;
