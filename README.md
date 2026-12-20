@@ -46,6 +46,8 @@ This project is built upon [osuT5](https://github.com/gyataro/osuT5) and [osu-di
 
 ## Installation
 
+On **NixOS**, see the [Nix flake instructions](NIX.md) for CUDA support and a development shell.
+
 The instruction below allows you to generate beatmaps on your local machine, alternatively you can run it in the cloud with the [colab notebook](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mapperatorinator_inference.ipynb).
 
 ### 1. Clone the repository
