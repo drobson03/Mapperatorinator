@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import multiprocessing
 import sys
@@ -644,14 +645,27 @@ def get_server_address(
     if effective_lora_path:
         effective_lora_str = effective_lora_path.as_posix() if isinstance(effective_lora_path, Path) else str(effective_lora_path)
         ckpt_path_str = f"{ckpt_path_str}__lora__{effective_lora_str}"
+    raw_key = ckpt_path_str
     ckpt_path_str = ckpt_path_str.replace(" ", "_").replace("/", "_").replace("\\", "_").replace(".", "_")
     # Check if the OS supports Unix sockets
     if os.name == 'posix':
-        # Use a Unix socket for Linux and macOS
-        return f"/tmp/{ckpt_path_str}.sock"
+        # Use a Unix socket for Linux and macOS (sun_path limit is 108 bytes on Linux, 104 on macOS)
+        socket_path = f"/tmp/{ckpt_path_str}.sock"
+        if len(socket_path.encode("utf-8")) > 96:
+            digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
+            prefix = ckpt_path_str.encode("ascii", "ignore").decode("ascii")[:40].rstrip("_")
+            name = f"{prefix}_{digest}" if prefix else f"mapperatorinator_{digest}"
+            socket_path = f"/tmp/{name}.sock"
+        return socket_path
     else:
         # Use a Windows named pipe
-        return fr"\\.\pipe\{ckpt_path_str}"
+        pipe_path = fr"\\.\pipe\{ckpt_path_str}"
+        if len(pipe_path) > 240:
+            digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
+            prefix = ckpt_path_str[:80].rstrip("_")
+            name = f"{prefix}_{digest}" if prefix else f"mapperatorinator_{digest}"
+            pipe_path = fr"\\.\pipe\{name}"
+        return pipe_path
 
 
 def load_diff_model(
