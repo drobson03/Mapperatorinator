@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
 from statistics import mean, pstdev
 from tempfile import TemporaryDirectory
 
@@ -41,6 +42,7 @@ from osuT5.grpo import (
 )
 from osuT5.utils import setup_args
 from osuT5.utils.model_utils import get_dataset, load_model_loaders, save_lora_checkpoint_metadata
+from osuT5.dataset.mmrs_dataset import BeatmapDatasetIterable
 from osuT5.dataset.osu_parser import OsuParser
 
 ABLATION_VARIANTS = ("decoder_only", "parakeet", "muscriptor", "both")
@@ -133,7 +135,54 @@ def variant_spec(variant):
     return aux_names(variant), True
 
 
-def load_or_init_model(base, args, *, names, decoder_only, device, resume=None, use_diff_cond=False):
+def limit_windows_per_map(dataset, max_windows_per_map: int):
+    """Wrap MMRSDataset so each beatmap yields at most N randomly sampled windows per pass.
+
+    This prevents long songs / large mapsets from saturating training with hundreds of
+    consecutive windows from the first `cycle_length` tracks before ever visiting the rest
+    of the library.
+    """
+    if not max_windows_per_map or max_windows_per_map <= 0:
+        return dataset
+
+    class _BalancedBeatmapIterable(BeatmapDatasetIterable):
+        def _get_next_beatmap(self, audio_samples, i, beatmap_metadata, set_metadata, speed, flip=(False, False)):
+            seqs = list(super()._get_next_beatmap(audio_samples, i, beatmap_metadata, set_metadata, speed, flip))
+            if len(seqs) <= max_windows_per_map:
+                yield from seqs
+                return
+            chosen = sorted(random.sample(range(len(seqs)), max_windows_per_map))
+            for idx in chosen:
+                yield seqs[idx]
+
+    def _factory(metadata):
+        return _BalancedBeatmapIterable(
+            metadata,
+            dataset.args,
+            dataset.path,
+            dataset.parser,
+            dataset.tokenizer,
+            dataset.test,
+            dataset.shared,
+            dataset.sample_weights,
+        )
+
+    dataset._iterable_factory = _factory
+    return dataset
+
+
+def load_or_init_model(
+    base,
+    args,
+    *,
+    names,
+    decoder_only,
+    device,
+    resume=None,
+    use_diff_cond=False,
+    fusion_proj="linear",
+    lora_scope="attn",
+):
     """Attach fresh or resumed LoRA + optional auxiliary fusion / diff_cond to a loaded base model."""
     state = None
     if resume is not None:
@@ -153,7 +202,7 @@ def load_or_init_model(base, args, *, names, decoder_only, device, resume=None, 
                 raise ValueError(
                     "Cannot attach auxiliary fusion to a resumed adapter that trains V32 encoder weights"
                 )
-            model.audio_fusion = Fusion(names, base.config.hidden_size).to(device)
+            model.audio_fusion = Fusion(names, base.config.hidden_size, proj_type=fusion_proj).to(device)
         if has_diff_cond(resume):
             load_diff_cond(model, resume, trainable=True)
         elif use_diff_cond:
@@ -167,12 +216,15 @@ def load_or_init_model(base, args, *, names, decoder_only, device, resume=None, 
         return model, names, state
 
     lora_cfg = dict(args.lora)
-    if names or decoder_only or use_diff_cond:
+    if names or decoder_only or use_diff_cond or lora_scope == "decoder_all":
         # The same frozen V32 encoder state is shared by policy and reference.
-        lora_cfg["target_modules"] = r".*\.decoder\..*\.(Wq|Wkv|Wqkv|Wo)"
+        if lora_scope == "decoder_all":
+            lora_cfg["target_modules"] = r".*\.decoder\..*\.(Wq|Wkv|Wqkv|Wo|fc1|fc2)"
+        else:
+            lora_cfg["target_modules"] = r".*\.decoder\..*\.(Wq|Wkv|Wqkv|Wo)"
     model = get_peft_model(base, LoraConfig(**lora_cfg))
     if names:
-        model.audio_fusion = Fusion(names, base.config.hidden_size).to(device)
+        model.audio_fusion = Fusion(names, base.config.hidden_size, proj_type=fusion_proj).to(device)
     if use_diff_cond:
         model.diff_cond = DifficultyConditioner(base.config.hidden_size).to(device)
     model.eval()
@@ -410,6 +462,8 @@ def run_training(
         device=opts.device,
         resume=resume,
         use_diff_cond=use_diff_cond,
+        fusion_proj="mlp" if getattr(opts, "fusion_mlp", False) else "linear",
+        lora_scope=getattr(opts, "lora_scope", "attn"),
     )
     has_extra_cond = bool(names) or hasattr(model, "diff_cond")
     optimizer = build_optimizer(model, lr=opts.lr, proj_lr=opts.proj_lr, gate_lr=opts.gate_lr)
@@ -441,6 +495,7 @@ def run_training(
     dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
     if not dataset.end:
         raise ValueError("Empty MMRS dataset")
+    limit_windows_per_map(dataset, getattr(opts, "windows_per_map", 0))
 
     pending_metrics = []
     checkpoint_written = output.exists()
@@ -631,6 +686,7 @@ def run_training(
             setup_args(args)
             dataset = get_dataset(args, test=False, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
             dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
+            limit_windows_per_map(dataset, getattr(opts, "windows_per_map", 0))
         try:
             for batch in DataLoader(dataset, batch_size=1):
                 window = map_window(batch, tokenizer, opts.tokens)
@@ -763,6 +819,17 @@ def build_parser():
     parser.add_argument("--index-only", action="store_true", help="Refresh the lazer index without models")
     parser.add_argument("output", type=Path, nargs="?", help="Output directory for adapter or ablation suite")
     parser.add_argument("--aux", choices=[*SOURCES, "both"], help="Frozen auxiliary audio features")
+    parser.add_argument(
+        "--fusion-mlp",
+        action="store_true",
+        help="Use 2-layer GELU MLP projections inside tanh(gate) for auxiliary audio fusion",
+    )
+    parser.add_argument(
+        "--lora-scope",
+        choices=["attn", "decoder_all"],
+        default="attn",
+        help="LoRA target modules (attn: decoder attention; decoder_all: decoder attention + FFN fc1/fc2)",
+    )
     parser.add_argument("--diff-cond", action="store_true", help="Attach zero-init gated (CS, AR, OD, HP, SV) conditioning")
     parser.add_argument(
         "--train-diff-params",
@@ -777,6 +844,12 @@ def build_parser():
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     parser.add_argument("--tracks", type=int, default=10, help="Exclusive training dataset end index")
     parser.add_argument("--cycle-length", type=int, default=16, help="Interleaved training tracks per pass (1 = sequential)")
+    parser.add_argument(
+        "--windows-per-map",
+        type=int,
+        default=0,
+        help="Cap random windows sampled per beatmap per pass (0 = all; use 1-2 to cover full libraries)",
+    )
     parser.add_argument("--steps", type=int, default=10, help="Groups to run in this invocation, including ties")
     parser.add_argument("--group", type=int, default=4)
     parser.add_argument("--tokens", type=int, default=96)
@@ -887,7 +960,7 @@ def main():
         parser.error("Use at least two candidates and positive counts")
     if opts.steps < 0 or (opts.steps == 0 and opts.sft_steps == 0 and not opts.eval_only):
         parser.error("Use positive --steps (or --steps 0 together with --sft-steps > 0)")
-    if min(opts.save_every, opts.eval_tracks, opts.eval_every, opts.sft_steps, opts.sft_eval_every) < 0:
+    if min(opts.save_every, opts.eval_tracks, opts.eval_every, opts.sft_steps, opts.sft_eval_every, opts.windows_per_map) < 0:
         parser.error("Counts must be non-negative")
     if opts.eval_start is not None and opts.eval_start < 0:
         parser.error("--eval-start must be non-negative")

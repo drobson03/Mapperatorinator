@@ -100,15 +100,29 @@ class Features:
                 for name in self.names}
 
 
+def _make_projection(in_dim, width, proj_type="linear"):
+    if proj_type == "linear":
+        return nn.Linear(in_dim, width, bias=False)
+    if proj_type == "mlp":
+        return nn.Sequential(
+            nn.Linear(in_dim, width, bias=False),
+            nn.GELU(),
+            nn.Linear(width, width, bias=False),
+        )
+    raise ValueError(f"Unsupported fusion projection type: {proj_type}")
+
+
 class Fusion(nn.Module):
-    def __init__(self, names, width):
+    def __init__(self, names, width, proj_type="linear"):
         super().__init__()
-        self.projections = nn.ModuleDict({n: nn.Linear(SOURCES[n][2], width, bias=False) for n in names})
+        self.proj_type = proj_type
+        self.projections = nn.ModuleDict({n: _make_projection(SOURCES[n][2], width, proj_type) for n in names})
         self.gates = nn.ParameterDict({n: nn.Parameter(torch.zeros(())) for n in names})
 
     def _residual(self, name, hidden, features):
         projection = self.projections[name]
-        x = features[name].to(projection.weight)
+        ref_param = next(projection.parameters())
+        x = features[name].to(ref_param)
         x = F.layer_norm(x, (x.size(-1),))
         x = F.interpolate(x.transpose(1, 2), size=hidden.size(1), mode="linear", align_corners=False)
         return self.gates[name].tanh() * projection(x.transpose(1, 2))
@@ -130,9 +144,12 @@ class Fusion(nn.Module):
         for name in names:
             if name not in self.projections:
                 raise KeyError(f"Unknown auxiliary encoder for fusion: {name}")
+            proj_norm = sum(
+                p.detach().float().pow(2).sum().item() for p in self.projections[name].parameters()
+            ) ** 0.5
             entry = {
                 "gate": self.gates[name].detach().tanh().item(),
-                "proj_norm": self.projections[name].weight.detach().float().norm().item(),
+                "proj_norm": proj_norm,
             }
             if hidden is not None and features is not None and name in features:
                 residual_rms = self._residual(name, hidden, features).detach().float().pow(2).mean().sqrt().item()
@@ -145,7 +162,11 @@ class Fusion(nn.Module):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         names = list(self.projections)
-        manifest = {"version": VERSION, "sources": {n: list(SOURCES[n]) for n in names}}
+        manifest = {
+            "version": VERSION,
+            "proj_type": self.proj_type,
+            "sources": {n: list(SOURCES[n]) for n in names},
+        }
         with TemporaryDirectory(dir=directory) as tmp:
             weights_tmp = Path(tmp) / "fusion.safetensors"
             manifest_tmp = Path(tmp) / "fusion.json"
@@ -171,7 +192,9 @@ def load_fusion(model, directory, *, trainable=False):
     names = read_fusion_sources(directory)
     if names is None:
         raise FileNotFoundError(f"Missing fusion.json in {directory}")
-    fusion = Fusion(names, model.config.hidden_size)
+    manifest = json.loads((directory / "fusion.json").read_text())
+    proj_type = manifest.get("proj_type", "linear")
+    fusion = Fusion(names, model.config.hidden_size, proj_type=proj_type)
     fusion.load_state_dict(load_file(directory / "fusion.safetensors"))
     if trainable:
         model.audio_fusion = fusion.requires_grad_(True).to(model.device)

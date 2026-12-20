@@ -404,6 +404,45 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ranked_statuses("ranked,bogus")
 
+    def test_fusion_mlp_and_decoder_all_lora_scope(self):
+        torch.manual_seed(23)
+        args = config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(
+            base,
+            args,
+            names=["parakeet", "muscriptor"],
+            decoder_only=True,
+            device="cpu",
+            fusion_proj="mlp",
+            lora_scope="decoder_all",
+        )
+        trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
+        self.assertTrue(any(".decoder." in n and ".fc1." in n for n in trainable_names))
+        self.assertTrue(any(".decoder." in n and ".fc2." in n for n in trainable_names))
+        self.assertFalse(any(".encoder." in n for n in trainable_names))
+        self.assertEqual(model.audio_fusion.proj_type, "mlp")
+
+        hidden = torch.randn(1, 4, base.config.hidden_size)
+        aux = {"parakeet": torch.randn(1, 3, 1024), "muscriptor": torch.randn(1, 3, 768)}
+        torch.testing.assert_close(model.audio_fusion(hidden, aux), hidden)
+        with torch.no_grad():
+            model.audio_fusion.gates["parakeet"].fill_(0.25)
+            model.audio_fusion.gates["muscriptor"].fill_(-0.2)
+        out = model.audio_fusion(hidden, aux)
+        stats = model.audio_fusion.stats(hidden, aux)
+        self.assertGreater(stats["parakeet"]["proj_norm"], 0.0)
+        self.assertGreater(stats["parakeet"]["relative_rms"], 0.0)
+
+        with TemporaryDirectory() as tmp:
+            model.audio_fusion.save(tmp)
+            from osuT5.auxiliary import load_fusion
+            clean = tiny_base()
+            load_fusion(clean, tmp, trainable=False)
+            self.assertEqual(clean.audio_fusion.proj_type, "mlp")
+            torch.testing.assert_close(clean.audio_fusion(hidden, aux), out)
+
 
 if __name__ == "__main__":
     unittest.main()
