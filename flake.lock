@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "muscriptor": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795949618,
+        "narHash": "sha256-vc9p2kOG3Rx4G+bslvp117Kd38FMkw1Jfc4QYvCCwx0=",
+        "owner": "muscriptor",
+        "repo": "muscriptor",
+        "rev": "2d8f3289cd65b743fb2aee9ce78131214a744ca4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "muscriptor",
+        "repo": "muscriptor",
+        "rev": "2d8f3289cd65b743fb2aee9ce78131214a744ca4",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1797493581,
@@ -61,6 +78,7 @@
     },
     "root": {
       "inputs": {
+        "muscriptor": "muscriptor",
         "nixpkgs": "nixpkgs",
         "pyproject-build-systems": "pyproject-build-systems",
         "pyproject-nix": "pyproject-nix",

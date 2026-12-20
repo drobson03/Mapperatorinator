@@ -7,6 +7,7 @@ import torch
 from peft import LoraConfig, PeftModel, get_peft_model
 
 from train_grpo import config
+from osuT5.auxiliary import Fusion
 from osuT5.grpo import Hit, hits, map_window, reward, sample, update, log_probs
 from osuT5.event import ContextType, Event, EventType as E
 from osuT5.model.custom_transformers.configuration_varwhisper import VarWhisperConfig
@@ -72,6 +73,17 @@ class Tests(unittest.TestCase):
             model.save_pretrained(path)
             restored = PeftModel.from_pretrained(original, path).eval()
             torch.testing.assert_close(after, log_probs(restored, prefix, cond, group[0], 0))
+
+        # Auxiliary training shares one frozen encoding across the entire group.
+        model.audio_fusion = Fusion(["parakeet"], 16)
+        with torch.no_grad():
+            encoded = base.get_encoder()(**cond, return_dict=True)
+        features = {"encoder_outputs": encoded, "aux_features": {"parakeet": torch.randn(1, 3, 1024)}}
+        torch.testing.assert_close(after, log_probs(model, prefix, features, group[0], 0))
+        self.assertEqual(len(sample(model, prefix, features, Tokens(), 2, 3)), 2)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=.01)
+        update(model, optimizer, prefix, features, group, [1, 0], 0, .04, 2)
+        self.assertNotEqual(model.audio_fusion.gates["parakeet"].item(), 0)
 
 
 if __name__ == "__main__":

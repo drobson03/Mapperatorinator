@@ -8,9 +8,10 @@ from omegaconf import OmegaConf
 from peft import LoraConfig, get_peft_model
 from torch.utils.data import DataLoader
 
+from osuT5.auxiliary import Features, Fusion, SOURCES
 from osuT5.grpo import hits, map_window, reward, sample, update
 from osuT5.utils import setup_args
-from osuT5.utils.model_utils import get_dataset, load_model, save_lora_checkpoint_metadata
+from osuT5.utils.model_utils import get_dataset, load_model_loaders, save_lora_checkpoint_metadata
 from osuT5.dataset.osu_parser import OsuParser
 
 
@@ -39,7 +40,13 @@ def rate(notes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path, help="Local MMRS dataset directory")
-    parser.add_argument("output", type=Path, help="New directory for the adapter")
+    parser.add_argument("output", type=Path, nargs="?", help="New directory for the adapter")
+    parser.add_argument("--aux", choices=[*SOURCES, "both"], help="Frozen auxiliary audio features")
+    parser.add_argument("--decoder-only", action="store_true", help="Freeze V32 encoder for a matched baseline")
+    parser.add_argument("--cache", type=Path, help="Directory for per-window feature tensors")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--precompute", action="store_true", help="Populate cache without loading V32 weights")
+    mode.add_argument("--cached-only", action="store_true", help="Fail on cache miss instead of loading encoders")
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     parser.add_argument("--tracks", type=int, default=10, help="Exclusive dataset end index")
     parser.add_argument("--steps", type=int, default=10, help="Maximum groups, including ties")
@@ -54,7 +61,15 @@ def main():
         parser.error("Use at least two candidates and positive counts")
     if not 0 < opts.lr < 1 or not 0 <= opts.beta < float("inf"):
         parser.error("Invalid learning rate or KL penalty")
-    if opts.output.exists() or not opts.dataset.is_dir():
+    if (opts.precompute or opts.cached_only) and not (opts.cache and opts.aux):
+        parser.error("Cache modes require --aux and --cache")
+    if opts.precompute and opts.output:
+        parser.error("Omit the adapter output directory for --precompute")
+    if opts.cache and not opts.aux:
+        parser.error("--cache requires --aux")
+    if opts.cache and opts.output and opts.cache.resolve().is_relative_to(opts.output.resolve()):
+        parser.error("Keep the cache outside the new adapter directory")
+    if not opts.precompute and (not opts.output or opts.output.exists()):
         parser.error("Provide an existing dataset directory and a new output path")
     if not (opts.dataset / "metadata.parquet").is_file():
         parser.error("Expected metadata.parquet in the MMRS dataset directory")
@@ -62,12 +77,26 @@ def main():
         parser.error("No CUDA device available")
     args = config(opts.dataset, opts.tracks, opts.device)
     setup_args(args)
-    base, tokenizer = load_model(args.pretrained_path, args, device=torch.device(opts.device),
-                                 attn_implementation="sdpa", gamemode=0)
-    model = get_peft_model(base, LoraConfig(**args.lora))
-    model.eval()  # Keep dropout disabled for both sampling and differentiable rescoring.
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
-                                  lr=opts.lr, weight_decay=0)
+    names = list(SOURCES) if opts.aux == "both" else ([opts.aux] if opts.aux else [])
+    features = Features(names, opts.cache, require_cached=opts.cached_only)
+    model_loader, tokenizer_loader = load_model_loaders(
+        args.pretrained_path, args, device=torch.device(opts.device),
+        attn_implementation="sdpa", gamemode=0)
+    tokenizer = tokenizer_loader()
+    if not opts.precompute:
+        base = model_loader()
+        if names or opts.decoder_only:
+            # The same frozen V32 encoder state is shared by policy and reference.
+            args.lora["target_modules"] = r".*\.decoder\..*\.(Wq|Wkv|Wqkv|Wo)"
+        model = get_peft_model(base, LoraConfig(**args.lora))
+        if names:
+            model.audio_fusion = Fusion(names, base.config.hidden_size).to(opts.device)
+        model.eval()
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                      lr=opts.lr, weight_decay=0)
+    # Reproduce the same shuffled, augmented windows in the separate cache pass.
+    setup_args(args)
+    generator = torch.Generator(device=opts.device).manual_seed(args.seed)
     dataset = get_dataset(args, test=False, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
     dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
     if not dataset.end:
@@ -83,7 +112,18 @@ def main():
             continue
         prefix = prefix.to(opts.device)
         conditions = {k: v.to(opts.device) for k, v in conditions.items()}
-        group = sample(model, prefix, conditions, tokenizer, opts.group, len(target))
+        if names:
+            auxiliary = features(conditions["frames"])
+            if opts.precompute:
+                groups += 1
+                print(f"Cached window {groups}", flush=True)
+                if groups >= opts.steps:
+                    break
+                continue
+            with torch.no_grad():
+                encoded = base.get_encoder()(**conditions, return_dict=True)
+            conditions = {"encoder_outputs": encoded, "aux_features": auxiliary}
+        group = sample(model, prefix, conditions, tokenizer, opts.group, len(target), generator)
         scores = []
         for actions in group:
             notes, errors = hits(actions.tolist(), tokenizer, args.data)
@@ -98,10 +138,16 @@ def main():
         print(f"group={groups} updated={changed} rewards={scores}", flush=True)
         if groups >= opts.steps:
             break
+    if opts.precompute:
+        if not groups:
+            raise SystemExit("No usable map windows found")
+        return
     if not updates:
         raise SystemExit("No informative groups. Check the MMRS data or increase --tokens/--group.")
     opts.output.mkdir(parents=True)
     model.save_pretrained(opts.output)
+    if names:
+        model.audio_fusion.save(opts.output)
     save_lora_checkpoint_metadata(opts.output, args)
     print(f"Saved adapter from {updates} informative groups to {opts.output}")
 

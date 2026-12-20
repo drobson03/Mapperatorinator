@@ -203,7 +203,10 @@ def precompute_encoder_outputs(model, frames: torch.Tensor, cond_kwargs: dict,
 
         input_features = torch.swapaxes(inputs_embeds, 1, 2)  # (b, D, L)
         enc_out = model.transformer.model.encoder(input_features)
-        chunks.append(enc_out.last_hidden_state.cpu())  # (b, L_enc, D)
+        hidden = enc_out.last_hidden_state
+        if hasattr(model, "audio_fusion"):
+            hidden = model.audio_fusion(hidden, model.audio_features(chunk))
+        chunks.append(hidden.cpu())  # (b, L_enc, D)
 
     return torch.cat(chunks, dim=0)
 

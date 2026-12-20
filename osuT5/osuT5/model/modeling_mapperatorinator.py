@@ -162,6 +162,11 @@ class Mapperatorinator(PreTrainedModel, GenerationMixin):
             device = frames.device if frames is not None else decoder_input_ids.device
             beatmap_idx = torch.full([batch_size], self.num_classes, dtype=torch.long, device=device)
 
+        if encoder_outputs is None and frames is not None and hasattr(self, "audio_fusion"):
+            encoder_outputs = self.get_encoder()(
+                frames, beatmap_idx, difficulty, mapper_idx, song_position, return_dict=True
+            )
+
         inputs = dict(
             decoder_input_ids=decoder_input_ids,
             decoder_attention_mask=decoder_attention_mask,
@@ -347,6 +352,8 @@ class Mapperatorinator(PreTrainedModel, GenerationMixin):
             self.do_difficulty_embed,
             self.do_mapper_embed,
             self.do_song_position_embed,
+            getattr(self, "audio_fusion", None),
+            getattr(self, "audio_features", None),
         )
 
     def get_decoder(self):
@@ -371,9 +378,13 @@ class OsuTEncoder(nn.Module):
             do_difficulty_embed: bool,
             do_mapper_embed: bool,
             do_song_position_embed: bool,
+            audio_fusion=None,
+            audio_features=None,
     ):
         super().__init__()
         self.base = base_encoder
+        self.audio_fusion = audio_fusion
+        self.audio_features = audio_features
         self.spectrogram = spectrogram
         self.style_embedder = style_embedder
         self.difficulty_embedder = difficulty_embedder
@@ -405,6 +416,7 @@ class OsuTEncoder(nn.Module):
             device = frames.device
             beatmap_idx = torch.full([batch_size], self.num_classes, dtype=torch.long, device=device)
 
+        raw = frames
         if self.input_raw_wave:
             inputs_embeds = frames.reshape(frames.shape[0], -1)
         else:
@@ -435,12 +447,19 @@ class OsuTEncoder(nn.Module):
             if self.input_features:
                 inputs_embeds = torch.swapaxes(inputs_embeds, 1, 2) if inputs_embeds is not None else None
 
-        return self.base.forward(
+        output = self.base.forward(
             inputs_embeds,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict
         )
+        if self.audio_fusion is None:
+            return output
+        hidden = self.audio_fusion(output[0], self.audio_features(raw))
+        if not return_dict:
+            return (hidden, *output[1:])
+        output.last_hidden_state = hidden
+        return output
 
 
 class LabelEmbedder(nn.Module):

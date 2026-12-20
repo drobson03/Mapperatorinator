@@ -74,3 +74,53 @@ Evaluate it on held-out songs before relying on it.
 
 Run the tiny offline CPU tests from a checkout with
 `nix develop -c python osuT5/test_grpo.py`. No V32 weights or dataset are needed.
+
+### Optional audio encoders
+
+Use `--aux parakeet`, `--aux muscriptor` or `--aux both` to add features
+to the V32 encoder output. Without these flags the original GRPO path remains
+available. For a controlled comparison use `--decoder-only` on the baseline
+so every run freezes the V32 encoder and trains LoRA only in the decoder.
+
+* [Parakeet CTC 0.6B](https://huggingface.co/nvidia/parakeet-ctc-0.6b)
+  supplies frozen FastConformer states. This uses the CTC checkpoint supported
+  by the pinned Transformers version, not Hex's TDT speech decoder.
+* [MuScriptor Small](https://huggingface.co/MuScriptor/muscriptor-small)
+  supplies contextual audio-prefix states from five-second chunks. Review and
+  accept the gated model's noncommercial conditions on Hugging Face before
+  use, then authenticate with `nix develop -c hf auth login`. The flake pins
+  the Python source. Model weights are fetched separately on first use.
+
+Each provider receives the same mono 16 kHz window as V32. Its frozen features
+are normalized, interpolated to V32's time axis and projected through a
+separate trainable residual branch. Both gates start at zero. The KL reference
+uses the original frozen V32 encoding with the LoRA adapters disabled.
+
+For limited GPU memory, run each encoder separately and train from the cache.
+The precompute pass needs the V32 tokenizer but skips loading V32 model weights.
+Substitute your MMRS path and keep the dataset, track range, seed and window
+settings the same across passes. The examples use Bash.
+
+```bash
+data=/data/mmrs
+cache="$HOME/.cache/mapper-features"
+for encoder in parakeet muscriptor; do
+  nix run . -- grpo "$data" --aux "$encoder" --cache "$cache" --precompute --steps 100
+done
+
+nix run . -- grpo "$data" "$HOME/v32-both" --steps 100 --aux both --cache "$cache" --cached-only
+nix run . -- cli audio_path=/data/song.mp3 gamemode=0 difficulty=5.5 lora_path="$HOME/v32-both"
+```
+
+To try just Parakeet, precompute only that provider and train with
+`--aux parakeet`. Use `--device cpu` on the precompute command to avoid GPU use.
+For an on-demand run omit `--precompute` and `--cached-only`. With `--cache`,
+missing entries are populated as needed. Cache keys include the exact waveform,
+provider revision and feature format. Changed audio or augmentation can cause
+misses. Cached-only training stops on a miss. Delete the cache to reclaim disk.
+
+Keep `fusion.json` and `fusion.safetensors` alongside the local LoRA adapter.
+Inference loads them automatically and needs the selected encoders for new
+audio. Set `MAPPER_FEATURE_CACHE` to an absolute directory to cache inference
+features. Weights for the frozen models are not bundled with the adapter.
+Compare against V32 on held-out songs before drawing conclusions about quality.

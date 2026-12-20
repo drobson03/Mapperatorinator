@@ -2,6 +2,10 @@
   description = "Mapperatorinator for x86_64 Linux";
   inputs = {
     nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
+    muscriptor = {
+      url = "github:muscriptor/muscriptor/2d8f3289cd65b743fb2aee9ce78131214a744ca4";
+      flake = false;
+    };
     pyproject-nix = {
       url = "github:pyproject-nix/pyproject.nix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -20,7 +24,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
-  outputs = { nixpkgs, self, uv2nix, pyproject-nix, pyproject-build-systems, ... }:
+  outputs = { nixpkgs, self, muscriptor, uv2nix, pyproject-nix, pyproject-build-systems, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -32,8 +36,11 @@
         (pkgs.lib.composeManyExtensions [
           pyproject-build-systems.overlays.wheel
           (workspace.mkPyprojectOverlay { sourcePreference = "wheel"; })
-          # uv 0.13.13 can segfault unpacking Pygments on some hosts.
           (final: prev: {
+            numba = prev.numba.overrideAttrs (old: {
+              buildInputs = (old.buildInputs or []) ++ [ pkgs.tbb ];
+            });
+            # uv 0.13.13 can segfault unpacking Pygments on some hosts.
             pygments = prev.pygments.overrideAttrs (old: {
               nativeBuildInputs = old.nativeBuildInputs ++ [ final.hooks.pyprojectPypaInstallHook ];
               installPhase = "pyprojectPypaInstallPhase";
@@ -60,7 +67,7 @@
         libx11 libxcb libxext libxrender libxi libxfixes libxcomposite libxdamage
         libxrandr libxtst libxkbcommon libxkbfile libxshmfence libdrm mesa udev wayland
         xcbutilimage xcbutilkeysyms xcbutilrenderutil xcbutilwm xcbutilcursor
-        freetype krb5 libpulseaudio alsa-lib cups at-spi2-core pango cairo expat
+        freetype krb5 libpulseaudio alsa-lib libsndfile cups at-spi2-core pango cairo expat
       ]);
       launcher = pkgs.writeShellApplication {
         name = "mapperatorinator";
@@ -68,6 +75,7 @@
         text = ''
           export LD_LIBRARY_PATH="${libs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYTHONNOUSERSITE=1
+          export PYTHONPATH="${muscriptor}''${PYTHONPATH:+:$PYTHONPATH}"
           export PYWEBVIEW_GUI=qt
           export MAPPER_FILE_PICKER=${pkgs.zenity}/bin/zenity
           if [[ "''${1:-}" == cuda-check ]]; then
@@ -105,6 +113,7 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = [ launcher env pkgs.uv pkgs.ffmpeg_7 ];
         LD_LIBRARY_PATH = libs;
+        PYTHONPATH = "${muscriptor}";
         UV_NO_SYNC = "1";
         UV_PYTHON = python.interpreter;
         UV_PYTHON_DOWNLOADS = "never";
@@ -126,6 +135,7 @@
         app = QApplication([])
         page = QWebEnginePage()
         PY
+        (cd osuT5 && PYTHONPATH=${muscriptor} HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m unittest test_auxiliary test_grpo)
         touch "$out"
       '';
     };

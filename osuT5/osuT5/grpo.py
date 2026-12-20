@@ -104,12 +104,16 @@ def map_window(batch, tokenizer, limit):
 
 
 def forward(model, ids, conditions, pad):
+    if "aux_features" in conditions:
+        fused = model.audio_fusion(conditions["encoder_outputs"].last_hidden_state,
+                                   conditions["aux_features"])
+        conditions = {"encoder_outputs": BaseModelOutput(last_hidden_state=fused)}
     return model(**conditions, decoder_input_ids=ids, decoder_attention_mask=ids.ne(pad),
                  use_cache=False)
 
 
 @torch.no_grad()
-def sample(model, prefix, conditions, tokenizer, count, length):
+def sample(model, prefix, conditions, tokenizer, count, length, generator=None):
     # Cache the audio encoding for this group only. Recompute it with gradients for updates.
     ids = prefix.expand(count, -1)
     done = torch.zeros(count, device=ids.device, dtype=torch.bool)
@@ -120,7 +124,7 @@ def sample(model, prefix, conditions, tokenizer, count, length):
             hidden = out.encoder_last_hidden_state.expand(count, -1, -1)
             conditions = {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden)}
         logits = out.logits[:, -1].float().expand(count, -1)
-        token = torch.multinomial(logits.softmax(-1), 1)
+        token = torch.multinomial(logits.softmax(-1), 1, generator=generator)
         ids = torch.cat((ids, token), dim=1)
         lengths += ~done
         done |= token[:, 0].eq(tokenizer.eos_id) | token[:, 0].eq(tokenizer.context_eos[ContextType.MAP])
@@ -142,11 +146,12 @@ def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epoc
     if not advantages.any():
         return False
     old = []
+    reference = {k: v for k, v in conditions.items() if k != "aux_features"}
     for epoch in range(epochs):
         optimizer.zero_grad(set_to_none=True)
         for i, actions in enumerate(group):
             with torch.no_grad(), model.disable_adapter():
-                ref = log_probs(model, prefix, conditions, actions, pad)
+                ref = log_probs(model, prefix, reference, actions, pad)
             policy = log_probs(model, prefix, conditions, actions, pad)
             selected = policy.gather(1, actions[:, None]).squeeze(1)
             if not epoch:

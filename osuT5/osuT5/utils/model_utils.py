@@ -403,6 +403,9 @@ def load_model_loaders(
                 raise ImportError("Please install the 'peft' library to use LoRA fine-tuning.")
             model = PeftModel.from_pretrained(model, lora_path)
             model = model.merge_and_unload()
+            if isinstance(lora_path, Path) and (lora_path / "fusion.json").is_file():
+                from ..auxiliary import load_fusion
+                load_fusion(model, lora_path)
             print(f"Loaded LoRA weights from {lora_path}")
 
         if eval_mode:
