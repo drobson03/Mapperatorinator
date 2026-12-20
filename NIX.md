@@ -5,10 +5,14 @@ for x86_64 Linux with Python 3.11, PyTorch 2.10 with CUDA 12.8 and Qt 5.
 
 ```sh
 nix run .                       # Web UI
+nix run . -- --browser          # Serve locally without an embedded window
 nix run . -- cli --help         # Inference options
 nix run . -- mai-mod --help     # MaiMod options
 nix develop                     # Same Python environment plus uv
 ```
+
+In browser mode, open the printed loopback URL and enter file paths manually.
+Native file dialogs require the embedded window. Press Ctrl+C to stop the server.
 
 Run `nix run . -- cuda-check` to identify the GPU and test a CUDA matrix
 multiplication. The host must provide a compatible NVIDIA driver. The flake

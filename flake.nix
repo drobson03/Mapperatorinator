@@ -58,7 +58,7 @@
       libs = "${cudaLibs}:/run/opengl-driver/lib:${site}/PyQt5/Qt5/lib:${site}/torch/lib:" + pkgs.lib.makeLibraryPath (with pkgs; [
         stdenv.cc.cc.lib zlib ffmpeg_7 libGL glib dbus nss nspr fontconfig
         libx11 libxcb libxext libxrender libxi libxfixes libxcomposite libxdamage
-        libxrandr libxtst libxkbcommon libxkbfile libxshmfence libdrm mesa
+        libxrandr libxtst libxkbcommon libxkbfile libxshmfence libdrm mesa udev wayland
         xcbutilimage xcbutilkeysyms xcbutilrenderutil xcbutilwm xcbutilcursor
         freetype krb5 libpulseaudio alsa-lib cups at-spi2-core pango cairo expat
       ]);
@@ -68,6 +68,7 @@
         text = ''
           export LD_LIBRARY_PATH="${libs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYTHONNOUSERSITE=1
+          export PYWEBVIEW_GUI=qt
           if [[ "''${1:-}" == cuda-check ]]; then
             exec python - <<'PY'
           import torch
@@ -117,6 +118,12 @@
         mapperatorinator cli --help > /dev/null
         cd ${self.outPath}
         python -c 'import runpy, torchcodec, torchaudio; runpy.run_path("web-ui.py"); import webview.platforms.qt'
+        QT_QPA_PLATFORM=offscreen python - <<'PY'
+        from PyQt5.QtWidgets import QApplication
+        from PyQt5.QtWebEngineWidgets import QWebEnginePage
+        app = QApplication([])
+        page = QWebEnginePage()
+        PY
         touch "$out"
       '';
     };

@@ -1035,6 +1035,10 @@ if __name__ == '__main__':
     # Give Flask a moment to start up
     time.sleep(1)
 
+    if "--browser" in sys.argv[1:]:
+        launch_browser_fallback(f"http://127.0.0.1:{flask_port}/", flask_thread)
+        sys.exit(0)
+
     # --- Calculate Responsive Window Size ---
     try:
         primary_screen = webview.screens[0]
