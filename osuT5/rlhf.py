@@ -14,6 +14,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from osuT5.auxiliary import Features, SOURCES, read_fusion_sources
+from osuT5.difficulty_params import load_diff_params_predictor
 from osuT5.dataset.mmrs_dataset import BeatmapDatasetIterable
 from osuT5.dataset.osu_parser import OsuParser
 from osuT5.dpo import (
@@ -260,10 +261,14 @@ def cmd_generate(opts):
             prefix_dev = prefix.to(opts.device)
             cond_dev = {k: v.to(opts.device) for k, v in raw_conditions.items()}
             auxiliary = features(cond_dev["frames"]) if names else None
-            encoded = base.get_encoder()(**cond_dev, return_dict=True)
+            diff_params = cond_dev.get("diff_params")
+            enc_inputs = {k: v for k, v in cond_dev.items() if k != "diff_params"}
+            encoded = base.get_encoder()(**enc_inputs, return_dict=True)
             model_cond = {"encoder_outputs": encoded}
             if auxiliary is not None:
                 model_cond["aux_features"] = auxiliary
+            if diff_params is not None:
+                model_cond["diff_params"] = diff_params
 
             draws = sample_candidates(
                 model,
@@ -628,10 +633,14 @@ def cmd_train(opts):
             payload = torch.load(tensor_path, map_location="cpu", weights_only=False)
             cond_dev = {k: v.to(opts.device) for k, v in payload["conditions"].items()}
             auxiliary = features(cond_dev["frames"]) if names else None
-            encoded = base.get_encoder()(**cond_dev, return_dict=True)
+            diff_params = cond_dev.get("diff_params")
+            enc_inputs = {k: v for k, v in cond_dev.items() if k != "diff_params"}
+            encoded = base.get_encoder()(**enc_inputs, return_dict=True)
             model_cond = {"encoder_outputs": encoded}
             if auxiliary is not None:
                 model_cond["aux_features"] = auxiliary
+            if diff_params is not None:
+                model_cond["diff_params"] = diff_params
             winner = rating["winner"]
             if winner == "a":
                 chosen, rejected = payload["actions_a"].to(opts.device), payload["actions_b"].to(opts.device)
@@ -674,7 +683,7 @@ def cmd_train(opts):
     def run_eval(label):
         if not eval_windows:
             return None
-        if names:
+        if names or hasattr(model, "diff_cond"):
             results = evaluate_ablation(
                 model, eval_windows, tokenizer, args.data,
                 samples_per_window=opts.eval_samples, seed=args.seed,
@@ -753,6 +762,12 @@ def cmd_train(opts):
     model.save_pretrained(opts.output)
     if names and hasattr(model, "audio_fusion"):
         model.audio_fusion.save(opts.output)
+    if hasattr(model, "diff_cond"):
+        model.diff_cond.save(opts.output)
+    if resume is not None:
+        predictor = load_diff_params_predictor(resume, device="cpu")
+        if predictor is not None:
+            predictor.save(opts.output)
     save_lora_checkpoint_metadata(opts.output, args)
     append_metrics(opts.output, pending_metrics)
     print(f"Saved DPO-trained adapter from {len(prepared)} preference pair(s) to {opts.output}", flush=True)

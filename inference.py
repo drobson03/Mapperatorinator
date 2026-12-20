@@ -262,6 +262,11 @@ def compile_args_from_beatmap(args: InferenceConfig, verbose=True):
 
 
 def compile_default_args(args: InferenceConfig, verbose=True):
+    # Track which difficulty parameters were not explicitly supplied so an adapter's
+    # learned difficulty parameter predictor can populate them at generation time.
+    diff_param_keys = ("circle_size", "approach_rate", "overall_difficulty", "hp_drain_rate", "slider_multiplier")
+    args._auto_diff_params = {k for k in diff_param_keys if getattr(args, k, None) is None}
+
     # Populate fair defaults for any inherited args that need to be filled
     default_args = {
         "gamemode": 0,
@@ -521,6 +526,33 @@ def generate(
             args.train.data.add_timing and any(t in args.in_context for t in [ContextType.GD, ContextType.NO_HS])):
         # Exact timing is provided in the other beatmap, so we don't need to generate it
         timing = [tp for tp in Beatmap.from_path(Path(beatmap_path)).timing_points if tp.parent is None]
+
+    # Predict song- and SR-appropriate (CS, AR, OD, HP, SliderMultiplier) when the adapter
+    # provides a learned difficulty parameter predictor and the user left those fields unset.
+    predictor = getattr(model, "diff_params_predictor", None)
+    auto_diff_params = getattr(args, "_auto_diff_params", None)
+    if predictor is not None and auto_diff_params and generation_config.gamemode == 0:
+        bpm_est = beatmap_config.bpm or 150.0
+        if timing:
+            red_bpms = [60000.0 / tp.ms_per_beat for tp in timing if getattr(tp, "ms_per_beat", 0) > 0]
+            if red_bpms:
+                red_bpms.sort()
+                bpm_est = red_bpms[len(red_bpms) // 2]
+        predicted = predictor.predict(
+            target_difficulty=generation_config.difficulty if generation_config.difficulty is not None else 5.0,
+            audio=audio,
+            sample_rate=args.train.data.sample_rate,
+            bpm=bpm_est,
+        )
+        applied = {}
+        for key, value in predicted.items():
+            if key in auto_diff_params:
+                setattr(generation_config, key, value)
+                setattr(beatmap_config, key, value)
+                applied[key] = value
+        if verbose and applied:
+            summary = ", ".join(f"{k}={v}" for k, v in applied.items())
+            print(f"Predicted difficulty params: {summary}")
 
     # Generate beatmap
     if len(output_type) > 0:

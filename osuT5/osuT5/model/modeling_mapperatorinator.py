@@ -145,6 +145,7 @@ class Mapperatorinator(PreTrainedModel, GenerationMixin):
             difficulty: Optional[torch.Tensor] = None,
             mapper_idx: Optional[torch.Tensor] = None,
             song_position: Optional[torch.Tensor] = None,
+            diff_params: Optional[torch.Tensor] = None,
             encoder_outputs: Optional[torch.FloatTensor] = None,
             labels: Optional[torch.LongTensor] = None,
             sample_weights: Optional[torch.FloatTensor] = None,
@@ -162,9 +163,10 @@ class Mapperatorinator(PreTrainedModel, GenerationMixin):
             device = frames.device if frames is not None else decoder_input_ids.device
             beatmap_idx = torch.full([batch_size], self.num_classes, dtype=torch.long, device=device)
 
-        if encoder_outputs is None and frames is not None and hasattr(self, "audio_fusion"):
+        if encoder_outputs is None and frames is not None and (hasattr(self, "audio_fusion") or hasattr(self, "diff_cond")):
             encoder_outputs = self.get_encoder()(
-                frames, beatmap_idx, difficulty, mapper_idx, song_position, return_dict=True
+                frames, beatmap_idx, difficulty, mapper_idx, song_position,
+                diff_params=diff_params, return_dict=True
             )
 
         inputs = dict(
@@ -354,6 +356,7 @@ class Mapperatorinator(PreTrainedModel, GenerationMixin):
             self.do_song_position_embed,
             getattr(self, "audio_fusion", None),
             getattr(self, "audio_features", None),
+            getattr(self, "diff_cond", None),
         )
 
     def get_decoder(self):
@@ -380,11 +383,13 @@ class OsuTEncoder(nn.Module):
             do_song_position_embed: bool,
             audio_fusion=None,
             audio_features=None,
+            diff_cond=None,
     ):
         super().__init__()
         self.base = base_encoder
         self.audio_fusion = audio_fusion
         self.audio_features = audio_features
+        self.diff_cond = diff_cond
         self.spectrogram = spectrogram
         self.style_embedder = style_embedder
         self.difficulty_embedder = difficulty_embedder
@@ -407,6 +412,7 @@ class OsuTEncoder(nn.Module):
             difficulty: Optional[torch.Tensor] = None,
             mapper_idx: Optional[torch.Tensor] = None,
             song_position: Optional[torch.Tensor] = None,
+            diff_params: Optional[torch.Tensor] = None,
             output_attentions: bool = False,
             output_hidden_states: bool = False,
             return_dict: bool = False
@@ -453,9 +459,13 @@ class OsuTEncoder(nn.Module):
             output_hidden_states=output_hidden_states,
             return_dict=return_dict
         )
-        if self.audio_fusion is None:
+        if self.audio_fusion is None and self.diff_cond is None:
             return output
-        hidden = self.audio_fusion(output[0], self.audio_features(raw))
+        hidden = output[0]
+        if self.audio_fusion is not None:
+            hidden = self.audio_fusion(hidden, self.audio_features(raw))
+        if self.diff_cond is not None and diff_params is not None:
+            hidden = self.diff_cond(hidden, diff_params)
         if not return_dict:
             return (hidden, *output[1:])
         output.last_hidden_state = hidden

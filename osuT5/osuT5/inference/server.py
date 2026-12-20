@@ -206,6 +206,15 @@ def precompute_encoder_outputs(model, frames: torch.Tensor, cond_kwargs: dict,
         hidden = enc_out.last_hidden_state
         if hasattr(model, "audio_fusion"):
             hidden = model.audio_fusion(hidden, model.audio_features(chunk))
+        if hasattr(model, "diff_cond") and cond_kwargs.get("diff_params") is not None:
+            dp = cond_kwargs["diff_params"].to(device)
+            if dp.ndim == 1:
+                dp = dp.unsqueeze(0).expand(bsz, -1)
+            elif dp.shape[0] == 1:
+                dp = dp.expand(bsz, -1)
+            else:
+                dp = dp[start:end]
+            hidden = model.diff_cond(hidden, dp)
         chunks.append(hidden.cpu())  # (b, L_enc, D)
 
     return torch.cat(chunks, dim=0)
@@ -217,7 +226,7 @@ def model_precompute_encoder(model, model_kwargs):
     CPU tensor, stats)."""
     model_kwargs = {k: v.to(model.device) if isinstance(v, torch.Tensor) else v for k, v in model_kwargs.items()}
     frames = model_kwargs['inputs']
-    cond_kwargs = {k: model_kwargs[k] for k in ("beatmap_idx", "difficulty", "mapper_idx") if model_kwargs.get(k) is not None}
+    cond_kwargs = {k: model_kwargs[k] for k in ("beatmap_idx", "difficulty", "mapper_idx", "diff_params") if model_kwargs.get(k) is not None}
     song_positions = model_kwargs.get('song_position')
 
     start_time = time.perf_counter()

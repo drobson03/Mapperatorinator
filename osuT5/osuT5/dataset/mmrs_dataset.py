@@ -342,6 +342,16 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
             "mapper_idx": torch.tensor(self.tokenizer.get_mapper_idx(beatmap_metadata["UserId"])
                                        if self.test or random.random() >= self.args.mapper_dropout_prob else self.tokenizer.num_mapper_classes, dtype=torch.long),
             "difficulty": torch.tensor(self._get_difficulty(beatmap_metadata, speed), dtype=torch.float32),
+            "diff_params": torch.tensor(
+                [
+                    float(osu_beatmap.circle_size),
+                    float(osu_beatmap.approach_rate),
+                    float(osu_beatmap.overall_difficulty),
+                    float(osu_beatmap.hp_drain_rate),
+                    float(osu_beatmap.slider_multiplier),
+                ],
+                dtype=torch.float32,
+            ),
             "special": {},
         }
 

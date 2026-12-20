@@ -165,7 +165,7 @@ def map_window(batch, tokenizer, limit):
         return None
     prefix = batch["decoder_input_ids"][:, :first + 1]
     conditions = {k: v for k, v in batch.items()
-                  if k in ("frames", "beatmap_idx", "difficulty", "mapper_idx", "song_position")}
+                  if k in ("frames", "beatmap_idx", "difficulty", "mapper_idx", "song_position", "diff_params")}
     return prefix, conditions, target
 
 
@@ -179,21 +179,26 @@ def sft_window(batch):
     decoder_input_ids = batch["decoder_input_ids"][:, :end]
     trimmed_labels = labels[:, :end]
     conditions = {k: v for k, v in batch.items()
-                  if k in ("frames", "beatmap_idx", "difficulty", "mapper_idx", "song_position")}
+                  if k in ("frames", "beatmap_idx", "difficulty", "mapper_idx", "song_position", "diff_params")}
     return decoder_input_ids, trimmed_labels, conditions
 
 
 def parameter_groups(model):
-    """Partition trainable parameters into LoRA, fusion projections, and fusion gates."""
+    """Partition trainable parameters into LoRA, fusion/cond projections, and scalar gates."""
     proj_params = []
     gate_params = []
-    fusion_ids = set()
     fusion = getattr(model, "audio_fusion", None)
     if fusion is not None:
-        proj_params = [p for p in fusion.projections.parameters() if p.requires_grad]
-        gate_params = [p for p in fusion.gates.parameters() if p.requires_grad]
-        fusion_ids = {id(p) for p in proj_params} | {id(p) for p in gate_params}
-    lora_params = [p for p in model.parameters() if p.requires_grad and id(p) not in fusion_ids]
+        proj_params.extend(p for p in fusion.projections.parameters() if p.requires_grad)
+        gate_params.extend(p for p in fusion.gates.parameters() if p.requires_grad)
+    diff_cond = getattr(model, "diff_cond", None)
+    if diff_cond is not None:
+        proj_params.extend(p for p in diff_cond.net.parameters() if p.requires_grad)
+        proj_params.extend(p for p in diff_cond.norm.parameters() if p.requires_grad)
+        if diff_cond.gate.requires_grad:
+            gate_params.append(diff_cond.gate)
+    extra_ids = {id(p) for p in proj_params} | {id(p) for p in gate_params}
+    lora_params = [p for p in model.parameters() if p.requires_grad and id(p) not in extra_ids]
     return lora_params, proj_params, gate_params
 
 
@@ -356,23 +361,50 @@ def sft_step(model, optimizers, examples, pad, *, max_grad_norm=1.0):
 
 
 def _fusion_snapshot(model):
+    gates = {}
+    proj_norms = {}
     fusion = getattr(model, "audio_fusion", None)
-    if fusion is None:
-        return {}, {}
-    stats = fusion.stats()
-    return (
-        {name: values["gate"] for name, values in stats.items()},
-        {name: values["proj_norm"] for name, values in stats.items()},
-    )
+    if fusion is not None:
+        stats = fusion.stats()
+        for name, values in stats.items():
+            gates[name] = values["gate"]
+            proj_norms[name] = values["proj_norm"]
+    diff_cond = getattr(model, "diff_cond", None)
+    if diff_cond is not None:
+        dc_stats = diff_cond.stats()
+        gates["diff_cond"] = dc_stats["gate"]
+        proj_norms["diff_cond"] = dc_stats["proj_norm"]
+    return gates, proj_norms
 
 
 def forward(model, ids, conditions, pad):
-    if "aux_features" in conditions:
-        active = conditions.get("active_aux")
-        fused = model.audio_fusion(conditions["encoder_outputs"].last_hidden_state,
-                                   conditions["aux_features"], active=active)
-        conditions = {"encoder_outputs": BaseModelOutput(last_hidden_state=fused)}
-    return model(**conditions, decoder_input_ids=ids, decoder_attention_mask=ids.ne(pad),
+    if "encoder_outputs" in conditions:
+        hidden = conditions["encoder_outputs"].last_hidden_state
+        modified = False
+        if "aux_features" in conditions and hasattr(model, "audio_fusion"):
+            active = conditions.get("active_aux")
+            hidden = model.audio_fusion(hidden, conditions["aux_features"], active=active)
+            modified = True
+        if (
+            conditions.get("active_diff_cond", True)
+            and conditions.get("diff_params") is not None
+            and hasattr(model, "diff_cond")
+        ):
+            hidden = model.diff_cond(hidden, conditions["diff_params"])
+            modified = True
+        model_cond = (
+            {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden)}
+            if modified
+            else {"encoder_outputs": conditions["encoder_outputs"]}
+        )
+    else:
+        model_cond = {
+            k: v for k, v in conditions.items()
+            if k not in ("aux_features", "active_aux", "active_diff_cond")
+        }
+        if not conditions.get("active_diff_cond", True) or not hasattr(model, "diff_cond"):
+            model_cond.pop("diff_params", None)
+    return model(**model_cond, decoder_input_ids=ids, decoder_attention_mask=ids.ne(pad),
                  use_cache=False)
 
 
@@ -411,7 +443,10 @@ def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epoc
         gates, proj_norms = _fusion_snapshot(model)
         return UpdateMetrics(updated=False, gates=gates, proj_norms=proj_norms)
     old = []
-    reference = {k: v for k, v in conditions.items() if k not in ("aux_features", "active_aux")}
+    reference = {
+        k: v for k, v in conditions.items()
+        if k not in ("aux_features", "active_aux", "diff_params", "active_diff_cond")
+    }
     lora_params, proj_params, gate_params = parameter_groups(model)
     losses = []
     kls = []
@@ -507,6 +542,7 @@ def evaluate_windows(
     seed=0,
     disable_adapter=False,
     active_aux=None,
+    active_diff_cond=True,
     ref_log_probs=None,
     collect_ref_log_probs=None,
 ):
@@ -519,10 +555,14 @@ def evaluate_windows(
     rel_rms = {}
     adapter_ctx = model.disable_adapter if hasattr(model, "disable_adapter") else nullcontext
     fusion = getattr(model, "audio_fusion", None)
+    diff_cond = getattr(model, "diff_cond", None)
     for idx, (prefix, conditions, target, reference) in enumerate(windows):
         device = prefix.device
         target_ids = torch.tensor(target, device=device, dtype=torch.long)
-        base_cond = {k: v for k, v in conditions.items() if k not in ("aux_features", "active_aux")}
+        base_cond = {
+            k: v for k, v in conditions.items()
+            if k not in ("aux_features", "active_aux", "diff_params", "active_diff_cond")
+        }
         if disable_adapter:
             eval_cond = base_cond
             with adapter_ctx():
@@ -536,6 +576,7 @@ def evaluate_windows(
             eval_cond = dict(conditions)
             if "aux_features" in eval_cond and active_aux is not None:
                 eval_cond["active_aux"] = tuple(active_aux)
+            eval_cond["active_diff_cond"] = bool(active_diff_cond)
             policy_lp = log_probs(model, prefix, eval_cond, target_ids, tokenizer.pad_id)
             if ref_log_probs is not None:
                 ref_lp = ref_log_probs[idx]
@@ -553,6 +594,12 @@ def evaluate_windows(
                     )
                     for name, values in stats.items():
                         rel_rms.setdefault(name, []).append(values["relative_rms"])
+            if diff_cond is not None and active_diff_cond and "diff_params" in eval_cond and "encoder_outputs" in eval_cond:
+                dc_stats = diff_cond.stats(
+                    eval_cond["encoder_outputs"].last_hidden_state,
+                    eval_cond["diff_params"],
+                )
+                rel_rms.setdefault("diff_cond", []).append(dc_stats["relative_rms"])
             gen = torch.Generator(device=device).manual_seed(seed + idx)
             draws = sample(model, prefix, eval_cond, tokenizer, samples_per_window, len(target), gen)
         nlls.append(-policy_lp.gather(1, target_ids[:, None]).mean().item())
@@ -580,7 +627,7 @@ def evaluate_windows(
 
 @torch.no_grad()
 def evaluate_ablation(model, windows, tokenizer, data_args, *, samples_per_window=2, seed=0):
-    """Evaluate stock V32 and post-hoc LoRA / auxiliary encoder ablations on held-out windows."""
+    """Evaluate stock V32 and post-hoc LoRA / auxiliary encoder / diff_cond ablations on held-out windows."""
     ref_cache = []
     results = {
         "base": evaluate_windows(
@@ -595,14 +642,19 @@ def evaluate_ablation(model, windows, tokenizer, data_args, *, samples_per_windo
         )
     }
     fusion = getattr(model, "audio_fusion", None)
-    if fusion is not None:
-        names = list(fusion.projections)
-        modes = [("lora_only", ())]
+    diff_cond = getattr(model, "diff_cond", None)
+    if fusion is not None or diff_cond is not None:
+        names = list(fusion.projections) if fusion is not None else []
+        modes = [("lora_only", (), False)]
+        if diff_cond is not None:
+            modes.append(("lora+diff_cond", (), True))
         for name in names:
-            modes.append((f"lora+{name}", (name,)))
-        if len(names) > 1:
-            modes.append(("full", tuple(names)))
-        for label, active in modes:
+            modes.append((f"lora+{name}", (name,), False))
+        if len(names) > 1 and diff_cond is not None:
+            modes.append(("lora+aux", tuple(names), False))
+        if (len(names) > 1) or (len(names) >= 1 and diff_cond is not None):
+            modes.append(("full", tuple(names), diff_cond is not None))
+        for label, active, use_dc in modes:
             results[label] = evaluate_windows(
                 model,
                 windows,
@@ -612,6 +664,7 @@ def evaluate_ablation(model, windows, tokenizer, data_args, *, samples_per_windo
                 seed=seed,
                 disable_adapter=False,
                 active_aux=active,
+                active_diff_cond=use_dc,
                 ref_log_probs=ref_cache,
             )
     elif hasattr(model, "disable_adapter"):

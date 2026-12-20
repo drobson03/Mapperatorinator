@@ -406,6 +406,14 @@ def load_model_loaders(
             if isinstance(lora_path, Path) and (lora_path / "fusion.json").is_file():
                 from ..auxiliary import load_fusion
                 load_fusion(model, lora_path)
+            if isinstance(lora_path, Path):
+                from ..difficulty_params import load_diff_cond, load_diff_params_predictor
+                if load_diff_cond(model, lora_path, trainable=False):
+                    print(f"Loaded difficulty conditioner from {lora_path}")
+                predictor = load_diff_params_predictor(lora_path, device=device)
+                if predictor is not None:
+                    model.diff_params_predictor = predictor
+                    print(f"Loaded difficulty parameter predictor from {lora_path}")
             print(f"Loaded LoRA weights from {lora_path}")
 
         if eval_mode:

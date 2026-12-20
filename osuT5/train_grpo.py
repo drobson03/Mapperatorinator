@@ -13,6 +13,13 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from torch.utils.data import DataLoader
 
 from osuT5.auxiliary import Features, Fusion, SOURCES, load_fusion, read_fusion_sources
+from osuT5.difficulty_params import (
+    DifficultyConditioner,
+    has_diff_cond,
+    load_diff_cond,
+    load_diff_params_predictor,
+    train_diff_params_predictor,
+)
 from osuT5.grpo import (
     build_optimizer,
     build_sft_optimizers,
@@ -126,8 +133,8 @@ def variant_spec(variant):
     return aux_names(variant), True
 
 
-def load_or_init_model(base, args, *, names, decoder_only, device, resume=None):
-    """Attach fresh or resumed LoRA + optional auxiliary fusion to a loaded base model."""
+def load_or_init_model(base, args, *, names, decoder_only, device, resume=None, use_diff_cond=False):
+    """Attach fresh or resumed LoRA + optional auxiliary fusion / diff_cond to a loaded base model."""
     state = None
     if resume is not None:
         resume = Path(resume)
@@ -147,17 +154,27 @@ def load_or_init_model(base, args, *, names, decoder_only, device, resume=None):
                     "Cannot attach auxiliary fusion to a resumed adapter that trains V32 encoder weights"
                 )
             model.audio_fusion = Fusion(names, base.config.hidden_size).to(device)
+        if has_diff_cond(resume):
+            load_diff_cond(model, resume, trainable=True)
+        elif use_diff_cond:
+            if any(".encoder." in n for n, p in model.named_parameters() if p.requires_grad):
+                raise ValueError(
+                    "Cannot attach diff_cond to a resumed adapter that trains V32 encoder weights"
+                )
+            model.diff_cond = DifficultyConditioner(base.config.hidden_size).to(device)
         model.eval()
         state = load_training_state(resume)
         return model, names, state
 
     lora_cfg = dict(args.lora)
-    if names or decoder_only:
+    if names or decoder_only or use_diff_cond:
         # The same frozen V32 encoder state is shared by policy and reference.
         lora_cfg["target_modules"] = r".*\.decoder\..*\.(Wq|Wkv|Wqkv|Wo)"
     model = get_peft_model(base, LoraConfig(**lora_cfg))
     if names:
         model.audio_fusion = Fusion(names, base.config.hidden_size).to(device)
+    if use_diff_cond:
+        model.diff_cond = DifficultyConditioner(base.config.hidden_size).to(device)
     model.eval()
     return model, names, state
 
@@ -186,12 +203,29 @@ def append_metrics(output, records):
     records.clear()
 
 
-def save_checkpoint(output, model, optimizer, args, *, groups, updates, seed, names, generator, pending_metrics):
+def save_checkpoint(
+    output,
+    model,
+    optimizer,
+    args,
+    *,
+    groups,
+    updates,
+    seed,
+    names,
+    generator,
+    pending_metrics,
+    diff_params_predictor=None,
+):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(output)
     if names and hasattr(model, "audio_fusion"):
         model.audio_fusion.save(output)
+    if hasattr(model, "diff_cond"):
+        model.diff_cond.save(output)
+    if diff_params_predictor is not None:
+        diff_params_predictor.save(output)
     save_lora_checkpoint_metadata(output, args)
     save_training_state(
         output,
@@ -248,11 +282,15 @@ def collect_eval_windows(
         conditions = {k: v.to(device) for k, v in conditions.items()}
         if base_encoder is not None:
             auxiliary = features(conditions["frames"]) if (features is not None and features.names) else None
+            diff_params = conditions.get("diff_params")
+            enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
             with torch.no_grad():
-                encoded = base_encoder(**conditions, return_dict=True)
+                encoded = base_encoder(**enc_inputs, return_dict=True)
             cond = {"encoder_outputs": encoded}
             if auxiliary is not None:
                 cond["aux_features"] = auxiliary
+            if diff_params is not None:
+                cond["diff_params"] = diff_params
         else:
             cond = conditions
         windows.append((prefix, cond, target, reference))
@@ -294,8 +332,12 @@ def filter_eval_windows(windows, names):
                 "encoder_outputs": conditions["encoder_outputs"],
                 "aux_features": {n: conditions["aux_features"][n] for n in names},
             }
+            if "diff_params" in conditions:
+                cond["diff_params"] = conditions["diff_params"]
         elif "encoder_outputs" in conditions:
             cond = {"encoder_outputs": conditions["encoder_outputs"]}
+            if "diff_params" in conditions:
+                cond["diff_params"] = conditions["diff_params"]
         else:
             cond = conditions
         filtered.append((prefix, cond, target, reference))
@@ -357,6 +399,8 @@ def run_training(
     eval_windows=None,
     resume=None,
     ablate_eval=False,
+    use_diff_cond=False,
+    diff_params_predictor=None,
 ):
     model, names, state = load_or_init_model(
         base,
@@ -365,7 +409,9 @@ def run_training(
         decoder_only=decoder_only,
         device=opts.device,
         resume=resume,
+        use_diff_cond=use_diff_cond,
     )
+    has_extra_cond = bool(names) or hasattr(model, "diff_cond")
     optimizer = build_optimizer(model, lr=opts.lr, proj_lr=opts.proj_lr, gate_lr=opts.gate_lr)
     start_groups = int(state.get("groups", 0)) if state else 0
     start_updates = int(state.get("updates", 0)) if state else 0
@@ -402,7 +448,7 @@ def run_training(
     def run_eval(step_label, *, phase="grpo"):
         if not eval_windows:
             return None
-        if ablate_eval and names:
+        if ablate_eval and has_extra_cond:
             results = evaluate_ablation(
                 model,
                 eval_windows,
@@ -464,6 +510,10 @@ def run_training(
             model.save_pretrained(best_dir)
             if names and hasattr(model, "audio_fusion"):
                 model.audio_fusion.save(best_dir)
+            if hasattr(model, "diff_cond"):
+                model.diff_cond.save(best_dir)
+            if diff_params_predictor is not None:
+                diff_params_predictor.save(best_dir)
             save_lora_checkpoint_metadata(best_dir, args)
             print(
                 f"Saved best SFT checkpoint at sft={step_num} ({key} nll={nll:.4f}) to {best_dir}",
@@ -471,8 +521,8 @@ def run_training(
             )
 
     if opts.sft_steps > 0:
-        if opts.sft_target == "fusion" and not names:
-            print("Skipping fusion-only SFT warm-up (no auxiliary encoders active)", flush=True)
+        if opts.sft_target == "fusion" and not has_extra_cond:
+            print("Skipping fusion-only SFT warm-up (no auxiliary encoders or diff_cond active)", flush=True)
         else:
             print(
                 f"Starting SFT warm-up: steps={opts.sft_steps}, accum={opts.sft_accum}, "
@@ -512,13 +562,17 @@ def run_training(
                         dec_in = dec_in.to(opts.device)
                         labels = labels.to(opts.device)
                         conditions = {k: v.to(opts.device) for k, v in conditions.items()}
-                        if names or decoder_only:
+                        if has_extra_cond or decoder_only:
                             auxiliary = features(conditions["frames"]) if names else None
+                            diff_params = conditions.get("diff_params")
+                            enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
                             with torch.no_grad():
-                                encoded = base.get_encoder()(**conditions, return_dict=True)
+                                encoded = base.get_encoder()(**enc_inputs, return_dict=True)
                             conditions = {"encoder_outputs": encoded}
                             if auxiliary is not None:
                                 conditions["aux_features"] = auxiliary
+                            if diff_params is not None:
+                                conditions["diff_params"] = diff_params
                         examples.append((dec_in, labels, conditions))
                         if len(examples) < opts.sft_accum:
                             continue
@@ -531,7 +585,7 @@ def run_training(
                             "step": sft_completed,
                             **sft_metrics.to_dict(),
                         })
-                        print(format_sft_log(sft_completed, opts.sft_steps, sft_metrics, bool(names)), flush=True)
+                        print(format_sft_log(sft_completed, opts.sft_steps, sft_metrics, has_extra_cond), flush=True)
                         if checkpoint_written:
                             append_metrics(output, pending_metrics)
                         if opts.sft_eval_every > 0 and eval_windows and sft_completed % opts.sft_eval_every == 0 and sft_completed < opts.sft_steps:
@@ -551,7 +605,7 @@ def run_training(
                         "step": sft_completed,
                         **sft_metrics.to_dict(),
                     })
-                    print(format_sft_log(sft_completed, opts.sft_steps, sft_metrics, bool(names)), flush=True)
+                    print(format_sft_log(sft_completed, opts.sft_steps, sft_metrics, has_extra_cond), flush=True)
             except KeyboardInterrupt:
                 interrupted = True
                 print("\nInterrupted during SFT warm-up; saving latest progress if available...", flush=True)
@@ -592,13 +646,17 @@ def run_training(
                 seen_usable += 1
                 prefix = prefix.to(opts.device)
                 conditions = {k: v.to(opts.device) for k, v in conditions.items()}
-                if names or decoder_only:
+                if has_extra_cond or decoder_only:
                     auxiliary = features(conditions["frames"]) if names else None
+                    diff_params = conditions.get("diff_params")
+                    enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
                     with torch.no_grad():
-                        encoded = base.get_encoder()(**conditions, return_dict=True)
+                        encoded = base.get_encoder()(**enc_inputs, return_dict=True)
                     conditions = {"encoder_outputs": encoded}
                     if auxiliary is not None:
                         conditions["aux_features"] = auxiliary
+                    if diff_params is not None:
+                        conditions["diff_params"] = diff_params
                 group = sample(model, prefix, conditions, tokenizer, opts.group, len(target), generator)
                 scores = []
                 breakdowns = []
@@ -635,7 +693,7 @@ def run_training(
                     **metrics.to_dict(),
                 }
                 pending_metrics.append(record)
-                print(format_step_log(total_groups, metrics, scores, bool(names)), flush=True)
+                print(format_step_log(total_groups, metrics, scores, has_extra_cond), flush=True)
                 if checkpoint_written:
                     append_metrics(output, pending_metrics)
                 if opts.save_every > 0 and run_groups % opts.save_every == 0 and run_groups < opts.steps and total_updates > 0:
@@ -643,6 +701,7 @@ def run_training(
                         output, model, optimizer, args,
                         groups=total_groups, updates=total_updates, seed=args.seed,
                         names=names, generator=generator, pending_metrics=pending_metrics,
+                        diff_params_predictor=diff_params_predictor,
                     )
                     checkpoint_written = True
                     print(f"Saved checkpoint at group={total_groups} to {output}", flush=True)
@@ -665,6 +724,7 @@ def run_training(
         output, model, optimizer, args,
         groups=total_groups, updates=total_updates, seed=args.seed,
         names=names, generator=generator, pending_metrics=pending_metrics,
+        diff_params_predictor=diff_params_predictor,
     )
     if opts.steps == 0:
         print(f"Saved SFT-warmed adapter from {sft_completed} step(s) to {output}", flush=True)
@@ -679,11 +739,12 @@ def run_training(
 
 
 def unwrap_base_model(model):
-    """Strip LoRA adapters and auxiliary fusion so the base model can be reused cleanly."""
-    if hasattr(model, "audio_fusion"):
-        delattr(model, "audio_fusion")
+    """Strip LoRA adapters, auxiliary fusion, and diff_cond so the base model can be reused cleanly."""
+    for attr in ("audio_fusion", "diff_cond", "diff_params_predictor"):
+        if hasattr(model, attr):
+            delattr(model, attr)
     base = model.unload() if hasattr(model, "unload") else model
-    for attr in ("audio_fusion", "peft_config", "_hf_peft_config_loaded"):
+    for attr in ("audio_fusion", "diff_cond", "diff_params_predictor", "peft_config", "_hf_peft_config_loaded"):
         if attr in vars(base) or attr in getattr(base, "_modules", {}):
             delattr(base, attr)
     base.eval()
@@ -702,6 +763,12 @@ def build_parser():
     parser.add_argument("--index-only", action="store_true", help="Refresh the lazer index without models")
     parser.add_argument("output", type=Path, nargs="?", help="Output directory for adapter or ablation suite")
     parser.add_argument("--aux", choices=[*SOURCES, "both"], help="Frozen auxiliary audio features")
+    parser.add_argument("--diff-cond", action="store_true", help="Attach zero-init gated (CS, AR, OD, HP, SV) conditioning")
+    parser.add_argument(
+        "--train-diff-params",
+        action="store_true",
+        help="Train audio+SR -> (CS, AR, OD, HP, SV) predictor and save into the adapter directory",
+    )
     parser.add_argument("--decoder-only", action="store_true", help="Freeze V32 encoder for a matched baseline")
     parser.add_argument("--cache", type=Path, help="Directory for per-window feature tensors")
     mode = parser.add_mutually_exclusive_group()
@@ -863,8 +930,8 @@ def main():
     ablation_aux = [n for n in SOURCES if any(n in variant_spec(v)[0] for v in variants)]
     effective_aux = ablation_aux if training_ablation else names
 
-    if opts.sft_steps > 0 and opts.steps == 0 and opts.sft_target == "fusion" and not effective_aux and not opts.eval_only:
-        parser.error("--sft-target fusion with --steps 0 requires auxiliary encoders (--aux, resumed fusion, or --ablate)")
+    if opts.sft_steps > 0 and opts.steps == 0 and opts.sft_target == "fusion" and not effective_aux and not opts.diff_cond and not opts.eval_only:
+        parser.error("--sft-target fusion with --steps 0 requires auxiliary encoders or --diff-cond")
     if training_ablation and opts.steps == 0 and opts.sft_target == "fusion" and "decoder_only" in variants:
         parser.error("decoder_only has no fusion layers for fusion-only SFT (--steps 0); omit decoder_only via --ablate-variants or use --sft-target all")
     if (opts.precompute or opts.cached_only) and not (opts.cache and effective_aux):
@@ -972,10 +1039,37 @@ def main():
 
     base = model_loader()
 
+    diff_params_predictor = None
+    if opts.train_diff_params and not opts.eval_only and not opts.precompute:
+        print("Training difficulty parameter predictor (CS, AR, OD, HP, SV)...", flush=True)
+        diff_params_predictor, dp_metrics = train_diff_params_predictor(
+            opts.dataset,
+            train_end=train_end,
+            eval_start=eval_start,
+            eval_end=eval_end,
+            ranked_statuses=args.data.ranked_statuses,
+            seed=args.seed,
+            device=opts.device,
+        )
+        print(
+            f"Difficulty predictor trained on {dp_metrics['train_maps']} map(s) across {dp_metrics['unique_songs']} song(s): "
+            f"train_mae={dp_metrics['train_mae']}",
+            flush=True,
+        )
+        if "eval_mae" in dp_metrics:
+            print(
+                f"Held-out predictor MAE ({dp_metrics['eval_maps']} map(s)): "
+                f"model={dp_metrics['eval_mae']} vs defaults={dp_metrics['default_mae']}",
+                flush=True,
+            )
+    elif opts.resume is not None and not opts.eval_only and not opts.precompute:
+        diff_params_predictor = load_diff_params_predictor(opts.resume, device="cpu")
+
     eval_windows = None
     if eval_end > eval_start:
         eval_dataset = get_dataset(args, test=True, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
-        freeze_encoder_for_eval = bool(effective_aux) or opts.decoder_only or training_ablation
+        use_dc_for_eval = opts.diff_cond or (opts.resume is not None and has_diff_cond(opts.resume))
+        freeze_encoder_for_eval = bool(effective_aux) or opts.decoder_only or training_ablation or use_dc_for_eval
         eval_windows = collect_eval_windows(
             eval_dataset,
             tokenizer,
@@ -1105,7 +1199,9 @@ def main():
         features=features,
         eval_windows=eval_windows,
         resume=opts.resume,
-        ablate_eval=bool(names),
+        ablate_eval=bool(names) or opts.diff_cond or (opts.resume is not None and has_diff_cond(opts.resume)),
+        use_diff_cond=opts.diff_cond,
+        diff_params_predictor=diff_params_predictor,
     )
 
 

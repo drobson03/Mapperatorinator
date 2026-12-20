@@ -340,9 +340,10 @@ class Processor(object):
         frame_times = sequences[1]
         n_windows = all_frames.shape[0]
 
-        # Static conditioning broadcast across windows (beatmap_idx/difficulty/mapper_idx)
+        # Static conditioning broadcast across windows (beatmap_idx/difficulty/mapper_idx/diff_params)
         cond_kwargs = {k: v for k, v in model_kwargs.items()
-                       if k in ("beatmap_idx", "difficulty", "mapper_idx") and isinstance(v, torch.Tensor)}
+                       if k in ("beatmap_idx", "difficulty", "mapper_idx", "diff_params") and isinstance(v, torch.Tensor)}
+        decode_kwargs = {k: v for k, v in model_kwargs.items() if k != "diff_params"}
 
         # Per-window song positions
         if self.do_song_position_embed:
@@ -360,7 +361,10 @@ class Processor(object):
             # The client doesn't own the model, so the server precomputes.
             # Conditioning is expanded per window because the server may split
             # the request into multiple batches.
-            precompute_kwargs = {k: v.expand(n_windows).contiguous() for k, v in cond_kwargs.items()}
+            precompute_kwargs = {
+                k: (v.expand(n_windows, *v.shape[1:]) if v.ndim > 1 else v.expand(n_windows)).contiguous()
+                for k, v in cond_kwargs.items()
+            }
             precompute_kwargs["inputs"] = all_frames
             if song_positions is not None:
                 precompute_kwargs["song_position"] = song_positions
@@ -397,7 +401,7 @@ class Processor(object):
                 [prompt, uncond_prompt], max_len = self.pad_prompts([cond_prompt, uncond_prompt])
 
                 result, generation_stats = self.model_generate(
-                    model_kwargs | dict(
+                    decode_kwargs | dict(
                         encoder_outputs=enc_hidden[wi:wi + 1],
                         decoder_input_ids=prompt,
                         decoder_attention_mask=prompt.ne(self.tokenizer.pad_id),
@@ -708,6 +712,16 @@ class Processor(object):
             else:
                 # print("WARNING: Mapper ID not provided. Selecting default mapper.")
                 model_kwargs["mapper_idx"] = torch.tensor([-1], dtype=torch.long)
+
+        if hasattr(self.model, "diff_cond"):
+            from ..difficulty_params import pack_diff_params
+            model_kwargs["diff_params"] = pack_diff_params(
+                generation_config.circle_size,
+                generation_config.approach_rate,
+                generation_config.overall_difficulty,
+                generation_config.hp_drain_rate,
+                generation_config.slider_multiplier,
+            ).unsqueeze(0)
 
         return model_kwargs
 
