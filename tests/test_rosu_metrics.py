@@ -76,6 +76,32 @@ class TestRosuMetricsAndAnchor(unittest.TestCase):
         self.assertGreater(hd.stars, nm.stars)
         self.assertGreater(pa_hd.pp_reading, pa_nm.pp_reading)
 
+    def test_hits_to_osu_content_serializes_sliders(self):
+        import rosu_pp_py as rosu
+
+        slider_notes = [
+            Hit(
+                1000 + i * 350,
+                100 if i % 2 == 0 else 360,
+                140,
+                "slider_head",
+                end_ms=1000 + i * 350 + 200,
+                end_x=320 if i % 2 == 0 else 140,
+                end_y=240,
+                slides=1,
+                curve=((100.0 if i % 2 == 0 else 360.0, 140.0), (320.0 if i % 2 == 0 else 140.0, 240.0)),
+                curve_type="L",
+            )
+            for i in range(12)
+        ]
+        content = hits_to_osu_content(slider_notes, cs=4.0, ar=9.2, od=8.5, hp=5.0, sv=1.6)
+        bm = rosu.Beatmap(content=content)
+        da = rosu.Difficulty().calculate(bm)
+        self.assertEqual(da.n_sliders, 12)
+        self.assertEqual(da.n_circles, 0)
+        self.assertGreater(da.stars, 1.0)
+        self.assertGreater(da.max_combo, 12)
+
     def test_sr_pp_reward_and_breakdown(self):
         easy = self._easy_hits()
         jumps = self._jump_hits()

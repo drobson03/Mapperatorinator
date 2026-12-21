@@ -140,6 +140,16 @@ def compute_beatmap_metrics(
     )
 
 
+def _polyline_length(points: Iterable[tuple[float, float]]) -> float:
+    pts = list(points)
+    if len(pts) < 2:
+        return 0.0
+    total = 0.0
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        total += math.hypot(x1 - x0, y1 - y0)
+    return total
+
+
 def hits_to_osu_content(
     notes: Iterable,
     *,
@@ -149,14 +159,43 @@ def hits_to_osu_content(
     hp: float = 5.0,
     sv: float = 1.4,
 ) -> str:
-    """Serialize decoded Hit starts into a minimal valid osu!standard v14 beatmap string."""
-    cleaned = []
-    for h in notes:
+    """Serialize decoded Hit objects (circles and full slider paths) into a valid osu!standard v14 beatmap."""
+    sorted_notes = sorted(notes, key=lambda h: max(0, int(round(h.ms))))
+    sv_val = max(0.4, min(3.6, float(sv)))
+    beat_len_ms = 600.0  # 100 BPM reference redline
+    base_px_per_ms = (sv_val * 100.0) / beat_len_ms
+
+    timing_lines = [f"0,{beat_len_ms:.3f},4,1,0,100,1,0"]
+    obj_lines = []
+    last_green_ms = -1
+
+    for h in sorted_notes:
         x = max(0, min(512, int(round(h.x))))
         y = max(0, min(384, int(round(h.y))))
         ms = max(0, int(round(h.ms)))
-        cleaned.append((ms, x, y))
-    cleaned.sort(key=lambda item: item[0])
+        curve = getattr(h, "curve", None)
+        end_ms = getattr(h, "end_ms", None)
+        slides = max(1, int(getattr(h, "slides", 1) or 1))
+        if getattr(h, "kind", "circle") == "slider_head" and curve and len(curve) >= 2 and end_ms is not None and end_ms > ms:
+            px_len = _polyline_length(curve)
+            if px_len >= 1.0:
+                span_ms = max(20.0, (float(end_ms) - float(ms)) / slides)
+                sv_mult = max(0.1, min(10.0, (px_len / span_ms) / max(1e-6, base_px_per_ms)))
+                if ms != last_green_ms:
+                    timing_lines.append(f"{ms},{-100.0 / sv_mult:.4f},4,1,0,100,0,0")
+                    last_green_ms = ms
+                ctype = str(getattr(h, "curve_type", "B") or "B")
+                if ctype not in ("B", "L", "P", "C"):
+                    ctype = "B"
+                if ctype == "P" and len(curve) != 3:
+                    ctype = "B"
+                anchors = "|".join(
+                    f"{max(-256, min(768, int(round(px))))}:{max(-256, min(640, int(round(py))))}"
+                    for px, py in curve[1:]
+                )
+                obj_lines.append(f"{x},{y},{ms},2,0,{ctype}|{anchors},{slides},{px_len:.2f}")
+                continue
+        obj_lines.append(f"{x},{y},{ms},1,0,0:0:0:0:")
 
     lines = [
         "osu file format v14",
@@ -169,16 +208,15 @@ def hits_to_osu_content(
         f"CircleSize:{float(cs):.2f}",
         f"OverallDifficulty:{float(od):.2f}",
         f"ApproachRate:{float(ar):.2f}",
-        f"SliderMultiplier:{float(sv):.2f}",
+        f"SliderMultiplier:{sv_val:.2f}",
         "SliderTickRate:1",
         "",
         "[TimingPoints]",
-        "0,333.333,4,1,0,100,1,0",
+        *timing_lines,
         "",
         "[HitObjects]",
+        *obj_lines,
     ]
-    for ms, x, y in cleaned:
-        lines.append(f"{x},{y},{ms},1,0,0:0:0:0:")
     return "\n".join(lines) + "\n"
 
 

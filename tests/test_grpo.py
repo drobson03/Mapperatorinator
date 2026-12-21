@@ -560,6 +560,23 @@ class Tests(unittest.TestCase):
         self.assertLess(bd_tight["rhythm"], 0.25)
         self.assertLess(bd_tight["total"], bd_spaced["total"] - 0.15)
 
+        # Slider-tail stacking: placing the next circle directly on top of a slider's tail is caught!
+        clean_slider_seq = [
+            Hit(1000, 100, 100, "slider_head", end_ms=1300, end_x=300, end_y=100, slides=1, curve=((100.0, 100.0), (300.0, 100.0)), curve_type="L"),
+            Hit(1500, 300, 260, "circle"),
+            Hit(1700, 140, 260, "circle"),
+        ]
+        tail_stacked_seq = [
+            Hit(1000, 100, 100, "slider_head", end_ms=1300, end_x=300, end_y=100, slides=1, curve=((100.0, 100.0), (300.0, 100.0)), curve_type="L"),
+            Hit(1500, 305, 105, "circle"),  # stacked onto slider tail (300, 100), far from slider head (100, 100)!
+            Hit(1700, 140, 260, "circle"),
+        ]
+        bd_clean_s = reward_breakdown(clean_slider_seq, 0, clean_slider_seq, use_rosu=False)
+        bd_tail_s = reward_breakdown(tail_stacked_seq, 0, clean_slider_seq, use_rosu=False)
+        self.assertAlmostEqual(bd_clean_s["stack_rate"], 0.0, places=6)
+        self.assertGreater(bd_tail_s["stack_rate"], 0.4)
+        self.assertLess(bd_tail_s["rhythm"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

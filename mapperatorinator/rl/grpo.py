@@ -34,6 +34,24 @@ class Hit:
     x: int
     y: int
     kind: str
+    end_ms: int | None = None
+    end_x: int | None = None
+    end_y: int | None = None
+    slides: int = 1
+    curve: tuple[tuple[float, float], ...] | None = None
+    curve_type: str = "B"
+
+    @property
+    def tail_ms(self) -> int:
+        return self.ms if self.end_ms is None else self.end_ms
+
+    @property
+    def tail_x(self) -> int:
+        return self.x if self.end_x is None else self.end_x
+
+    @property
+    def tail_y(self) -> int:
+        return self.y if self.end_y is None else self.end_y
 
 
 @dataclass
@@ -109,34 +127,127 @@ def encode_conditions(encoder, conditions, features=None):
     return result
 
 
+_SLIDER_ANCHOR_CODES = {
+    E.BEZIER_ANCHOR: "B",
+    E.PERFECT_ANCHOR: "P",
+    E.CATMULL_ANCHOR: "C",
+    E.RED_ANCHOR: "B",
+}
+
+
 def hits(ids, tokenizer, data):
-    """Decode V32 types-last hit starts. Exclude slider control points and tails."""
+    """Decode V32 types-last hit objects including full slider paths, durations, repeats, and tails."""
     positions = PositionDecoder(data)
     time = pos = None
+    slider = None
     result = []
     errors = 0
+
+    def finalize_slider(end_time=None, extra_pos=None, *, is_eof=False):
+        nonlocal slider, errors
+        if slider is None:
+            return
+        anchors = list(slider["anchors"])
+        if not anchors and extra_pos is not None:
+            anchors.append(("L", extra_pos[0], extra_pos[1]))
+        if not is_eof and end_time is None:
+            errors += 1
+        ms = slider["ms"]
+        x, y = slider["x"], slider["y"]
+        if anchors:
+            pts = [(x, y)] + [(ax, ay) for _, ax, ay in anchors]
+            ctype = anchors[0][0]
+            last_ms = slider["last_anchor_ms"]
+            if end_time is not None:
+                end_ms = max(ms + 20, end_time)
+            elif last_ms is not None:
+                end_ms = max(ms + 20, last_ms)
+            else:
+                end_ms = None
+            if end_ms is not None:
+                total_dur = end_ms - ms
+                span_dur = (last_ms - ms) if (last_ms is not None and last_ms > ms) else total_dur
+                slides = max(1, min(16, int(round(total_dur / max(20, span_dur)))))
+            else:
+                slides = 1
+            tail_x, tail_y = (x, y) if (slides % 2 == 0) else pts[-1]
+            result.append(Hit(
+                ms, x, y, "slider_head",
+                end_ms=end_ms,
+                end_x=int(round(tail_x)),
+                end_y=int(round(tail_y)),
+                slides=slides,
+                curve=tuple((float(px), float(py)) for px, py in pts),
+                curve_type=ctype,
+            ))
+        else:
+            result.append(Hit(ms, x, y, "slider_head"))
+        slider = None
+
     for event in map_events(ids, tokenizer):
         if event is None:
             errors += 1
             continue
+        et = event.type
         value = event.value
-        if event.type == E.TIME_SHIFT:
-            time, pos = value * 10, None
-        elif event.type == E.POS:
+        if et == E.TIME_SHIFT:
+            time = value * 10
+            pos = None
+        elif et == E.POS:
             pos = positions.pos(value)
-        elif event.type == E.POS_REFINE and pos is not None:
+        elif et == E.POS_REFINE and pos is not None:
             pos = positions.refine(pos, value)
-        elif event.type in (E.CIRCLE, E.SLIDER_HEAD):
+        elif et == E.CIRCLE:
+            finalize_slider(is_eof=False)
             if time is None or pos is None:
                 errors += 1
             else:
-                result.append(Hit(time, *pos, event.type.value))
+                result.append(Hit(time, *pos, et.value))
             time = pos = None
+        elif et == E.SLIDER_HEAD:
+            finalize_slider(is_eof=False)
+            if time is None or pos is None:
+                errors += 1
+            else:
+                slider = {
+                    "ms": time,
+                    "x": pos[0],
+                    "y": pos[1],
+                    "anchors": [],
+                    "last_anchor_ms": None,
+                }
+            time = pos = None
+        elif et in _SLIDER_ANCHOR_CODES:
+            if slider is not None and pos is not None:
+                slider["anchors"].append((_SLIDER_ANCHOR_CODES[et], pos[0], pos[1]))
+                if et == E.RED_ANCHOR:
+                    slider["anchors"].append(("B", pos[0], pos[1]))
+            pos = None
+        elif et == E.LAST_ANCHOR:
+            if slider is not None:
+                if pos is not None and slider["last_anchor_ms"] is None:
+                    slider["anchors"].append(("B", pos[0], pos[1]))
+                if time is not None:
+                    slider["last_anchor_ms"] = time
+            time = pos = None
+        elif et == E.SLIDER_END:
+            if slider is not None and time is not None:
+                finalize_slider(end_time=time, extra_pos=pos, is_eof=False)
+            else:
+                errors += 1
+            time = pos = None
+        elif et == E.SPINNER:
+            finalize_slider(is_eof=False)
+            time = pos = None
+        elif et == E.SPINNER_END:
+            time = pos = None
+
+    finalize_slider(is_eof=True)
     return result, errors
 
 
 def movement(notes):
-    return [dist((a.x, a.y), (b.x, b.y)) / max(1, b.ms - a.ms)
+    return [dist((a.tail_x, a.tail_y), (b.x, b.y)) / max(1, b.ms - a.tail_ms)
             for a, b in zip(notes, notes[1:])]
 
 
@@ -187,24 +298,28 @@ def rhythm_stacking_metrics(notes, *, cs: float = 4.0, fast_ms: int = 140, recen
     for i in range(1, n):
         a, b = notes[i - 1], notes[i]
         dt = b.ms - a.ms
-        d = dist((a.x, a.y), (b.x, b.y))
-        spacings_r.append(d / radius)
-        ov = _overlap_kernel(d, radius)
+        dt_tail = b.ms - a.tail_ms
+        d_head = dist((a.x, a.y), (b.x, b.y))
+        d_tail = dist((a.tail_x, a.tail_y), (b.x, b.y))
+        d_eff = min(d_head, d_tail)
+        spacings_r.append(d_tail / radius)
+        ov = _overlap_kernel(d_eff, radius)
         consec_ov_sum += ov
-        if d < radius:
+        if d_eff < radius:
             n_overlap_1r += 1
-        if d < 1.5 * radius:
+        if d_eff < 1.5 * radius:
             cur_ov += 1
             if cur_ov > max_overlap_run:
                 max_overlap_run = cur_ov
         else:
             cur_ov = 1
 
-        # Worst overlap against any of the previous 4 objects still visible within recent_ms.
-        best_recent = ov if dt <= recent_ms else 0.0
+        # Worst overlap against head or tail of any of the previous 4 objects still visible within recent_ms.
+        best_recent = ov if dt_tail <= recent_ms else 0.0
         for j in range(max(0, i - 4), i - 1):
-            if b.ms - notes[j].ms <= recent_ms:
-                dj = dist((notes[j].x, notes[j].y), (b.x, b.y))
+            pj = notes[j]
+            if b.ms - pj.tail_ms <= recent_ms:
+                dj = min(dist((pj.x, pj.y), (b.x, b.y)), dist((pj.tail_x, pj.tail_y), (b.x, b.y)))
                 best_recent = max(best_recent, _overlap_kernel(dj, radius))
         recent_ov_sum += best_recent
 
