@@ -427,7 +427,13 @@ def _fusion_snapshot(model):
     return gates, proj_norms
 
 
-def forward(model, ids, conditions, pad):
+def _autocast_ctx(device):
+    if device.type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return nullcontext()
+
+
+def forward(model, ids, conditions, pad, *, use_cache=False, past_key_values=None, attention_mask=None):
     if "encoder_outputs" in conditions:
         hidden = conditions["encoder_outputs"].last_hidden_state
         modified = False
@@ -454,8 +460,16 @@ def forward(model, ids, conditions, pad):
         }
         if not conditions.get("active_diff_cond", True) or not hasattr(model, "diff_cond"):
             model_cond.pop("diff_params", None)
-    return model(**model_cond, decoder_input_ids=ids, decoder_attention_mask=ids.ne(pad),
-                 use_cache=False)
+    mask = ids.ne(pad) if attention_mask is None else attention_mask
+    kwargs = dict(
+        decoder_input_ids=ids,
+        decoder_attention_mask=mask,
+        use_cache=use_cache,
+    )
+    if past_key_values is not None:
+        kwargs["past_key_values"] = past_key_values
+    with _autocast_ctx(ids.device):
+        return model(**model_cond, **kwargs)
 
 
 class RefPolicySnapshot:
@@ -483,16 +497,34 @@ class RefPolicySnapshot:
 
 @torch.no_grad()
 def sample(model, prefix, conditions, tokenizer, count, length, generator=None):
-    # Cache the audio encoding for this group only. Recompute it with gradients for updates.
+    # Cache audio encoding + decoder KV states for O(L) sampling instead of O(L^2).
     ids = prefix.expand(count, -1)
     done = torch.zeros(count, device=ids.device, dtype=torch.bool)
     lengths = torch.zeros_like(done, dtype=torch.long)
+    past = None
+    enc_cond = conditions
     for step in range(length):
-        out = forward(model, prefix if not step else ids, conditions, tokenizer.pad_id)
-        if not step:
+        if step == 0:
+            out = forward(model, prefix, enc_cond, tokenizer.pad_id, use_cache=False)
             hidden = out.encoder_last_hidden_state.expand(count, -1, -1)
-            conditions = {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden)}
-        logits = out.logits[:, -1].float().expand(count, -1)
+            enc_cond = {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden)}
+            logits = out.logits[:, -1].float().expand(count, -1)
+        elif past is None:
+            out = forward(model, ids, enc_cond, tokenizer.pad_id, use_cache=True)
+            past = out.past_key_values
+            logits = out.logits[:, -1].float()
+        else:
+            out = forward(
+                model,
+                ids[:, -1:],
+                enc_cond,
+                tokenizer.pad_id,
+                use_cache=True,
+                past_key_values=past,
+                attention_mask=ids.ne(tokenizer.pad_id),
+            )
+            past = out.past_key_values
+            logits = out.logits[:, -1].float()
         token = torch.multinomial(logits.softmax(-1), 1, generator=generator)
         ids = torch.cat((ids, token), dim=1)
         lengths += ~done

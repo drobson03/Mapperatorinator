@@ -1,11 +1,14 @@
 """Single-device V32 LoRA fine-tuning, evaluation, and ablation on short MAP continuations."""
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import queue
 import random
 from statistics import mean, pstdev
 from tempfile import TemporaryDirectory
+import threading
 
 import torch
 from hydra import compose, initialize_config_dir
@@ -155,6 +158,61 @@ def variant_spec(variant):
     if variant == "decoder_only":
         return [], True
     return aux_names(variant), True
+
+
+def _cuda_bf16_ctx(device):
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return nullcontext()
+
+
+def prefetch_batches(iterable, maxsize=6):
+    """Overlap CPU MP3 decoding + beatmap parsing with GPU compute while preserving exact order."""
+    q = queue.Queue(maxsize=max(1, int(maxsize)))
+    stop = threading.Event()
+    sentinel = object()
+
+    def producer():
+        try:
+            for item in iterable:
+                while not stop.is_set():
+                    try:
+                        q.put((True, item), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                if stop.is_set():
+                    break
+        except BaseException as exc:
+            if not stop.is_set():
+                q.put((False, exc))
+        finally:
+            while not stop.is_set():
+                try:
+                    q.put((True, sentinel), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    thread = threading.Thread(target=producer, daemon=True)
+    thread.start()
+    try:
+        while True:
+            ok, payload = q.get()
+            if not ok:
+                raise payload
+            if payload is sentinel:
+                break
+            yield payload
+    finally:
+        stop.set()
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        thread.join(timeout=1.0)
 
 
 def limit_windows_per_map(dataset, max_windows_per_map: int):
@@ -370,7 +428,7 @@ def collect_eval_windows(
             auxiliary = features(conditions["frames"]) if (features is not None and features.names) else None
             diff_params = conditions.get("diff_params")
             enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
-            with torch.no_grad():
+            with torch.no_grad(), _cuda_bf16_ctx(device):
                 encoded = base_encoder(**enc_inputs, return_dict=True)
             cond = {"encoder_outputs": encoded}
             if auxiliary is not None:
@@ -643,7 +701,7 @@ def run_training(
                 examples = []
                 while sft_completed < opts.sft_steps and not interrupted:
                     pass_usable = 0
-                    for batch in DataLoader(dataset, batch_size=1):
+                    for batch in prefetch_batches(DataLoader(dataset, batch_size=1), maxsize=6):
                         window = map_window(batch, tokenizer, opts.tokens)
                         if window is None:
                             continue
@@ -656,14 +714,14 @@ def run_training(
                             continue
                         pass_usable += 1
                         dec_in, labels, conditions = sft_ex
-                        dec_in = dec_in.to(opts.device)
-                        labels = labels.to(opts.device)
-                        conditions = {k: v.to(opts.device) for k, v in conditions.items()}
+                        dec_in = dec_in.to(opts.device, non_blocking=True)
+                        labels = labels.to(opts.device, non_blocking=True)
+                        conditions = {k: v.to(opts.device, non_blocking=True) for k, v in conditions.items()}
                         if has_extra_cond or decoder_only:
                             auxiliary = features(conditions["frames"]) if names else None
                             diff_params = conditions.get("diff_params")
                             enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
-                            with torch.no_grad():
+                            with torch.no_grad(), _cuda_bf16_ctx(opts.device):
                                 encoded = base.get_encoder()(**enc_inputs, return_dict=True)
                             conditions = {"encoder_outputs": encoded}
                             if auxiliary is not None:
@@ -741,7 +799,7 @@ def run_training(
             dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
             limit_windows_per_map(dataset, getattr(opts, "windows_per_map", 0))
         try:
-            for batch in DataLoader(dataset, batch_size=1):
+            for batch in prefetch_batches(DataLoader(dataset, batch_size=1), maxsize=6):
                 window = map_window(batch, tokenizer, opts.tokens)
                 if window is None:
                     continue
@@ -753,19 +811,19 @@ def run_training(
                     seen_usable += 1
                     continue
                 seen_usable += 1
-                prefix = prefix.to(opts.device)
+                prefix = prefix.to(opts.device, non_blocking=True)
                 target_sr = (
                     float(conditions["difficulty"].reshape(-1)[0].item())
                     if "difficulty" in conditions
                     else None
                 )
                 diff_params = conditions.get("diff_params")
-                conditions = {k: v.to(opts.device) for k, v in conditions.items()}
+                conditions = {k: v.to(opts.device, non_blocking=True) for k, v in conditions.items()}
                 if has_extra_cond or decoder_only:
                     auxiliary = features(conditions["frames"]) if names else None
                     diff_params_dev = conditions.get("diff_params")
                     enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
-                    with torch.no_grad():
+                    with torch.no_grad(), _cuda_bf16_ctx(opts.device):
                         encoded = base.get_encoder()(**enc_inputs, return_dict=True)
                     conditions = {"encoder_outputs": encoded}
                     if auxiliary is not None:
@@ -1181,6 +1239,9 @@ def main():
             flush=True,
         )
     setup_args(args)
+    if opts.device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     features = Features(effective_aux, opts.cache, require_cached=opts.cached_only)
     model_loader, tokenizer_loader = load_model_loaders(

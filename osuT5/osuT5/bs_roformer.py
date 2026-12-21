@@ -289,7 +289,13 @@ class BSRoformer(nn.Module):
         return recon.reshape(b, self.num_stems, c, length)
 
     @torch.no_grad()
-    def separate(self, stereo_44k: torch.Tensor, *, overlap: int | None = None) -> torch.Tensor:
+    def separate(
+        self,
+        stereo_44k: torch.Tensor,
+        *,
+        overlap: int | None = None,
+        chunk_batch_size: int = 4,
+    ) -> torch.Tensor:
         """Overlap-add separation of arbitrary-length stereo 44.1 kHz audio `(2, L)` -> `(6, 2, L)`."""
         if stereo_44k.ndim != 2 or stereo_44k.shape[0] != self.audio_channels:
             raise ValueError(f"Expected shape ({self.audio_channels}, L), got {tuple(stereo_44k.shape)}")
@@ -316,27 +322,41 @@ class BSRoformer(nn.Module):
         acc = torch.zeros(self.num_stems, self.audio_channels, length, dtype=torch.float32, device=device)
         weight = torch.zeros(length, dtype=torch.float32, device=device)
 
-        starts = list(range(0, max(1, length - chunk + 1), step))
-        if starts[-1] + chunk < length:
-            starts.append(max(0, length - chunk))
+        # Evenly distribute chunks across [0, length - chunk] to avoid redundant near-duplicate tail chunks.
+        span = length - chunk
+        if ov >= 2 and span <= chunk - fade:
+            starts = [0, span]
+        else:
+            n_steps = max(1, math.ceil(span / step))
+            starts = sorted({int(round(i * span / n_steps)) for i in range(n_steps + 1)})
 
-        for start in starts:
-            end = min(length, start + chunk)
-            seg = stereo_44k[:, start:end]
-            pad = chunk - seg.shape[1]
-            if pad > 0:
-                seg = F.pad(seg, (0, pad))
+        bsz = max(1, int(chunk_batch_size))
+        for b_idx in range(0, len(starts), bsz):
+            batch_starts = starts[b_idx:b_idx + bsz]
+            segs = []
+            lens = []
+            for start in batch_starts:
+                end = min(length, start + chunk)
+                seg = stereo_44k[:, start:end]
+                pad = chunk - seg.shape[1]
+                if pad > 0:
+                    seg = F.pad(seg, (0, pad))
+                segs.append(seg)
+                lens.append(end - start)
+            batch_tensor = torch.stack(segs, dim=0).to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                est = self.forward_chunk(seg.unsqueeze(0).to(device))[0, :, :, :end - start].float()
-            w = win[:end - start]
-            if start == 0:
-                w = w.clone()
-                w[:min(fade, len(w))] = 1.0
-            if end == length:
-                w = w.clone()
-                w[-min(fade, len(w)):] = 1.0
-            acc[:, :, start:end] += est * w[None, None, :]
-            weight[start:end] += w
+                ests = self.forward_chunk(batch_tensor).float()
+            for idx, (start, seg_len) in enumerate(zip(batch_starts, lens)):
+                end = start + seg_len
+                w = win[:seg_len]
+                if start == 0:
+                    w = w.clone()
+                    w[:min(fade, len(w))] = 1.0
+                if end == length:
+                    w = w.clone()
+                    w[-min(fade, len(w)):] = 1.0
+                acc[:, :, start:end] += ests[idx, :, :, :seg_len] * w[None, None, :]
+                weight[start:end] += w
 
         return acc / weight.clamp_min(1e-6)[None, None, :]
 
