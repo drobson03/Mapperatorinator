@@ -1,0 +1,74 @@
+defaults:
+  - default
+  - ../model@model: varwhisper_small_v3
+  - _self_
+
+compile: true          # PyTorch 2.0 optimization
+mixed_precision: 'bf16'         # Enable mixed precision (no/fp16/bf16/fp8)
+attn_implementation: 'flash_attention_2'  # Attention implementation (eager/sdpa/flash_attention_2)
+
+data:                  # Data settings
+  dataset_type: "web"
+  train_dataset_path: "project-riz/osu-beatmaps"
+  test_dataset_path: "project-riz/osu-beatmaps"
+  train_dataset_start: 0
+  train_dataset_end: 72
+  test_dataset_start: 72
+  test_dataset_end: 74
+  mapper_dropout_prob: 0.1
+  timing_random_offset: 2
+  src_seq_len: 2048
+  tgt_seq_len: 2560
+  rhythm_weight: 1.0    # Weight of rhythm tokens in the loss calculation
+  label_smoothing: 0.2  # Label smoothing for the loss calculation
+  lookback: 0.2             # Fraction of audio sequence to fill with tokens from previous inference window
+  lookback_prob: 0.5  # Probability of using the lookback augmentation for a beatmap in the dataset
+  context_types:       # List of context types to include in the dataset
+    - "in": []
+      "out": ['${context_type:timing}', '${context_type:map}', '${context_type:sv}']
+  context_weights: [1]    # List of weights for each context type. Determines how often each context type is sampled
+  position_precision: 32 # Precision of hit object coordinates
+  dt_augment_prob: 0.3   # Probability of augmenting the dataset with DT
+  dt_augment_range: [1., 1.2]  # Range of DT augmentation
+  dt_augment_sqrt: true  # Sample DT augmentation from a square root distribution
+  frame_offset_augment_prob: 0.5  # Probability of augmenting the dataset with frame offset
+  cycle_length: 1
+  min_year: 2007
+  max_year: 2024  # Maximum year of the beatmap to include in the dataset
+  snapping_random_prob: 0.25  # Probability of randomizing hit object snapping in the dataset
+  sustain_interval: 8000  # Time in milliseconds between sustain tokens for held notes. Should be shorter than the lookback window.
+  position_refinement: 2  # Add a second pass of position tokens with higher precision
+  descriptor_source: 'web'  # Source of beatmap descriptors (web/user_tags)
+  min_top_tag_count: 2  # Minimum count of a tag in the dataset to be included as a descriptor
+  descriptors_path: 'project-riz/osu-beatmap-tags'   # Path to file with all beatmap descriptors
+  tags_metadata_path: "${asset:tags_2026.json}"       # Path to file with all beatmap mappers
+  mappers_path: "${asset:beatmap_users.json}"       # Path to file with all beatmap mappers
+  dataset_subset: "compressed"  # Subset of the dataset to use for web dataset
+  flip_horizontal_prob: 0.5  # Probability of horizontally flipping beatmap positions during training
+  flip_vertical_prob: 0.5  # Probability of vertically flipping beatmap positions during training
+
+dataloader:             # Dataloader settings
+  num_workers: 8
+  drop_last: true
+  balancer_buffer_size: 2048
+
+optim:                  # Optimizer settings
+  name: muon
+  base_lr: 0.002         # Should be scaled with the number of devices present
+  base_lr_2: 0.001        # Secondary learning rate for the internal optimizer
+  batch_size: 32
+  grad_acc: 2
+  total_steps: 700000
+  warmup_steps: 0
+  sustain_steps: 20000      # Steps to sustain the learning rate after warmup
+  weight_decay: 0.01
+  lr_scheduler: linear
+  final_cosine: 0
+
+eval: # Evaluation settings
+  every_steps: 4000
+  steps: 1000
+
+checkpoint: # Checkpoint settings
+  every_steps: 20000
+

@@ -40,18 +40,12 @@
             numba = prev.numba.overrideAttrs (old: {
               buildInputs = (old.buildInputs or []) ++ [ pkgs.tbb ];
             });
-            # uv 0.13.13 can segfault unpacking Pygments on some hosts.
-            pygments = prev.pygments.overrideAttrs (old: {
-              nativeBuildInputs = old.nativeBuildInputs ++ [ final.hooks.pyprojectPypaInstallHook ];
-              installPhase = "pyprojectPypaInstallPhase";
-            });
           })
           # These wheels load shared libraries from sibling wheels at runtime.
           (final: prev: pkgs.lib.genAttrs (cudaWheels ++ [
-            "pyqt5" "pyqt5-qt5" "pyqtwebengine" "pyqtwebengine-qt5"
             "torchcodec" "torchaudio" "torch" "triton" "cuda-bindings"
           ]) (name: prev.${name}.overrideAttrs { autoPatchelfIgnoreMissingDeps = [ "*" ]; }))
-          (final: prev: pkgs.lib.genAttrs [ "slider" "antlr4-python3-runtime" "proxy-tools" ] (name:
+          (final: prev: pkgs.lib.genAttrs [ "slider" "antlr4-python3-runtime" ] (name:
             prev.${name}.overrideAttrs (old: {
               nativeBuildInputs = (old.nativeBuildInputs or []) ++ final.resolveBuildSystem { setuptools = []; };
             })))
@@ -62,52 +56,21 @@
         "cublas" "cuda_cupti" "cuda_nvrtc" "cuda_runtime" "cudnn" "cufft" "cufile"
         "curand" "cusolver" "cusparse" "cusparselt" "nccl" "nvjitlink" "nvshmem" "nvtx"
       ];
-      libs = "${cudaLibs}:/run/opengl-driver/lib:${site}/PyQt5/Qt5/lib:${site}/torch/lib:" + pkgs.lib.makeLibraryPath (with pkgs; [
-        stdenv.cc.cc.lib zlib ffmpeg_7 libGL glib dbus nss nspr fontconfig
-        libx11 libxcb libxext libxrender libxi libxfixes libxcomposite libxdamage
-        libxrandr libxtst libxkbcommon libxkbfile libxshmfence libdrm mesa udev wayland
-        xcbutilimage xcbutilkeysyms xcbutilrenderutil xcbutilwm xcbutilcursor
-        freetype krb5 libpulseaudio alsa-lib libsndfile cups at-spi2-core pango cairo expat
+      libs = "${cudaLibs}:/run/opengl-driver/lib:${site}/torch/lib:" + pkgs.lib.makeLibraryPath (with pkgs; [
+        stdenv.cc.cc.lib zlib ffmpeg_7 libsndfile
       ]);
       lazer = pkgs.callPackage ./lazer { };
+      # Only the package itself, so docs and Nix edits do not rebuild the launcher.
+      src = pkgs.lib.fileset.toSource { root = ./.; fileset = ./mapperatorinator; };
       launcher = pkgs.writeShellApplication {
         name = "mapperatorinator";
         runtimeInputs = [ lazer env pkgs.ffmpeg_7 pkgs.xdg-utils ];
         text = ''
           export LD_LIBRARY_PATH="${libs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYTHONNOUSERSITE=1
-          export PYTHONPATH="${muscriptor}''${PYTHONPATH:+:$PYTHONPATH}"
-          export PYWEBVIEW_GUI=qt
-          export MAPPER_FILE_PICKER=${pkgs.zenity}/bin/zenity
-          if [[ "''${1:-}" == cuda-check ]]; then
-            exec python - <<'PY'
-          import torch
-          print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}", flush=True)
-          torch.cuda.init()
-          print(torch.cuda.get_device_name())
-          x = torch.ones((64, 64), device="cuda")
-          if (x @ x).sum().item() != 64 ** 3:
-              raise SystemExit("CUDA matrix multiplication failed")
-          print("CUDA matrix multiplication passed")
-          PY
-          fi
-          root="''${XDG_CACHE_HOME:-$HOME/.cache}/mapperatorinator/${builtins.baseNameOf self.outPath}"
-          mkdir -p "$root"
-          if [[ ! -d "$root/app" ]]; then
-            tmp=$(mktemp -d "$root/tmp.XXXXXXXX")
-            cp -rT ${self.outPath} "$tmp"
-            chmod -R u+w "$tmp"
-            mv -Tn "$tmp" "$root/app"
-          fi
-          case "''${1:-}" in
-            grpo) shift; exec python "$root/app/osuT5/train_grpo.py" "$@" ;;
-            rlhf) shift; exec python "$root/app/osuT5/rlhf.py" "$@" ;;
-            cli) shift; script=inference.py ;;
-            mai-mod) shift; script=mai_mod.py ;;
-            *) script=web-ui.py ;;
-          esac
-          cd "$root/app"
-          exec python "./$script" "$@"
+          # A checkout already on PYTHONPATH (the dev shell) wins over the packaged copy.
+          export PYTHONPATH="''${PYTHONPATH:+$PYTHONPATH:}${src}:${muscriptor}"
+          exec python -m mapperatorinator "$@"
         '';
       };
     in {
@@ -116,6 +79,9 @@
         packages = [ launcher lazer env pkgs.uv pkgs.ffmpeg_7 ];
         LD_LIBRARY_PATH = libs;
         PYTHONPATH = "${muscriptor}";
+        shellHook = ''
+          export PYTHONPATH="$(git rev-parse --show-toplevel 2>/dev/null || pwd):$PYTHONPATH"
+        '';
         UV_NO_SYNC = "1";
         UV_PYTHON = python.interpreter;
         UV_PYTHON_DOWNLOADS = "never";
@@ -127,11 +93,11 @@
       } ''
         export HOME="$TMPDIR"
         python -c 'import torch; assert torch.version.cuda == "12.8"; assert torch.backends.cudnn.is_available(); print(torch.ones(2).sum())'
-        python -c 'from pygments.lexers import PythonLexer; assert list(PythonLexer().get_tokens("x = 1"))'
-        mapperatorinator cli --help > /dev/null
+        mapperatorinator --help > /dev/null
+        mapperatorinator generate --help > /dev/null
         mkdir "$TMPDIR/library"
         NODE_PATH=${lazer}/lib/node_modules ${pkgs.nodejs}/bin/node ${./lazer/fixture.cjs} "$TMPDIR/library"
-        mapperatorinator grpo --lazer "$TMPDIR/library" --index-only | grep -F "1 osu!standard"
+        mapperatorinator rl index "$TMPDIR/library" | grep -F "1 osu!standard"
         python - <<'PY'
         from pathlib import Path
         import pandas as pd
@@ -139,15 +105,9 @@
         row = pd.read_parquet(index).iloc[0]
         assert (row.Ranked, row.Id, row.UserId, row.DifficultyRating) == (1, 12, 35, 4.2)
         PY
-        cd ${self.outPath}
-        python -c 'import runpy, torchcodec, torchaudio; runpy.run_path("web-ui.py"); import webview.platforms.qt'
-        QT_QPA_PLATFORM=offscreen python - <<'PY'
-        from PyQt5.QtWidgets import QApplication
-        from PyQt5.QtWebEngineWidgets import QWebEnginePage
-        app = QApplication([])
-        page = QWebEnginePage()
-        PY
-        (cd osuT5 && PYTHONPATH=${muscriptor} HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m unittest test_auxiliary test_grpo test_dpo test_difficulty_params test_rosu_metrics test_bs_roformer)
+        export PYTHONPATH=${src}:${muscriptor}
+        python -c 'import torchcodec, torchaudio, librosa, mapperatorinator.inference.pipeline, mapperatorinator.training.train, mapperatorinator.rl.cli'
+        HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m unittest discover -s ${./tests} -t ${./tests}
         touch "$out"
       '';
     };

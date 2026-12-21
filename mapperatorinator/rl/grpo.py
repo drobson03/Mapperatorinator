@@ -1,0 +1,726 @@
+"""Group-relative policy updates for V32 osu!standard MAP continuations."""
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field
+from math import cos, dist, pi, sqrt
+from pathlib import Path
+from statistics import mean
+
+import torch
+from torch.nn import functional as F
+from transformers.modeling_outputs import BaseModelOutput
+
+from mapperatorinator.atomic_io import atomic_write
+from mapperatorinator.event import ContextType, EventType as E
+from mapperatorinator.rl.playfield import PositionDecoder, map_events
+from mapperatorinator.rosu_metrics import compute_window_metrics, sr_pp_reward
+
+STATE_FILENAME = "grpo_state.pt"
+STATE_VERSION = 1
+
+# Batch entries that are model inputs.
+MODEL_CONDITION_KEYS = ("frames", "difficulty", "diff_params")
+# Condition entries consumed by `forward` / reward code rather than passed to the model.
+CONTROL_KEYS = ("aux_features", "active_aux", "active_diff_cond", "target_sr")
+REWARD_KEYS = (
+    "total", "timing", "density", "flow", "variety",
+    "sr", "pp", "sr_err", "sr_abs_err", "pp_err", "penalty", "valid",
+)
+
+
+@dataclass(frozen=True)
+class Hit:
+    ms: int
+    x: int
+    y: int
+    kind: str
+
+
+@dataclass
+class OptimMetrics:
+    """Loss, per-group gradient norms, and gate/projection snapshots after an optimizer step."""
+    loss: float = 0.0
+    grad_norm: float = 0.0
+    lora_grad_norm: float = 0.0
+    proj_grad_norm: float = 0.0
+    gate_grad_norm: float = 0.0
+    gates: dict[str, float] = field(default_factory=dict)
+    proj_norms: dict[str, float] = field(default_factory=dict)
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass
+class UpdateMetrics(OptimMetrics):
+    updated: bool = False
+    kl: float = 0.0
+    clip_frac: float = 0.0
+
+    def __bool__(self):
+        return self.updated
+
+
+@dataclass
+class SftMetrics(OptimMetrics):
+    tokens: int = 0
+
+
+def model_conditions(batch):
+    return {k: v for k, v in batch.items() if k in MODEL_CONDITION_KEYS}
+
+
+def base_conditions(conditions):
+    """Conditions for the stock model: no auxiliary fusion, difficulty conditioning, or control keys."""
+    return {k: v for k, v in conditions.items() if k not in CONTROL_KEYS and k != "diff_params"}
+
+
+def target_sr_of(conditions):
+    if "difficulty" not in conditions:
+        return None
+    return float(conditions["difficulty"].detach().cpu().reshape(-1)[0].item())
+
+
+@torch.no_grad()
+def encode_conditions(encoder, conditions, features=None):
+    """Run the frozen V32 encoder once, keeping inputs for trainable fusion and difficulty conditioning."""
+    auxiliary = features(conditions["frames"]) if features is not None and features.names else None
+    diff_params = conditions.get("diff_params")
+    # difficulty is decoder-side metadata (SR targeting); diff_params feed the trainable conditioning below.
+    encoded = encoder(**{k: v for k, v in conditions.items() if k not in ("diff_params", "difficulty")},
+                      return_dict=True)
+    result = {"encoder_outputs": encoded}
+    if auxiliary is not None:
+        result["aux_features"] = auxiliary
+    if diff_params is not None:
+        result["diff_params"] = diff_params
+    return result
+
+
+def hits(ids, tokenizer, data):
+    """Decode V32 types-last hit starts. Exclude slider control points and tails."""
+    positions = PositionDecoder(data)
+    time = pos = None
+    result = []
+    errors = 0
+    for event in map_events(ids, tokenizer):
+        if event is None:
+            errors += 1
+            continue
+        value = event.value
+        if event.type == E.TIME_SHIFT:
+            time, pos = value * 10, None
+        elif event.type == E.POS:
+            pos = positions.pos(value)
+        elif event.type == E.POS_REFINE and pos is not None:
+            pos = positions.refine(pos, value)
+        elif event.type in (E.CIRCLE, E.SLIDER_HEAD):
+            if time is None or pos is None:
+                errors += 1
+            else:
+                result.append(Hit(time, *pos, event.type.value))
+            time = pos = None
+    return result, errors
+
+
+def movement(notes):
+    return [dist((a.x, a.y), (b.x, b.y)) / max(1, b.ms - a.ms)
+            for a, b in zip(notes, notes[1:])]
+
+
+def reward_breakdown(
+    notes,
+    errors,
+    target,
+    *,
+    diff_params=None,
+    target_sr=None,
+    ref_metrics=None,
+    use_rosu=True,
+):
+    """Bounded proxies + exact rosu_pp_py SR/PP/strain calibration relative to the reference window."""
+    result = dict.fromkeys(REWARD_KEYS, 0.0)
+    if not notes or not target:
+        return result | {"total": -1.0, "penalty": 1.0}
+    # One-to-one onset matching within two 10 ms ticks.
+    i = matches = 0
+    for note in notes:
+        while i < len(target) and target[i].ms < note.ms - 20:
+            i += 1
+        if i < len(target) and abs(target[i].ms - note.ms) <= 20:
+            matches += 1
+            i += 1
+    timing = 2 * matches / (len(notes) + len(target))
+    density = min(len(notes), len(target)) / max(len(notes), len(target))
+    speeds, expected = movement(notes), movement(target)
+    flow = 1 / (1 + abs(mean(speeds or [0]) - mean(expected or [0])))
+    patterns = lambda seq: {(a.kind, b.kind, round((b.ms - a.ms) / 20))
+                            for a, b in zip(seq, seq[1:])}
+    a, b = patterns(notes), patterns(target)
+    variety = len(a & b) / max(1, len(a | b))
+    errors += sum(not (0 <= h.x <= 512 and 0 <= h.y <= 384) for h in notes)
+    errors += sum(b.ms <= a.ms for a, b in zip(notes, notes[1:]))
+    penalty = min(1.0, errors / len(notes))
+
+    result.update(timing=timing, density=density, flow=flow, variety=variety, penalty=penalty, valid=1.0)
+
+    rosu = None
+    if use_rosu and len(notes) >= 2 and len(target) >= 2:
+        ref_m = ref_metrics if ref_metrics is not None else compute_window_metrics(target, diff_params=diff_params)
+        cand_m = compute_window_metrics(notes, diff_params=diff_params) if ref_m is not None else None
+        if ref_m is not None and cand_m is not None:
+            rosu = sr_pp_reward(cand_m, ref_m, target_sr=target_sr)
+
+    if rosu is not None:
+        result.update(sr=rosu["sr_score"], pp=rosu["pp_score"],
+                      sr_err=rosu["sr_err"], sr_abs_err=rosu["sr_abs_err"], pp_err=rosu["pp_err"])
+        result["total"] = (
+            .30 * timing
+            + .15 * density
+            + .15 * flow
+            + .10 * variety
+            + .18 * result["sr"]
+            + .12 * result["pp"]
+            - penalty
+        )
+    else:
+        result["total"] = .45 * timing + .2 * density + .2 * flow + .15 * variety - penalty
+    return result
+
+
+def reward(notes, errors, target, **kwargs):
+    """Bounded proxies + exact rosu_pp_py SR/PP calibration relative to the same window."""
+    return reward_breakdown(notes, errors, target, **kwargs)["total"]
+
+
+def map_window(batch, tokenizer, limit):
+    """Labels at index i predict input i+1. Preserve the timing prefix and all conditioning."""
+    labels = batch["labels"][0].tolist()
+    start = tokenizer.context_sos[ContextType.MAP]
+    end = tokenizer.context_eos[ContextType.MAP]
+    if start not in labels:
+        return None
+    first = labels.index(start) + 1
+    while first < len(labels) and labels[first] == -100:
+        first += 1
+    target = labels[first:first + limit]
+    for stop in (end, -100, tokenizer.eos_id):
+        if stop in target:
+            target = target[:target.index(stop)]
+    if not target:
+        return None
+    prefix = batch["decoder_input_ids"][:, :first + 1]
+    return prefix, model_conditions(batch), target
+
+
+def sft_window(batch):
+    """Trim decoder inputs and labels to the last supervised target token in the window."""
+    labels = batch["labels"]
+    valid = labels[0].ne(-100).nonzero(as_tuple=False)
+    if valid.numel() < 2:
+        return None
+    end = int(valid[-1].item()) + 1
+    decoder_input_ids = batch["decoder_input_ids"][:, :end]
+    return decoder_input_ids, labels[:, :end], model_conditions(batch)
+
+
+def parameter_groups(model):
+    """Partition trainable parameters into LoRA, fusion/cond projections, and scalar gates."""
+    proj_params = []
+    gate_params = []
+    fusion = getattr(model, "audio_fusion", None)
+    if fusion is not None:
+        proj_params.extend(p for p in fusion.projections.parameters() if p.requires_grad)
+        gate_params.extend(p for p in fusion.gates.parameters() if p.requires_grad)
+    diff_cond = getattr(model, "diff_cond", None)
+    if diff_cond is not None:
+        proj_params.extend(p for p in diff_cond.net.parameters() if p.requires_grad)
+        proj_params.extend(p for p in diff_cond.norm.parameters() if p.requires_grad)
+        if diff_cond.gate.requires_grad:
+            gate_params.append(diff_cond.gate)
+    extra_ids = {id(p) for p in proj_params} | {id(p) for p in gate_params}
+    lora_params = [p for p in model.parameters() if p.requires_grad and id(p) not in extra_ids]
+    return lora_params, proj_params, gate_params
+
+
+def _named_groups(model, lr, proj_lr, gate_lr, *, include_lora=True):
+    """(name, params, lr) for each non-empty trainable component."""
+    lora_params, proj_params, gate_params = parameter_groups(model)
+    specs = (
+        ("lora", lora_params if include_lora else [], lr),
+        ("fusion_proj", proj_params, proj_lr),
+        ("fusion_gate", gate_params, gate_lr),
+    )
+    return [(name, params, group_lr) for name, params, group_lr in specs if params]
+
+
+def build_optimizer(model, lr=1e-5, proj_lr=1e-4, gate_lr=1e-3):
+    """Create AdamW with separate learning rates for LoRA, fusion projections, and gates."""
+    groups = [{"name": name, "params": params, "lr": group_lr}
+              for name, params, group_lr in _named_groups(model, lr, proj_lr, gate_lr)]
+    if not groups:
+        raise ValueError("Model has no trainable parameters")
+    return torch.optim.AdamW(groups, weight_decay=0)
+
+
+def set_optimizer_lrs(optimizer, lr=1e-5, proj_lr=1e-4, gate_lr=1e-3):
+    """Re-apply component learning rates (e.g. after loading optimizer state on resume)."""
+    targets = {"lora": lr, "fusion_proj": proj_lr, "fusion_gate": gate_lr}
+    for group in optimizer.param_groups:
+        name = group.get("name")
+        if name in targets:
+            group["lr"] = targets[name]
+
+
+def _clip_param_groups(lora_params, proj_params, gate_params, max_norm=1.0):
+    """Clip LoRA, fusion projections, and scalar gates independently so gates cannot throttle matrices."""
+    norms = [
+        float(torch.nn.utils.clip_grad_norm_(params, max_norm, error_if_nonfinite=True)) if params else 0.0
+        for params in (lora_params, proj_params, gate_params)
+    ]
+    return (sqrt(sum(n ** 2 for n in norms)), *norms)
+
+
+def clip_grads(lora_params, proj_params, gate_params, max_norm=1.0):
+    """`_clip_param_groups` as OptimMetrics keyword arguments."""
+    total, lora, proj, gate = _clip_param_groups(lora_params, proj_params, gate_params, max_norm)
+    return {"grad_norm": total, "lora_grad_norm": lora, "proj_grad_norm": proj, "gate_grad_norm": gate}
+
+
+def build_sft_optimizers(
+    model,
+    *,
+    target="fusion",
+    optim="adamw",
+    lr=5e-5,
+    proj_lr=3e-4,
+    gate_lr=1e-3,
+    weight_decay=0.01,
+):
+    """Build optimizer(s) for supervised warm-up (AdamW or Muon for 2D matrices + AdamW for scalars)."""
+    if target not in ("fusion", "all"):
+        raise ValueError(f"Unsupported SFT target: {target}")
+    if optim not in ("adamw", "muon"):
+        raise ValueError(f"Unsupported SFT optimizer: {optim}")
+
+    specs = _named_groups(model, lr, proj_lr, gate_lr, include_lora=target == "all")
+    if not specs:
+        raise ValueError("No trainable parameters selected for SFT warm-up")
+    decay = {name: 0.0 if name == "fusion_gate" else weight_decay for name, _, _ in specs}
+
+    if optim == "adamw":
+        optimizers = [torch.optim.AdamW([
+            {"name": name, "params": params, "lr": group_lr, "weight_decay": decay[name]}
+            for name, params, group_lr in specs
+        ])]
+    else:
+        muon_groups = []
+        adam_groups = []
+        for name, params, group_lr in specs:
+            matrix_params = [p for p in params if p.ndim == 2]
+            other_params = [p for p in params if p.ndim != 2]
+            if matrix_params:
+                muon_groups.append({"name": name, "params": matrix_params, "lr": group_lr, "weight_decay": decay[name]})
+            if other_params:
+                adam_groups.append({"name": name, "params": other_params, "lr": group_lr, "weight_decay": 0.0})
+        optimizers = []
+        if muon_groups:
+            optimizers.append(torch.optim.Muon(muon_groups, adjust_lr_fn="match_rms_adamw"))
+        if adam_groups:
+            optimizers.append(torch.optim.AdamW(adam_groups))
+
+    base_lrs = [[group["lr"] for group in opt.param_groups] for opt in optimizers]
+    return optimizers, base_lrs
+
+
+def set_cosine_lrs(optimizers, base_lrs, step, total_steps, *, min_ratio=0.1):
+    """Apply cosine decay across SFT steps."""
+    if total_steps <= 1:
+        scale = 1.0
+    else:
+        progress = min(1.0, max(0.0, step / (total_steps - 1)))
+        scale = min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + cos(pi * progress))
+    for opt, lrs in zip(optimizers, base_lrs):
+        for group, base_lr in zip(opt.param_groups, lrs):
+            group["lr"] = base_lr * scale
+
+
+def sft_step(model, optimizers, examples, pad, *, max_grad_norm=1.0):
+    """Run one gradient-accumulated supervised teacher-forced step."""
+    if not examples:
+        raise ValueError("No SFT examples provided")
+    for opt in optimizers:
+        opt.zero_grad(set_to_none=True)
+    opt_param_ids = {id(p) for opt in optimizers for group in opt.param_groups for p in group["params"]}
+    groups = [[p for p in params if id(p) in opt_param_ids] for params in parameter_groups(model)]
+    total_loss = 0.0
+    total_tokens = 0
+    for decoder_input_ids, labels, conditions in examples:
+        logits = forward(model, decoder_input_ids, conditions, pad).logits
+        loss = F.cross_entropy(
+            logits.float().reshape(-1, logits.size(-1)),
+            labels.reshape(-1),
+            ignore_index=-100,
+        )
+        (loss / len(examples)).backward()
+        total_loss += loss.item() / len(examples)
+        total_tokens += int(labels.ne(-100).sum().item())
+    clipped = clip_grads(*groups, max_norm=max_grad_norm)
+    for opt in optimizers:
+        opt.step()
+    return SftMetrics(loss=total_loss, tokens=total_tokens, **clipped, **conditioning_snapshot(model))
+
+
+def conditioning_snapshot(model):
+    """Current tanh(gate) values and projection norms of the fusion branches and diff_cond."""
+    stats = {}
+    fusion = getattr(model, "audio_fusion", None)
+    if fusion is not None:
+        stats.update(fusion.stats())
+    diff_cond = getattr(model, "diff_cond", None)
+    if diff_cond is not None:
+        stats["diff_cond"] = diff_cond.stats()
+    return {
+        "gates": {name: values["gate"] for name, values in stats.items()},
+        "proj_norms": {name: values["proj_norm"] for name, values in stats.items()},
+    }
+
+
+def forward(model, ids, conditions, pad):
+    use_diff_cond = conditions.get("active_diff_cond", True) and hasattr(model, "diff_cond")
+    if "encoder_outputs" in conditions:
+        encoder_outputs = conditions["encoder_outputs"]
+        hidden = encoder_outputs.last_hidden_state
+        if "aux_features" in conditions and hasattr(model, "audio_fusion"):
+            hidden = model.audio_fusion(hidden, conditions["aux_features"], active=conditions.get("active_aux"))
+        if use_diff_cond and conditions.get("diff_params") is not None:
+            hidden = model.diff_cond(hidden, conditions["diff_params"])
+        if hidden is not encoder_outputs.last_hidden_state:
+            encoder_outputs = BaseModelOutput(last_hidden_state=hidden)
+        model_cond = {"encoder_outputs": encoder_outputs}
+    else:
+        model_cond = {k: v for k, v in conditions.items() if k not in CONTROL_KEYS}
+        if not use_diff_cond:
+            model_cond.pop("diff_params", None)
+    return model(**model_cond, decoder_input_ids=ids, decoder_attention_mask=ids.ne(pad),
+                 use_cache=False)
+
+
+class RefPolicySnapshot:
+    """Lightweight CPU snapshot of trainable adapter/fusion weights for SFT-anchored GRPO KL."""
+
+    def __init__(self, model):
+        lora_p, proj_p, gate_p = parameter_groups(model)
+        params = lora_p + proj_p + gate_p
+        self._entries = [(p, p.detach().cpu().clone()) for p in params]
+
+    @contextmanager
+    def active(self):
+        saved = []
+        with torch.no_grad():
+            for param, ref_cpu in self._entries:
+                saved.append(param.detach().clone())
+                param.copy_(ref_cpu.to(device=param.device, dtype=param.dtype))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for (param, _), cur in zip(self._entries, saved):
+                    param.copy_(cur)
+
+
+def filter_top_p(logits, top_p):
+    """Mask logits outside the smallest set of tokens whose probability mass reaches top_p."""
+    if top_p >= 1.0:
+        return logits
+    sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
+    remove = sorted_logits.softmax(dim=-1).cumsum(dim=-1) > top_p
+    remove[..., 1:] = remove[..., :-1].clone()
+    remove[..., 0] = False
+    filtered = sorted_logits.masked_fill(remove, float("-inf"))
+    return torch.full_like(logits, float("-inf")).scatter(-1, sorted_idx, filtered)
+
+
+@torch.no_grad()
+def sample(model, prefix, conditions, tokenizer, count, length, generator=None, *, temperature=1.0, top_p=1.0):
+    """Sample `count` MAP continuations of up to `length` tokens (without KV cache)."""
+    # Cache the audio encoding for this group only. Recompute it with gradients for updates.
+    ids = prefix.expand(count, -1)
+    done = torch.zeros(count, device=ids.device, dtype=torch.bool)
+    lengths = torch.zeros_like(done, dtype=torch.long)
+    for step in range(length):
+        out = forward(model, prefix if not step else ids, conditions, tokenizer.pad_id)
+        if not step:
+            hidden = out.encoder_last_hidden_state.expand(count, -1, -1)
+            conditions = {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden)}
+        logits = out.logits[:, -1].float().expand(count, -1)
+        if temperature != 1.0:
+            logits = logits / temperature
+        logits = filter_top_p(logits, top_p)
+        token = torch.multinomial(logits.softmax(-1), 1, generator=generator)
+        ids = torch.cat((ids, token), dim=1)
+        lengths += ~done
+        done |= token[:, 0].eq(tokenizer.eos_id) | token[:, 0].eq(tokenizer.context_eos[ContextType.MAP])
+        if done.all():
+            break
+    return [row[prefix.size(1):prefix.size(1) + n] for row, n in zip(ids, lengths.tolist())]
+
+
+def log_probs(model, prefix, conditions, actions, pad):
+    """Per-position log-softmax over the vocabulary for teacher-forced `actions` after `prefix`."""
+    ids = torch.cat((prefix, actions[None, :-1]), dim=1)
+    logits = forward(model, ids, conditions, pad).logits[0, -len(actions):]
+    return logits.float().log_softmax(-1)
+
+
+def token_kl(policy, ref):
+    """Exact per-state KL(policy || ref) from log-probabilities."""
+    return (policy.exp() * (policy - ref)).sum(-1)
+
+
+def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epochs, *, ref_snapshot=None):
+    """Clipped GRPO with exact per-state KL to either a frozen SFT snapshot or stock V32."""
+    scores = torch.tensor(rewards, device=prefix.device, dtype=torch.float32)
+    advantages = (scores - scores.mean()) / scores.std(unbiased=False).clamp_min(1e-6)
+    if not advantages.any():
+        return UpdateMetrics(updated=False, **conditioning_snapshot(model))
+    old = []
+    reference = base_conditions(conditions)
+    # Compute reference log-probs once per group (frozen across GRPO epochs).
+    if ref_snapshot is not None:
+        with torch.no_grad(), ref_snapshot.active():
+            ref_lps = [log_probs(model, prefix, conditions, actions, pad).detach() for actions in group]
+    else:
+        with torch.no_grad(), model.disable_adapter():
+            ref_lps = [log_probs(model, prefix, reference, actions, pad).detach() for actions in group]
+    groups = parameter_groups(model)
+    losses = []
+    kls = []
+    grads = []
+    clipped = 0
+    tokens = 0
+    for epoch in range(epochs):
+        optimizer.zero_grad(set_to_none=True)
+        epoch_loss = 0.0
+        epoch_kl = 0.0
+        for i, actions in enumerate(group):
+            ref = ref_lps[i]
+            policy = log_probs(model, prefix, conditions, actions, pad)
+            selected = policy.gather(1, actions[:, None]).squeeze(1)
+            if not epoch:
+                old.append(selected.detach())
+            ratio = (selected - old[i]).exp()
+            clipped += ((ratio < .8) | (ratio > 1.2)).sum().item()
+            tokens += ratio.numel()
+            objective = torch.minimum(ratio * advantages[i], ratio.clamp(.8, 1.2) * advantages[i])
+            kl = token_kl(policy, ref)
+            loss = (beta * kl - objective).mean()
+            (loss / len(group)).backward()
+            epoch_loss += loss.item() / len(group)
+            epoch_kl += kl.mean().item() / len(group)
+        grads.append(clip_grads(*groups, max_norm=1.0))
+        optimizer.step()
+        losses.append(epoch_loss)
+        kls.append(epoch_kl)
+    return UpdateMetrics(
+        updated=True,
+        loss=mean(losses),
+        kl=mean(kls),
+        clip_frac=clipped / max(1, tokens),
+        **{key: mean(g[key] for g in grads) for key in grads[0]},
+        **conditioning_snapshot(model),
+    )
+
+
+def save_training_state(directory, *, optimizer, groups, updates, seed, aux, generator=None):
+    """Persist optimizer and GRPO progress atomically alongside the adapter."""
+    payload = {
+        "version": STATE_VERSION,
+        "groups": int(groups),
+        "updates": int(updates),
+        "seed": seed,
+        "aux": list(aux),
+        "optimizer": optimizer.state_dict(),
+        "generator_state": generator.get_state().cpu() if generator is not None else None,
+    }
+    atomic_write(Path(directory) / STATE_FILENAME, lambda temp: torch.save(payload, temp))
+
+
+def load_training_state(directory):
+    """Load saved GRPO progress if present; returns None for weight-only adapters."""
+    path = Path(directory) / STATE_FILENAME
+    if not path.is_file():
+        return None
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    if state.get("version") != STATE_VERSION:
+        raise ValueError(f"Unsupported GRPO state version: {state.get('version')}")
+    return state
+
+
+@torch.no_grad()
+def evaluate_windows(
+    model,
+    windows,
+    tokenizer,
+    data_args,
+    *,
+    samples_per_window=2,
+    seed=0,
+    disable_adapter=False,
+    active_aux=None,
+    active_diff_cond=True,
+    ref_log_probs=None,
+    collect_ref_log_probs=None,
+):
+    """Evaluate teacher-forced NLL, KL, and sampled rewards on fixed held-out windows."""
+    if not windows:
+        raise ValueError("No evaluation windows provided")
+    totals = {k: [] for k in REWARD_KEYS}
+    nlls = []
+    kls = []
+    rel_rms = {}
+    adapter_ctx = model.disable_adapter if hasattr(model, "disable_adapter") else nullcontext
+    fusion = getattr(model, "audio_fusion", None)
+    diff_cond = getattr(model, "diff_cond", None)
+    for idx, (prefix, conditions, target, reference) in enumerate(windows):
+        device = prefix.device
+        target_ids = torch.tensor(target, device=device, dtype=torch.long)
+        base_cond = base_conditions(conditions)
+        diff_params = conditions.get("diff_params")
+        target_sr = conditions.get("target_sr")
+        if target_sr is None:
+            target_sr = target_sr_of(conditions)
+        ref_metrics = compute_window_metrics(reference, diff_params=diff_params)
+        if disable_adapter:
+            eval_cond = base_cond
+            with adapter_ctx():
+                policy_lp = log_probs(model, prefix, eval_cond, target_ids, tokenizer.pad_id)
+                if collect_ref_log_probs is not None:
+                    collect_ref_log_probs.append(policy_lp.detach())
+                gen = torch.Generator(device=device).manual_seed(seed + idx)
+                draws = sample(model, prefix, eval_cond, tokenizer, samples_per_window, len(target), gen)
+            kl = 0.0
+        else:
+            eval_cond = dict(conditions)
+            if "aux_features" in eval_cond and active_aux is not None:
+                eval_cond["active_aux"] = tuple(active_aux)
+            eval_cond["active_diff_cond"] = bool(active_diff_cond)
+            policy_lp = log_probs(model, prefix, eval_cond, target_ids, tokenizer.pad_id)
+            if ref_log_probs is not None:
+                ref_lp = ref_log_probs[idx]
+            else:
+                with adapter_ctx():
+                    ref_lp = log_probs(model, prefix, base_cond, target_ids, tokenizer.pad_id)
+            kl = token_kl(policy_lp, ref_lp).mean().item()
+            if fusion is not None and "aux_features" in eval_cond and "encoder_outputs" in eval_cond:
+                active_names = list(fusion.projections) if active_aux is None else list(active_aux)
+                if active_names:
+                    stats = fusion.stats(
+                        eval_cond["encoder_outputs"].last_hidden_state,
+                        eval_cond["aux_features"],
+                        active=active_names,
+                    )
+                    for name, values in stats.items():
+                        rel_rms.setdefault(name, []).append(values["relative_rms"])
+            if diff_cond is not None and active_diff_cond and "diff_params" in eval_cond and "encoder_outputs" in eval_cond:
+                dc_stats = diff_cond.stats(
+                    eval_cond["encoder_outputs"].last_hidden_state,
+                    eval_cond["diff_params"],
+                )
+                rel_rms.setdefault("diff_cond", []).append(dc_stats["relative_rms"])
+            gen = torch.Generator(device=device).manual_seed(seed + idx)
+            draws = sample(model, prefix, eval_cond, tokenizer, samples_per_window, len(target), gen)
+        nlls.append(-policy_lp.gather(1, target_ids[:, None]).mean().item())
+        kls.append(kl)
+        for actions in draws:
+            notes, errors = hits(actions.tolist(), tokenizer, data_args)
+            breakdown = reward_breakdown(
+                notes,
+                errors,
+                reference,
+                diff_params=diff_params,
+                target_sr=target_sr,
+                ref_metrics=ref_metrics,
+            )
+            for key, value in breakdown.items():
+                totals[key].append(value)
+    renamed = {"total": "reward", "valid": "valid_rate"}
+    return {
+        "windows": len(windows),
+        "samples": len(totals["total"]),
+        **{renamed.get(key, key): mean(values) for key, values in totals.items()},
+        "nll": mean(nlls),
+        "kl": mean(kls),
+        "relative_rms": {name: mean(vals) for name, vals in rel_rms.items()},
+    }
+
+
+def _ablation_modes(model):
+    """(label, active aux encoders, use diff_cond) for each post-hoc ablation of a fused adapter."""
+    fusion = getattr(model, "audio_fusion", None)
+    diff_cond = getattr(model, "diff_cond", None)
+    if fusion is None and diff_cond is None:
+        return []
+    names = list(fusion.projections) if fusion is not None else []
+    modes = [("lora_only", (), False)]
+    if diff_cond is not None:
+        modes.append(("lora+diff_cond", (), True))
+    for name in names:
+        modes.append((f"lora+{name}", (name,), False))
+    if "parakeet" in names and "muscriptor" in names and len(names) > 2:
+        modes.append(("lora+para+musc", ("parakeet", "muscriptor"), False))
+    if len(names) > 1 and diff_cond is not None:
+        modes.append(("lora+aux", tuple(names), False))
+    if (len(names) > 1) or (len(names) >= 1 and diff_cond is not None):
+        modes.append(("full", tuple(names), diff_cond is not None))
+    return modes
+
+
+@torch.no_grad()
+def evaluate_against_base(model, windows, tokenizer, data_args, *, samples_per_window=2, seed=0, ablate=False):
+    """Evaluate stock V32 and the adapter on held-out windows, optionally with every post-hoc ablation."""
+    kwargs = dict(samples_per_window=samples_per_window, seed=seed)
+    ref_cache = []
+    results = {
+        "base": evaluate_windows(model, windows, tokenizer, data_args, disable_adapter=True,
+                                 collect_ref_log_probs=ref_cache, **kwargs)
+    }
+    modes = _ablation_modes(model) if ablate else []
+    if not modes and hasattr(model, "disable_adapter"):
+        # Every adapter component active.
+        modes = [("policy", None, True)]
+    for label, active, use_dc in modes:
+        results[label] = evaluate_windows(model, windows, tokenizer, data_args, disable_adapter=False,
+                                          active_aux=active, active_diff_cond=use_dc,
+                                          ref_log_probs=ref_cache, **kwargs)
+    base_reward = results["base"]["reward"]
+    base_nll = results["base"]["nll"]
+    for label, entry in results.items():
+        entry["reward_delta"] = 0.0 if label == "base" else entry["reward"] - base_reward
+        entry["nll_delta"] = 0.0 if label == "base" else entry["nll"] - base_nll
+    return results
+
+
+@torch.no_grad()
+def evaluate_ablation(model, windows, tokenizer, data_args, *, samples_per_window=2, seed=0):
+    """Evaluate stock V32 and post-hoc LoRA / auxiliary encoder / diff_cond ablations on held-out windows."""
+    return evaluate_against_base(model, windows, tokenizer, data_args,
+                                 samples_per_window=samples_per_window, seed=seed, ablate=True)
+
+
+def format_eval_table(results):
+    """Render evaluation / ablation metrics as a compact fixed-width table."""
+    header = (
+        f"{'mode':<20} {'reward':>8} {'d_rew':>8} {'timing':>7} {'dens':>6} "
+        f"{'flow':>6} {'sr':>6} {'pp':>6} {'|dSR|':>6} {'valid':>6} {'nll':>7} {'d_nll':>8} {'kl':>8}"
+    )
+    lines = [header, "-" * len(header)]
+    for label, entry in results.items():
+        d_rew = entry.get("reward_delta", 0.0)
+        d_nll = entry.get("nll_delta", 0.0)
+        lines.append(
+            f"{label:<20} {entry['reward']:>8.4f} {d_rew:>+8.4f} {entry['timing']:>7.4f} "
+            f"{entry['density']:>6.4f} {entry['flow']:>6.4f} {entry.get('sr', 0.0):>6.4f} "
+            f"{entry.get('pp', 0.0):>6.4f} {entry.get('sr_abs_err', 0.0):>6.3f} "
+            f"{entry['valid_rate'] * 100:>5.1f}% {entry['nll']:>7.4f} {d_nll:>+8.4f} {entry['kl']:>8.5f}"
+        )
+    return "\n".join(lines)

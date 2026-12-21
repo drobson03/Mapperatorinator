@@ -1,0 +1,439 @@
+"""Offline CPU tests. No pretrained weights or dataset required."""
+from copy import deepcopy
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pandas as pd
+import torch
+from peft import LoraConfig, PeftModel, get_peft_model
+
+from mapperatorinator.rl.checkpoint import load_or_init_model, restore_optimizer, save_checkpoint, unwrap_base_model
+from mapperatorinator.rl.data import load_config, parse_ranked_statuses, resolve_ranked_statuses, resolve_track_splits
+from mapperatorinator.conditioning.auxiliary import Fusion
+from mapperatorinator.rl.grpo import (
+    Hit,
+    _clip_param_groups,
+    build_optimizer,
+    build_sft_optimizers,
+    evaluate_ablation,
+    evaluate_windows,
+    format_eval_table,
+    hits,
+    load_training_state,
+    log_probs,
+    map_window,
+    parameter_groups,
+    reward,
+    reward_breakdown,
+    sample,
+    set_cosine_lrs,
+    sft_step,
+    sft_window,
+    update,
+)
+from mapperatorinator.event import ContextType, Event, EventType as E
+from mapperatorinator.model.custom_transformers.configuration_varwhisper import VarWhisperConfig
+from mapperatorinator.model.custom_transformers.modeling_varwhisper import VarWhisperForConditionalGeneration
+
+
+class Tokens:
+    pad_id, eos_id = 0, 2
+    context_sos = {ContextType.MAP: 3}
+    context_eos = {ContextType.MAP: 4}
+
+    def decode(self, token):
+        table = {5: Event(E.TIME_SHIFT, 10), 6: Event(E.POS, 8 + 33 * 8),
+                 7: Event(E.POS_REFINE, 17), 8: Event(E.CIRCLE)}
+        if token not in table:
+            raise ValueError(f"Unknown token: {token}")
+        return table[token]
+
+
+def tiny_base():
+    cfg = VarWhisperConfig(vocab_size=9, d_model=16, encoder_layers=1, decoder_layers=1,
+                           encoder_attention_heads=2, decoder_attention_heads=2,
+                           encoder_ffn_dim=32, decoder_ffn_dim=32, num_mel_bins=4,
+                           max_source_positions=8, max_target_positions=16,
+                           pad_token_id=0, bos_token_id=1, eos_token_id=2,
+                           decoder_start_token_id=1, attn_implementation="sdpa")
+    return VarWhisperForConditionalGeneration(cfg)
+
+
+class Tests(unittest.TestCase):
+    def test_map(self):
+        batch = dict(labels=torch.tensor([[-100, 3, -100, 5, 6, 7, 8, 4, 2]]),
+                     decoder_input_ids=torch.tensor([[1, 1, 3, 1, 5, 6, 7, 8, 4]]))
+        prefix, _, target = map_window(batch, Tokens(), 20)
+        self.assertEqual(prefix.tolist(), [[1, 1, 3, 1]])
+        self.assertEqual(target, [5, 6, 7, 8])
+        args = load_config(Path("."), 1, "cpu")
+        notes, errors = hits(target, Tokens(), args.data)
+        self.assertEqual(notes, [Hit(100, 2, 2, "circle")])
+        self.assertEqual(errors, 0)
+        notes.append(Hit(200, 64, 64, "circle"))
+        breakdown = reward_breakdown(notes, 0, notes)
+        self.assertAlmostEqual(breakdown["total"], 1)
+        self.assertAlmostEqual(breakdown["valid"], 1)
+        self.assertAlmostEqual(reward(notes, 0, notes), 1)
+        self.assertLess(reward(notes[::-1], 0, notes), 1)
+        empty = reward_breakdown([], 0, notes)
+        self.assertEqual(empty["total"], -1.0)
+        self.assertEqual(empty["valid"], 0.0)
+
+    def test_update_and_differential_lrs(self):
+        torch.manual_seed(42)
+        base = tiny_base()
+        original = deepcopy(base)
+        model = get_peft_model(base, LoraConfig(r=2, target_modules=["Wq", "Wkv", "Wqkv", "Wo"])).eval()
+        optimizer = build_optimizer(model, lr=.01)
+        self.assertEqual([g["name"] for g in optimizer.param_groups], ["lora"])
+        prefix = torch.tensor([[1, 3]])
+        cond = {"input_features": torch.ones(1, 4, 16)}
+        draws = sample(model, prefix, cond, Tokens(), 8, 6)
+        self.assertEqual(len(draws), 8)
+        for row in draws:
+            self.assertTrue(1 <= len(row) <= 6)
+            self.assertTrue(all(t not in (2, 4) for t in row[:-1].tolist()))
+        group = [torch.tensor([5]), torch.tensor([6])]
+        before = log_probs(model, prefix, cond, group[0], 0).detach()
+
+        skipped = update(model, optimizer, prefix, cond, group, [1, 1], 0, .04, 2)
+        self.assertFalse(skipped)
+        self.assertFalse(optimizer.state)
+
+        metrics = update(model, optimizer, prefix, cond, group, [1, 0], 0, .04, 2)
+        self.assertTrue(metrics)
+        self.assertGreater(metrics.grad_norm, 0)
+        self.assertGreater(metrics.lora_grad_norm, 0)
+        self.assertGreaterEqual(metrics.kl, 0)
+        self.assertTrue(0.0 <= metrics.clip_frac <= 1.0)
+
+        after = log_probs(model, prefix, cond, group[0], 0).detach()
+        self.assertGreater((after - before)[0, 5], (after - before)[0, 6])
+        with model.disable_adapter():
+            torch.testing.assert_close(before, log_probs(model, prefix, cond, group[0], 0))
+        with TemporaryDirectory() as path:
+            model.save_pretrained(path)
+            restored = PeftModel.from_pretrained(original, path).eval()
+            torch.testing.assert_close(after, log_probs(restored, prefix, cond, group[0], 0))
+
+        # Auxiliary training with separate learning rates for LoRA, projections, and gates.
+        model.audio_fusion = Fusion(["parakeet", "muscriptor"], 16)
+        optimizer = build_optimizer(model, lr=1e-5, proj_lr=1e-4, gate_lr=1e-3)
+        by_name = {g["name"]: g for g in optimizer.param_groups}
+        self.assertEqual(set(by_name), {"lora", "fusion_proj", "fusion_gate"})
+        self.assertEqual(by_name["lora"]["lr"], 1e-5)
+        self.assertEqual(by_name["fusion_proj"]["lr"], 1e-4)
+        self.assertEqual(by_name["fusion_gate"]["lr"], 1e-3)
+        trainable = [id(p) for p in model.parameters() if p.requires_grad]
+        grouped = [id(p) for g in optimizer.param_groups for p in g["params"]]
+        self.assertEqual(len(grouped), len(set(grouped)))
+        self.assertEqual(set(grouped), set(trainable))
+
+        with torch.no_grad():
+            encoded = base.get_encoder()(**cond, return_dict=True)
+        features = {
+            "encoder_outputs": encoded,
+            "aux_features": {
+                "parakeet": torch.randn(1, 3, 1024),
+                "muscriptor": torch.randn(1, 3, 768),
+            },
+        }
+        torch.testing.assert_close(after, log_probs(model, prefix, features, group[0], 0))
+        self.assertEqual(len(sample(model, prefix, features, Tokens(), 2, 3)), 2)
+
+        aux_metrics = update(model, optimizer, prefix, features, group, [1, 0], 0, .04, 2)
+        self.assertTrue(aux_metrics)
+        self.assertGreater(aux_metrics.gate_grad_norm, 0)
+        self.assertEqual(set(aux_metrics.gates), {"parakeet", "muscriptor"})
+        self.assertNotEqual(model.audio_fusion.gates["parakeet"].item(), 0)
+        self.assertNotEqual(model.audio_fusion.gates["muscriptor"].item(), 0)
+
+    def test_checkpoint_resume_and_legacy_adapter(self):
+        torch.manual_seed(7)
+        args = load_config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, names, state = load_or_init_model(
+            base, args, names=["parakeet", "muscriptor"], decoder_only=False, device="cpu"
+        )
+        self.assertIsNone(state)
+        self.assertEqual(names, ["parakeet", "muscriptor"])
+        optimizer = build_optimizer(model, lr=1e-5, proj_lr=1e-4, gate_lr=1e-3)
+        prefix = torch.tensor([[1, 3]])
+        cond = {"input_features": torch.ones(1, 4, 16)}
+        with torch.no_grad():
+            encoded = base.get_encoder()(**cond, return_dict=True)
+        features = {
+            "encoder_outputs": encoded,
+            "aux_features": {
+                "parakeet": torch.randn(1, 3, 1024),
+                "muscriptor": torch.randn(1, 3, 768),
+            },
+        }
+        group = [torch.tensor([5]), torch.tensor([6])]
+        gen = torch.Generator(device="cpu").manual_seed(42)
+        update(model, optimizer, prefix, features, group, [1, 0], 0, .04, 2)
+        expected_lp = log_probs(model, prefix, features, group[0], 0).detach()
+
+        with TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ckpt"
+            pending = [{"type": "train", "group": 1, "updated": True}]
+            save_checkpoint(
+                ckpt, model, optimizer, args,
+                groups=1, updates=1, seed=42, names=names, generator=gen, pending_metrics=pending,
+            )
+            self.assertEqual(pending, [])
+            lines = (ckpt / "metrics.jsonl").read_text().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0])["group"], 1)
+
+            # Resume full checkpoint with new CLI learning rates.
+            fresh_base = unwrap_base_model(model)
+            resumed, resumed_names, resumed_state = load_or_init_model(
+                fresh_base, args, names=[], decoder_only=False, device="cpu", resume=ckpt
+            )
+            self.assertEqual(resumed_names, ["parakeet", "muscriptor"])
+            self.assertEqual(resumed_state["groups"], 1)
+            self.assertEqual(resumed_state["updates"], 1)
+            torch.testing.assert_close(expected_lp, log_probs(resumed, prefix, features, group[0], 0))
+
+            resumed_opt = build_optimizer(resumed, lr=2e-5, proj_lr=2e-4, gate_lr=2e-3)
+            self.assertTrue(restore_optimizer(resumed_opt, resumed_state, lr=2e-5, proj_lr=2e-4, gate_lr=2e-3))
+            self.assertTrue(bool(resumed_opt.state))
+            lrs = {g["name"]: g["lr"] for g in resumed_opt.param_groups}
+            self.assertEqual(lrs, {"lora": 2e-5, "fusion_proj": 2e-4, "fusion_gate": 2e-3})
+
+            # Conflicting --aux on resume should fail loudly without mutating base.
+            clean_for_legacy = unwrap_base_model(resumed)
+            with self.assertRaises(ValueError):
+                load_or_init_model(
+                    clean_for_legacy, args, names=["parakeet"],
+                    decoder_only=False, device="cpu", resume=ckpt,
+                )
+
+            # Weight-only legacy adapter (no grpo_state.pt) resumes cleanly and stays trainable.
+            (ckpt / "grpo_state.pt").unlink()
+            self.assertIsNone(load_training_state(ckpt))
+            legacy, legacy_names, legacy_state = load_or_init_model(
+                clean_for_legacy, args, names=[], decoder_only=False, device="cpu", resume=ckpt
+            )
+            self.assertIsNone(legacy_state)
+            self.assertEqual(legacy_names, ["parakeet", "muscriptor"])
+            self.assertTrue(all(p.requires_grad for p in legacy.audio_fusion.parameters()))
+            torch.testing.assert_close(expected_lp, log_probs(legacy, prefix, features, group[0], 0))
+            legacy_opt = build_optimizer(legacy, lr=1e-5, proj_lr=1e-4, gate_lr=1e-3)
+            self.assertTrue(update(legacy, legacy_opt, prefix, features, group, [1, 0], 0, .04, 1))
+
+    def test_eval_ablation_and_unwrap(self):
+        torch.manual_seed(11)
+        args = load_config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        snap = {k: v.clone() for k, v in base.state_dict().items()}
+        model, _, _ = load_or_init_model(
+            base, args, names=["parakeet", "muscriptor"], decoder_only=False, device="cpu"
+        )
+        prefix = torch.tensor([[1, 3]])
+        cond = {"input_features": torch.ones(1, 4, 16)}
+        with torch.no_grad():
+            encoded = base.get_encoder()(**cond, return_dict=True)
+        aux = {
+            "parakeet": torch.randn(1, 3, 1024),
+            "muscriptor": torch.randn(1, 3, 768),
+        }
+        target = [5, 6, 7, 8]
+        reference = [Hit(100, 2, 2, "circle"), Hit(200, 64, 64, "circle")]
+        windows = [(prefix, {"encoder_outputs": encoded, "aux_features": aux}, target, reference)]
+
+        # Zero gates: all auxiliary modes match lora_only exactly.
+        zero_res = evaluate_ablation(model, windows, Tokens(), args.data, samples_per_window=2, seed=42)
+        self.assertEqual(list(zero_res), ["base", "lora_only", "lora+parakeet", "lora+muscriptor", "full"])
+        for mode in ("lora+parakeet", "lora+muscriptor", "full"):
+            self.assertAlmostEqual(zero_res[mode]["nll"], zero_res["lora_only"]["nll"], places=6)
+            self.assertAlmostEqual(zero_res[mode]["reward"], zero_res["lora_only"]["reward"], places=6)
+
+        # Nonzero gates: individual branches shift NLL and report positive relative RMS.
+        with torch.no_grad():
+            model.audio_fusion.gates["parakeet"].fill_(0.8)
+            model.audio_fusion.gates["muscriptor"].fill_(-0.6)
+        active_res = evaluate_ablation(model, windows, Tokens(), args.data, samples_per_window=2, seed=42)
+        self.assertNotAlmostEqual(active_res["lora+parakeet"]["nll"], active_res["lora_only"]["nll"], places=5)
+        self.assertNotAlmostEqual(active_res["lora+muscriptor"]["nll"], active_res["lora_only"]["nll"], places=5)
+        self.assertGreater(active_res["full"]["relative_rms"]["parakeet"], 0)
+        self.assertGreater(active_res["full"]["relative_rms"]["muscriptor"], 0)
+        table = format_eval_table(active_res)
+        self.assertIn("lora+parakeet", table)
+        self.assertIn("lora+muscriptor", table)
+        self.assertIn("full", table)
+
+        # Unwrap restores exact base weights with no residual PEFT or fusion attributes.
+        clean = unwrap_base_model(model)
+        self.assertFalse(hasattr(clean, "audio_fusion"))
+        self.assertFalse(hasattr(clean, "peft_config"))
+        for k, v in snap.items():
+            torch.testing.assert_close(clean.state_dict()[k], v)
+        # Re-evaluating plain unwrapped base works without disable_adapter.
+        plain_windows = [(prefix, {"encoder_outputs": encoded}, target, reference)]
+        plain_res = evaluate_windows(clean, plain_windows, Tokens(), args.data, samples_per_window=2, seed=42, disable_adapter=True)
+        self.assertAlmostEqual(plain_res["nll"], zero_res["base"]["nll"], places=6)
+
+    def test_track_splits(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pd.DataFrame({"BeatmapSetId": [1, 1, 2, 3, 4, 5]}).to_parquet(root / "metadata.parquet")
+            self.assertEqual(
+                resolve_track_splits(root, train_tracks=3, eval_tracks=2, eval_start=None, eval_only=False),
+                (3, 3, 5),
+            )
+            self.assertEqual(
+                resolve_track_splits(root, train_tracks=10, eval_tracks=2, eval_start=None, eval_only=True),
+                (5, 0, 2),
+            )
+            self.assertEqual(
+                resolve_track_splits(root, train_tracks=10, eval_tracks=2, eval_start=3, eval_only=True),
+                (5, 3, 5),
+            )
+            with self.assertRaises(ValueError):
+                resolve_track_splits(root, train_tracks=4, eval_tracks=2, eval_start=2, eval_only=False)
+            with self.assertRaises(ValueError):
+                resolve_track_splits(root, train_tracks=5, eval_tracks=2, eval_start=None, eval_only=False)
+
+    def test_sft_warmup_and_independent_clipping(self):
+        torch.manual_seed(19)
+        batch = dict(
+            labels=torch.tensor([[-100, 3, -100, 5, 6, 7, 8, -100, -100]]),
+            decoder_input_ids=torch.tensor([[1, 1, 3, 1, 5, 6, 7, 0, 0]]),
+            frames=torch.ones(1, 4, 16),
+        )
+        dec_in, labels, cond = sft_window(batch)
+        self.assertEqual(dec_in.shape, (1, 7))
+        self.assertEqual(labels.shape, (1, 7))
+        self.assertIn("frames", cond)
+        self.assertIsNone(sft_window({"labels": torch.tensor([[-100, 5, -100]]), "decoder_input_ids": torch.tensor([[1, 1, 0]])}))
+
+        # Verify scalar gate clipping does not shrink LoRA or projection gradients.
+        lora_p = torch.nn.Parameter(torch.zeros(2, 2))
+        proj_p = torch.nn.Parameter(torch.zeros(2, 2))
+        gate_p = torch.nn.Parameter(torch.zeros(()))
+        lora_p.grad = torch.full((2, 2), 0.2)   # norm = 0.4 < 1.0
+        proj_p.grad = torch.full((2, 2), 0.25)  # norm = 0.5 < 1.0
+        gate_p.grad = torch.tensor(10.0)        # norm = 10.0 > 1.0
+        total_g, lora_g, proj_g, gate_g = _clip_param_groups([lora_p], [proj_p], [gate_p], max_norm=1.0)
+        self.assertAlmostEqual(lora_g, 0.4, places=5)
+        self.assertAlmostEqual(proj_g, 0.5, places=5)
+        self.assertAlmostEqual(gate_g, 10.0, places=5)
+        self.assertGreater(total_g, 10.0)
+        torch.testing.assert_close(lora_p.grad, torch.full((2, 2), 0.2))
+        torch.testing.assert_close(proj_p.grad, torch.full((2, 2), 0.25))
+        self.assertAlmostEqual(gate_p.grad.item(), 1.0, places=5)
+
+        # Fusion-only SFT with AdamW leaves LoRA untouched while training gates & projections.
+        args = load_config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(
+            base, args, names=["parakeet", "muscriptor"], decoder_only=False, device="cpu"
+        )
+        lora_params, _, _ = parameter_groups(model)
+        lora_before = [p.detach().clone() for p in lora_params]
+        with torch.no_grad():
+            encoded = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+        examples = [
+            (
+                dec_in,
+                labels,
+                {
+                    "encoder_outputs": encoded,
+                    "aux_features": {
+                        "parakeet": torch.randn(1, 3, 1024),
+                        "muscriptor": torch.randn(1, 3, 768),
+                    },
+                },
+            )
+            for _ in range(2)
+        ]
+
+        optimizers, base_lrs = build_sft_optimizers(
+            model, target="fusion", optim="adamw", proj_lr=1e-2, gate_lr=5e-2
+        )
+        self.assertEqual(len(optimizers), 1)
+        first = sft_step(model, optimizers, examples, 0)
+        self.assertGreater(first.loss, 0)
+        self.assertEqual(first.lora_grad_norm, 0.0)
+        self.assertGreater(first.gate_grad_norm, 0.0)
+        self.assertEqual(first.tokens, 10)
+        # Second step now has non-zero gates, so projections also receive gradients.
+        set_cosine_lrs(optimizers, base_lrs, 1, 3)
+        second = sft_step(model, optimizers, examples, 0)
+        self.assertGreater(second.proj_grad_norm, 0.0)
+        for before, param in zip(lora_before, lora_params):
+            torch.testing.assert_close(before, param)
+
+        # Muon + AdamW hybrid SFT with target="all" updates both 2D matrices and scalar gates.
+        muon_opts, muon_base_lrs = build_sft_optimizers(
+            model, target="all", optim="muon", lr=1e-2, proj_lr=1e-2, gate_lr=5e-2
+        )
+        self.assertEqual(len(muon_opts), 2)
+        self.assertIsInstance(muon_opts[0], torch.optim.Muon)
+        self.assertIsInstance(muon_opts[1], torch.optim.AdamW)
+        set_cosine_lrs(muon_opts, muon_base_lrs, 0, 2)
+        muon_metrics = sft_step(model, muon_opts, examples, 0)
+        self.assertGreater(muon_metrics.lora_grad_norm, 0.0)
+        self.assertGreater(muon_metrics.proj_grad_norm, 0.0)
+        self.assertTrue(any(not torch.equal(b, p) for b, p in zip(lora_before, lora_params)))
+
+    def test_ranked_statuses_parsing(self):
+        self.assertEqual(resolve_ranked_statuses(None, is_lazer=True), [1, 2, 3, 4])
+        self.assertIsNone(resolve_ranked_statuses(None, is_lazer=False))
+        self.assertIsNone(resolve_ranked_statuses("all", is_lazer=True))
+        self.assertEqual(parse_ranked_statuses("ranked,qualified,loved"), [1, 3, 4])
+        self.assertEqual(parse_ranked_statuses("rql"), [1, 2, 3, 4])
+        self.assertEqual(parse_ranked_statuses("1, 2, 3, 4"), [1, 2, 3, 4])
+        with self.assertRaises(ValueError):
+            parse_ranked_statuses("ranked,bogus")
+
+    def test_fusion_mlp_and_decoder_all_lora_scope(self):
+        torch.manual_seed(23)
+        args = load_config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(
+            base,
+            args,
+            names=["parakeet", "muscriptor"],
+            decoder_only=True,
+            device="cpu",
+            fusion_proj="mlp",
+            lora_scope="decoder_all",
+        )
+        trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
+        self.assertTrue(any(".decoder." in n and ".fc1." in n for n in trainable_names))
+        self.assertTrue(any(".decoder." in n and ".fc2." in n for n in trainable_names))
+        self.assertFalse(any(".encoder." in n for n in trainable_names))
+        self.assertEqual(model.audio_fusion.proj_type, "mlp")
+
+        hidden = torch.randn(1, 4, base.config.hidden_size)
+        aux = {"parakeet": torch.randn(1, 3, 1024), "muscriptor": torch.randn(1, 3, 768)}
+        torch.testing.assert_close(model.audio_fusion(hidden, aux), hidden)
+        with torch.no_grad():
+            model.audio_fusion.gates["parakeet"].fill_(0.25)
+            model.audio_fusion.gates["muscriptor"].fill_(-0.2)
+        out = model.audio_fusion(hidden, aux)
+        stats = model.audio_fusion.stats(hidden, aux)
+        self.assertGreater(stats["parakeet"]["proj_norm"], 0.0)
+        self.assertGreater(stats["parakeet"]["relative_rms"], 0.0)
+
+        with TemporaryDirectory() as tmp:
+            model.audio_fusion.save(tmp)
+            from mapperatorinator.conditioning.auxiliary import load_fusion
+            clean = tiny_base()
+            load_fusion(clean, tmp, trainable=False)
+            self.assertEqual(clean.audio_fusion.proj_type, "mlp")
+            torch.testing.assert_close(clean.audio_fusion(hidden, aux), out)
+
+
+if __name__ == "__main__":
+    unittest.main()
