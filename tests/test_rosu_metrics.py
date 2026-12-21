@@ -56,8 +56,25 @@ class TestRosuMetricsAndAnchor(unittest.TestCase):
 
         summary = format_beatmap_metrics(full_m, target_sr=5.5)
         self.assertIn("rosu-pp (lazer):", summary)
+        self.assertIn("read ", summary)
         self.assertIn("SS ", summary)
         self.assertIn("target 5.50", summary)
+
+    def test_rosu_2026_q2_reading_and_mods(self):
+        import rosu_pp_py as rosu
+
+        content = hits_to_osu_content(self._jump_hits(), cs=4.2, ar=9.0, od=8.5, hp=5.5, sv=1.7)
+        bm = rosu.Beatmap(content=content)
+        nm = rosu.Difficulty().calculate(bm)
+        hd = rosu.Difficulty(mods="HD").calculate(bm)
+        pa_nm = rosu.Performance().calculate(nm)
+        pa_hd = rosu.Performance(mods="HD").calculate(hd)
+        self.assertIsNotNone(nm.reading)
+        self.assertIsNotNone(nm.reading_difficult_note_count)
+        self.assertIsNotNone(pa_nm.pp_reading)
+        self.assertGreater(hd.reading, nm.reading)
+        self.assertGreater(hd.stars, nm.stars)
+        self.assertGreater(pa_hd.pp_reading, pa_nm.pp_reading)
 
     def test_sr_pp_reward_and_breakdown(self):
         easy = self._easy_hits()

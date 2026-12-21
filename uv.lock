@@ -520,7 +520,7 @@ requires-dist = [
     { name = "pyarrow", specifier = "==22.0.0" },
     { name = "pydub", specifier = "==0.25.1" },
     { name = "pyyaml", specifier = "==6.0.3" },
-    { name = "rosu-pp-py", specifier = "==3.1.0" },
+    { name = "rosu-pp-py", specifier = "==4.0.2" },
     { name = "slider", url = "https://github.com/OliBomby/slider/archive/ea28c484a0a542d6e094e25aa02e1529ff2c8313.tar.gz" },
     { name = "tensorboard", specifier = "==2.20.0" },
     { name = "torch", specifier = "==2.10.0+cu128", index = "https://download.pytorch.org/whl/cu128" },
@@ -1024,12 +1024,14 @@ wheels = [
 
 [[package]]
 name = "rosu-pp-py"
-version = "3.1.0"
+version = "4.0.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/6c/19/b44c30066c6e85cd6a4fd8a8983be91d2336a4e7f0ef04e576bc9b1d7c63/rosu_pp_py-3.1.0.tar.gz", hash = "sha256:4aa64eb5e68b8957357f9b304047db285423b207ad913e28829ccfcd5348d41a", size = 31144, upload-time = "2025-06-03T17:14:27.461Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/03/7f/4c694e79653f9d5a9007d27f491ceb46225889baf4b365c5f10cc06b0753/rosu_pp_py-4.0.2.tar.gz", hash = "sha256:6653c66ff031de3f4ee3a93e74257ecfd0b0a9c6389f940af0adb211efa7fde5", size = 40788, upload-time = "2026-04-22T22:17:29.897Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6e/86/ce7b0587800ce1da69b672e7b11ea5ec8469c17bedc3d51efcd400261830/rosu_pp_py-3.1.0-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:9f5fbb9ae415d1f71ca8e3a153b47e584415ae081816d0b60b70a1410c7ed562", size = 566922, upload-time = "2025-06-03T17:13:26.356Z" },
-    { url = "https://files.pythonhosted.org/packages/8d/13/a5b55a928edd2b70fb6d3268f7f344356cc781fd2194076a75af86faedb5/rosu_pp_py-3.1.0-cp311-cp311-musllinux_1_1_x86_64.whl", hash = "sha256:32d039b60c80bc4c6d4d6ee50918a44ebd95ab36d154da0dcc24af38858d0807", size = 738492, upload-time = "2025-06-03T17:13:31.157Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/00/4d7be6768c8acd5da36970b5b41030803ffa41ba73cc7829ff260ea72eed/rosu_pp_py-4.0.2-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a9f35dccac317db280f19f1504ecbb18d7956053326453cb9dc38cef4a447c66", size = 606273, upload-time = "2026-04-22T22:16:57.404Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/0f/22410b5add4f5cda7adfb2fef7322335637d16d01655f92adff60fce138b/rosu_pp_py-4.0.2-cp311-cp311-musllinux_1_1_x86_64.whl", hash = "sha256:5515cd5144e4544461d5cda10e6372c95e615898c5d9f3e923528e6208b5a6d1", size = 820376, upload-time = "2026-04-22T22:16:26.509Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/bf/307bef23f276e471a8a0fcc52706cfc953dbaae85f9b830325a58cd5cd89/rosu_pp_py-4.0.2-pp311-pypy311_pp73-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:1ea6557c65708e24fdafe1d5cb4c0bd078b0e38f75d7c74c250d7ccd32ccc414", size = 607150, upload-time = "2026-04-22T22:17:21.493Z" },
+    { url = "https://files.pythonhosted.org/packages/41/55/f73398efa09ee7bbf3bc543f55a6931129400a6bf1a76332e87444a72bd4/rosu_pp_py-4.0.2-pp311-pypy311_pp73-musllinux_1_1_x86_64.whl", hash = "sha256:0e9947b69fc07da85ceaa9f1bdd79eb4c34b4b437982e7aff97edda85228caa6", size = 821127, upload-time = "2026-04-22T22:17:28.401Z" },
 ]
 
 [[package]]

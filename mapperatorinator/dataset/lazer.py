@@ -27,10 +27,12 @@ def _enrich_row_with_rosu(beatmap_path: str, realm_stars: float, *, use_rosu: bo
             StarRating=[float(realm_stars)] * 7,
             AimRating=0.0,
             SpeedRating=0.0,
+            ReadingRating=0.0,
             PP=0.0,
             AimPP=0.0,
             SpeedPP=0.0,
             AccPP=0.0,
+            ReadingPP=0.0,
             PPRating=[0.0] * 7,
         )
     return dict(
@@ -39,10 +41,12 @@ def _enrich_row_with_rosu(beatmap_path: str, realm_stars: float, *, use_rosu: bo
         StarRating=[float(x) for x in metrics.star_ratings],
         AimRating=float(metrics.aim),
         SpeedRating=float(metrics.speed),
+        ReadingRating=float(metrics.reading),
         PP=float(metrics.pp),
         AimPP=float(metrics.pp_aim),
         SpeedPP=float(metrics.pp_speed),
         AccPP=float(metrics.pp_accuracy),
+        ReadingPP=float(metrics.pp_reading),
         PPRating=[float(x) for x in metrics.pp_ratings],
     )
 
@@ -52,15 +56,17 @@ def enrich_metadata_parquet(dataset_path: Path, *, force: bool = False) -> tuple
     dataset_path = Path(dataset_path)
     index = dataset_path / "metadata.parquet"
     frame = pd.read_parquet(index)
-    if not force and {"PP", "PPRating", "AimRating", "SpeedRating", "RealmDifficultyRating"}.issubset(frame.columns):
+    if not force and {
+        "PP", "PPRating", "AimRating", "SpeedRating", "ReadingRating", "ReadingPP", "RealmDifficultyRating",
+    }.issubset(frame.columns):
         return len(frame), 0
 
     updated = 0
     enriched_cols: dict[str, list] = {
         k: []
         for k in (
-            "DifficultyRating", "RealmDifficultyRating", "StarRating", "AimRating", "SpeedRating",
-            "PP", "AimPP", "SpeedPP", "AccPP", "PPRating",
+            "DifficultyRating", "RealmDifficultyRating", "StarRating", "AimRating", "SpeedRating", "ReadingRating",
+            "PP", "AimPP", "SpeedPP", "AccPP", "ReadingPP", "PPRating",
         )
     }
     for row in frame.itertuples():
@@ -88,7 +94,7 @@ def index_lazer(root: Path, refresh=False, *, use_rosu: bool = True) -> Path:
         raise ValueError(f"Expected client.realm and files/ in {root}")
     cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
     stamp = db.stat()
-    version = "v3" if use_rosu else "v2"
+    version = "v4-20260706" if use_rosu else "v2"
     key = hashlib.sha256(f"{version}:{root}:{stamp.st_size}:{stamp.st_mtime_ns}".encode()).hexdigest()
     output = cache / "mapperatorinator" / "lazer" / key
     output.mkdir(mode=0o700, parents=True, exist_ok=True)

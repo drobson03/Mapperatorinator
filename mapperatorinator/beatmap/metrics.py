@@ -22,6 +22,8 @@ class BeatmapMetrics:
     pp_aim: float
     pp_speed: float
     pp_accuracy: float
+    reading: float = 0.0
+    pp_reading: float = 0.0
     max_aim_strain: float = 0.0
     max_speed_strain: float = 0.0
     mean_aim_strain: float = 0.0
@@ -126,6 +128,8 @@ def compute_beatmap_metrics(
         pp_aim=_finite_nonneg(getattr(pa, "pp_aim", 0.0)),
         pp_speed=_finite_nonneg(getattr(pa, "pp_speed", 0.0)),
         pp_accuracy=_finite_nonneg(getattr(pa, "pp_accuracy", 0.0)),
+        reading=_finite_nonneg(getattr(da, "reading", 0.0)),
+        pp_reading=_finite_nonneg(getattr(pa, "pp_reading", 0.0)),
         max_aim_strain=max_aim_strain,
         max_speed_strain=max_speed_strain,
         mean_aim_strain=mean_aim_strain,
@@ -247,8 +251,8 @@ def format_beatmap_metrics(metrics: BeatmapMetrics, *, target_sr: float | None =
         sr_delta = f" (target {target_sr:.2f}★, delta {metrics.stars - target_sr:+.2f}★)"
     return (
         f"rosu-pp (lazer): {metrics.stars:.2f}★{sr_delta} "
-        f"[aim {metrics.aim:.2f} / speed {metrics.speed:.2f}] | "
-        f"SS {metrics.pp:.1f}pp (aim {metrics.pp_aim:.1f} / spd {metrics.pp_speed:.1f} / acc {metrics.pp_accuracy:.1f}) | "
+        f"[aim {metrics.aim:.2f} / speed {metrics.speed:.2f} / read {metrics.reading:.2f}] | "
+        f"SS {metrics.pp:.1f}pp (aim {metrics.pp_aim:.1f} / spd {metrics.pp_speed:.1f} / acc {metrics.pp_accuracy:.1f} / read {metrics.pp_reading:.1f}) | "
         f"peak strain aim={metrics.max_aim_strain:.1f} spd={metrics.max_speed_strain:.1f}"
     )
 

@@ -32,6 +32,45 @@
       workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
       cudaWheels = builtins.filter (pkgs.lib.hasPrefix "nvidia-")
         (map (p: p.name) (builtins.fromTOML (builtins.readFile ./uv.lock)).package);
+      rosuPpPySrc = pkgs.lib.fileset.toSource {
+        root = ./rosu-pp;
+        fileset = pkgs.lib.fileset.unions [
+          ./rosu-pp/rosu-pp/Cargo.toml
+          ./rosu-pp/rosu-pp/src
+          ./rosu-pp/rosu-pp-py/Cargo.toml
+          ./rosu-pp/rosu-pp-py/Cargo.lock
+          ./rosu-pp/rosu-pp-py/pyproject.toml
+          ./rosu-pp/rosu-pp-py/README.md
+          ./rosu-pp/rosu-pp-py/LICENSE
+          ./rosu-pp/rosu-pp-py/rosu_pp_py.pyi
+          ./rosu-pp/rosu-pp-py/src
+        ];
+      };
+      rosuPpPyWheel = pkgs.stdenv.mkDerivation {
+        name = "rosu_pp_py-4.0.2-cp311-cp311-linux_x86_64.whl";
+        src = rosuPpPySrc;
+        cargoRoot = "rosu-pp-py";
+        cargoDeps = pkgs.rustPlatform.importCargoLock {
+          lockFile = ./rosu-pp/rosu-pp-py/Cargo.lock;
+        };
+        nativeBuildInputs = [
+          pkgs.rustPlatform.cargoSetupHook
+          pkgs.cargo
+          pkgs.rustc
+          pkgs.maturin
+          python
+        ];
+        buildPhase = ''
+          runHook preBuild
+          maturin build --offline --release --manifest-path rosu-pp-py/Cargo.toml --interpreter ${python.interpreter} --out wheels
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          cp wheels/rosu_pp_py-*.whl "$out"
+          runHook postInstall
+        '';
+      };
       pythonSet = (pkgs.callPackage pyproject-nix.build.packages { inherit python; }).overrideScope
         (pkgs.lib.composeManyExtensions [
           pyproject-build-systems.overlays.wheel
@@ -40,6 +79,9 @@
             numba = prev.numba.overrideAttrs (old: {
               buildInputs = (old.buildInputs or []) ++ [ pkgs.tbb ];
             });
+            rosu-pp-py = prev.rosu-pp-py.overrideAttrs {
+              src = rosuPpPyWheel;
+            };
           })
           # These wheels load shared libraries from sibling wheels at runtime.
           (final: prev: pkgs.lib.genAttrs (cudaWheels ++ [
