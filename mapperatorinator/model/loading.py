@@ -44,7 +44,6 @@ def _get_model_config(
         src_seq_len=args.data.src_seq_len,
         tgt_seq_len=args.data.tgt_seq_len,
         rope_scaling=args.model.rope_scaling,
-        deterministic_flash_attn=args.model.deterministic_flash_attn,
         attention_bias=args.model.attention_bias,
         global_attn_every_n_layers=args.model.global_attn_every_n_layers,
         local_attention=args.model.local_attention,

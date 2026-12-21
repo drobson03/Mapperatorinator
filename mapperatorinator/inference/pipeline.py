@@ -14,7 +14,6 @@ import torch
 from accelerate.utils import set_seed
 from omegaconf import OmegaConf, DictConfig
 from slider import Beatmap
-from transformers.utils import is_flash_attn_2_available
 from importlib import metadata
 from packaging.version import Version
 
@@ -136,24 +135,10 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
             print(f"fast_decoder_loop requires CUDA; disabling on '{args.device}'.")
         args.fast_decoder_loop = False
 
-    message = None
+    # Generation decodes against a KV cache, where SDPA is the fast path; flex_attention only helps full-sequence
+    # passes (training), and would fall back to SDPA here anyway.
     if args.attn_implementation == "auto":
-        if args.precision in ("bf16", "fp16") and args.device == "cuda" and is_flash_attn_2_available():
-            message = "Using Flash Attention for attention (auto-selected)."
-            args.attn_implementation = "flash_attention_2"
-        else:
-            message = "Using SDPA for attention (auto-selected)."
-            args.attn_implementation = "sdpa"
-    elif args.attn_implementation == "flash_attention_2":
-        if not is_flash_attn_2_available():
-            message = "Flash Attention is not available. Falling back to SDPA."
-            args.attn_implementation = "sdpa"
-        elif args.precision not in ("bf16", "fp16") or args.device != "cuda":
-            message = "Flash Attention requires bf16/fp16 precision and CUDA device. Falling back to SDPA."
-            args.attn_implementation = "sdpa"
-
-    if verbose and message is not None:
-        print(message)
+        args.attn_implementation = "sdpa"
 
     if args.seed is None:
         args.seed = random.randint(0, 2 ** 16)

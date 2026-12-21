@@ -64,7 +64,8 @@
       src = pkgs.lib.fileset.toSource { root = ./.; fileset = ./mapperatorinator; };
       launcher = pkgs.writeShellApplication {
         name = "mapperatorinator";
-        runtimeInputs = [ lazer env pkgs.ffmpeg_7 pkgs.xdg-utils ];
+        # torch.compile (and so flex_attention) builds kernels with a C compiler; CPU inductor hashes headers with openssl.
+        runtimeInputs = [ lazer env pkgs.ffmpeg_7 pkgs.xdg-utils pkgs.stdenv.cc pkgs.openssl ];
         text = ''
           export LD_LIBRARY_PATH="${libs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYTHONNOUSERSITE=1
@@ -76,7 +77,7 @@
     in {
       packages.${system} = { default = launcher; inherit lazer; };
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ launcher lazer env pkgs.uv pkgs.ffmpeg_7 ];
+        packages = [ launcher lazer env pkgs.uv pkgs.ffmpeg_7 pkgs.openssl ];
         LD_LIBRARY_PATH = libs;
         PYTHONPATH = "${muscriptor}";
         shellHook = ''

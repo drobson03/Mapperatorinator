@@ -119,8 +119,9 @@ volumes and timing. Times are quantized to 10 ms. Positions are quantized to a
 
 The backbone (`VarWhisper`) is a modified
 [Whisper](https://huggingface.co/docs/transformers/en/model_doc/whisper) with
-RoPE, local/global attention and variable-length (packed) attention. The
-encoder reads 128-bin log-mel frames, one per position. The decoder predicts a
+RoPE and optional sliding-window layers. Training uses PyTorch FlexAttention,
+which skips padded and causally masked blocks; generation uses SDPA with a KV
+cache. The encoder reads 128-bin log-mel frames, one per position. The decoder predicts a
 softmax over the event vocabulary. Output is sparse: tokens are only emitted
 where something happens.
 

@@ -34,7 +34,6 @@ class MapperatorinatorConfig(PretrainedConfig):
         src_seq_len=1024,
         tgt_seq_len=2048,
         rope_scaling=None,
-        deterministic_flash_attn=False,
         attention_bias=True,
         global_attn_every_n_layers=1,
         local_attention=128,
@@ -79,7 +78,6 @@ class MapperatorinatorConfig(PretrainedConfig):
         config.forced_decoder_ids = None
         config.suppress_tokens = None
         config.rope_scaling = rope_scaling or {"factor": 1.0, "rope_type": "default"}
-        config.deterministic_flash_attn = deterministic_flash_attn
         config.attention_bias = attention_bias
         config.global_attn_every_n_layers = global_attn_every_n_layers
         config.local_attention = local_attention

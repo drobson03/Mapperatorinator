@@ -18,7 +18,6 @@ class VarWhisperConfig(WhisperConfig):
         decoder_layerdrop=0.0,
         decoder_start_token_id=50257,
         rope_scaling=None,
-        deterministic_flash_attn=False,
         attention_bias=True,
         global_attn_every_n_layers=1,
         local_attention=128,
@@ -53,7 +52,6 @@ class VarWhisperConfig(WhisperConfig):
         **kwargs,
     ):
         self.rope_scaling = rope_scaling or { "factor": 1.0, "rope_type": "default" }
-        self.deterministic_flash_attn = deterministic_flash_attn
         self.attention_bias = attention_bias
         self.global_attn_every_n_layers = global_attn_every_n_layers
         self.local_attention = local_attention

@@ -1,14 +1,13 @@
 """PyTorch VarWhisper model."""
 import copy
 import math
-from functools import partial
 from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint
-import torch._dynamo as dynamo
 from torch import nn
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 from torch.nn import CrossEntropyLoss
 from transformers import GradientCheckpointingLayer
 from transformers.activations import ACT2FN
@@ -23,166 +22,11 @@ from transformers.modeling_outputs import (
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from transformers.modeling_utils import PreTrainedModel
 from transformers.models.whisper.generation_whisper import WhisperGenerationMixin
-from transformers.utils import (
-    is_flash_attn_2_available,
-    logging,
-)
+from transformers.utils import logging
 
 from mapperatorinator.model.custom_transformers.configuration_varwhisper import VarWhisperConfig
 
-if is_flash_attn_2_available():
-    from flash_attn.flash_attn_interface import flash_attn_varlen_kvpacked_func, flash_attn_varlen_qkvpacked_func, \
-    flash_attn_qkvpacked_func, flash_attn_kvpacked_func
-    from flash_attn.layers.rotary import RotaryEmbedding
-    from flash_attn.ops.triton.rotary import apply_rotary
-else:
-    RotaryEmbedding = object
-
-
 logger = logging.get_logger(__name__)
-
-
-class ApplyRotaryEmbUnpad(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        qkv,
-        cos,
-        sin,
-        cu_seqlens: Optional[torch.Tensor] = None,
-        max_seqlen: Optional[int] = None,
-    ):
-        # (total_nnz, 3, nheads, headdim)
-        qkv = qkv.contiguous()
-        total_nnz, _three, _nheads, headdim = qkv.shape
-        # We need qkv to be contiguous so that when we reshape to combine (3, nheads) dimensions,
-        # we get the same tensor
-        # qk = rearrange(qkv[:, :2], "b_s t h d -> b_s (t h) d")
-        qk = qkv[:, :2].view(total_nnz, -1, headdim)
-        apply_rotary(
-            qk,
-            cos,
-            sin,
-            seqlen_offsets=0,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-            interleaved=False,
-            inplace=True,
-        )
-
-        ctx.save_for_backward(cos, sin, cu_seqlens)
-        ctx.max_seqlen = max_seqlen
-        return qkv
-
-    @staticmethod
-    def backward(ctx, do):
-        cos, sin, cu_seqlens = ctx.saved_tensors
-        do = do.contiguous()
-        total_nnz, _three, _nheads, headdim = do.shape
-        # We need dqkv to be contiguous so that when we reshape to combine (3, nheads) dimensions,
-        # we get the same tensor
-        dqk = do[:, :2].view(total_nnz, -1, headdim)
-        apply_rotary(
-            dqk,
-            cos,
-            sin,
-            seqlen_offsets=0,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=ctx.max_seqlen,
-            interleaved=False,
-            inplace=True,
-            conjugate=True,
-        )
-
-        return do, None, None, None, None, None, None
-
-
-def apply_rotary_unpadded(
-    qkv,
-    cos,
-    sin,
-    cu_seqlens: Optional[torch.Tensor] = None,
-    max_seqlen: Optional[int] = None,
-):
-    """
-    Arguments:
-        qkv: (total_nnz, 3, nheads, headdim) - input tensor for packed QKV.
-        cos, sin: (seqlen_rotary, rotary_dim / 2)
-        interleaved: if True, rotate pairs of even and odd dimensions (GPT-J style) instead
-            of 1st half and 2nd half (GPT-NeoX style).
-        inplace: if True, apply rotary embedding in-place.
-        seqlen_offsets: (batch_size,) or int. Each sequence in x is shifted by this amount.
-            Most commonly used in inference when we have KV cache.
-        cu_seqlens: (batch + 1,) or None
-        max_seqlen: int
-    Return:
-        out: (total_nnz, dim)
-    rotary_dim must be <= headdim
-    Apply rotary embedding to the first rotary_dim of x.
-    """
-    return ApplyRotaryEmbUnpad.apply(qkv, cos, sin, cu_seqlens, max_seqlen)
-
-
-class VarWhisperFlashRotaryEmbedding(RotaryEmbedding):
-    """
-    The rotary position embeddings applied directly to unpadded sequences.
-    """
-
-    def __init__(
-        self,
-        dim: int,
-        base: float = 10000.0,
-        max_seqlen: Optional[int] = None,
-        device: Optional[torch.device] = None,
-        dtype: Optional[torch.dtype] = None,
-    ):
-        """
-        max_seqlen: if max_seqlen, device, and dtype are provided, we precompute the cos_sin_cache
-            up to max_seqlen. If the max_seqlen, device, or dtype during training/inference differ,
-            the cos_sin_cache will be recomputed during the forward pass.
-        """
-        super().__init__(dim=dim, base=base, device=device, interleaved=False)
-        self.max_seqlen = max_seqlen
-
-        if max_seqlen is not None and device is not None and dtype is not None:
-            self._update_cos_sin_cache(max_seqlen, device=device, dtype=dtype)
-
-    @dynamo.disable
-    def forward(
-        self,
-        qkv: torch.Tensor,
-        cu_seqlens: Optional[torch.Tensor] = None,
-        max_seqlen: Optional[int] = None,
-        seqlen_offset: Union[int, torch.Tensor] = 0,
-    ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        """
-        Apply rotary embedding *inplace* to qkv.
-        qkv: (total_nnz, 3, nheads, headdim)
-        cu_seqlens: (batch + 1,) cumulative sequence lengths
-        max_seqlen: int max seq length in the batch
-        seqlen_offset: (batch_size,) or int. Each sequence in x is shifted by this amount.
-            Most commonly used in inference when we have KV cache.
-            If it's a tensor of shape (batch_size,), then to update the cos / sin cache, one
-            should pass in max_seqlen, which will update the cos / sin cache up to that length.
-        """
-        if cu_seqlens is None:
-            return super().forward(qkv, max_seqlen=max_seqlen, seqlen_offset=seqlen_offset)
-
-        if max_seqlen is not None:
-            self._update_cos_sin_cache(max_seqlen, device=qkv.device, dtype=qkv.dtype)
-
-        qkv = apply_rotary_unpadded(
-            qkv,
-            self._cos_cached,
-            self._sin_cached,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-        )
-
-        return qkv
-
-    def extra_repr(self) -> str:
-        return f"dim={self.dim}, base={self.base}, scale_base={self.scale_base}"
 
 
 class VarWhisperRotaryEmbedding(nn.Module):
@@ -265,17 +109,12 @@ def eager_attention_forward(
     value: torch.Tensor,
     bs: int,
     dim: int,
-    local_attention: tuple[int, int] = (-1, -1),
     attention_mask: torch.Tensor = None,
-    sliding_window_mask: torch.Tensor = None,
     output_attentions: Optional[bool] = False,
     **_kwargs,
 ) -> Union[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor]]:
     scale = module.head_dim**-0.5
     attn_weights = torch.matmul(query, key.transpose(2, 3)) * scale
-
-    if local_attention != (-1, -1):
-        attention_mask = sliding_window_mask
 
     attn_weights = attn_weights + attention_mask
 
@@ -290,54 +129,76 @@ def eager_attention_forward(
     return (attn_output,)
 
 
-@dynamo.disable
-def flash_attention_forward(
+# The fused kernel only exists compiled. Off-GPU the uncompiled reference implementation is used instead: inductor's
+# CPU flex kernel has no backward in torch 2.10, and CPU runs are only tests and smoke checks.
+_compiled_flex_attention = torch.compile(flex_attention)
+
+
+def flex_block_masks(
+    config: VarWhisperConfig,
+    batch_size: int,
+    seq_len: int,
+    device: torch.device,
+    *,
+    causal: bool,
+    key_padding_mask: Optional[torch.Tensor] = None,
+) -> dict[tuple[int, int], Optional[BlockMask]]:
+    """Self-attention block masks for each window used by the layers, keyed by ``VarWhisperAttention.local_attention``.
+
+    Blocks that are entirely masked (padding, the future, outside a sliding window) are skipped by the kernel, which
+    is what makes padded batches cheap. ``None`` means unmasked full attention, which goes to SDPA instead.
+    """
+    windows = {(-1, -1)}
+    if config.global_attn_every_n_layers > 1:
+        windows.add((config.local_attention // 2, config.local_attention // 2))
+    if key_padding_mask is not None and bool(key_padding_mask.all()):
+        key_padding_mask = None
+    key_valid = key_padding_mask.bool() if key_padding_mask is not None else None
+
+    masks = {}
+    for window in windows:
+        if not causal and key_valid is None and window == (-1, -1):
+            masks[window] = None
+            continue
+
+        def mask_mod(b, h, q_idx, kv_idx, window=window):
+            keep = kv_idx <= q_idx if causal else q_idx >= 0
+            if window != (-1, -1):
+                keep = keep & (q_idx - kv_idx <= window[0]) & (kv_idx - q_idx <= window[1])
+            if key_valid is not None:
+                keep = keep & key_valid[b, kv_idx]
+            return keep
+
+        masks[window] = create_block_mask(
+            mask_mod, B=batch_size if key_valid is not None else None, H=None,
+            Q_LEN=seq_len, KV_LEN=seq_len, device=device,
+        )
+    return masks
+
+
+def flex_attention_forward(
     module: "VarWhisperAttention",
-    qkv: torch.Tensor,
-    local_attention: tuple[int, int],
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
     bs: int,
     dim: int,
-    target_dtype: torch.dtype = torch.bfloat16,
-    kv: Optional[torch.Tensor] = None,
-    cu_seqlens: Optional[torch.Tensor] = None,
-    max_seqlen: Optional[int] = None,
-    cu_seqlens_k: Optional[torch.Tensor] = None,
-    max_seqlen_k: Optional[int] = None,
-    **_kwargs,
-) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    convert_dtype = qkv.dtype not in (torch.float16, torch.bfloat16)
-    orig_dtype = qkv.dtype
-
-    if convert_dtype:
-        qkv = qkv.to(target_dtype)
-        if kv is not None:
-            kv = kv.to(target_dtype)
-
-    if kv is None:
-        if cu_seqlens is None:
-            attn_func = partial(flash_attn_qkvpacked_func, qkv=qkv)
-        else:
-            attn_func = partial(flash_attn_varlen_qkvpacked_func, qkv=qkv, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
-    else:
-        if cu_seqlens is None:
-            attn_func = partial(flash_attn_kvpacked_func,q=qkv, kv=kv)
-        else:
-            attn_func = partial(flash_attn_varlen_kvpacked_func, q=qkv, kv=kv, cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens_k, max_seqlen_q=max_seqlen, max_seqlen_k=max_seqlen_k)
-
-    attn = attn_func(
-        dropout_p=module.attention_dropout if module.training else 0.0,
-        deterministic=module.deterministic_flash_attn,
-        window_size=local_attention,
-        causal=module.is_causal
-    )
-
-    if convert_dtype:
-        attn = attn.to(orig_dtype)  # type: ignore
-
-    if cu_seqlens is None:
-        return attn.view(bs, -1, dim), None
-
-    return attn.view(bs, dim), None
+    attention_mask=None,
+    **kwargs,
+) -> tuple[torch.Tensor]:
+    """FlexAttention with a precomputed ``BlockMask``; anything else (cached decoding, cross-attention,
+    unmasked full attention) is plain SDPA, which already dispatches to a fused kernel there."""
+    if isinstance(attention_mask, dict):
+        attention_mask = attention_mask[module.local_attention]
+    if not isinstance(attention_mask, BlockMask):
+        if module.local_attention != (-1, -1) and not module.is_cross_attention:
+            raise NotImplementedError("Sliding-window layers need a flex BlockMask (cached decoding is not supported)")
+        return sdpa_attention_forward(module, query, key, value, bs, dim, attention_mask=attention_mask, **kwargs)
+    if module.training and module.attention_dropout > 0:
+        raise NotImplementedError("flex_attention does not support attention dropout; use sdpa")
+    attend = _compiled_flex_attention if query.is_cuda else flex_attention
+    attn_output = attend(query, key, value, block_mask=attention_mask)
+    return (attn_output.transpose(1, 2).contiguous().view(bs, -1, dim),)
 
 
 def sdpa_attention_forward(
@@ -347,14 +208,9 @@ def sdpa_attention_forward(
     value: torch.Tensor,
     bs: int,
     dim: int,
-    local_attention: tuple[int, int] = (-1, -1),
     attention_mask: torch.Tensor = None,
-    sliding_window_mask: torch.Tensor = None,
     **_kwargs,
 ) -> tuple[torch.Tensor]:
-    if local_attention != (-1, -1):
-        attention_mask = sliding_window_mask
-
     attn_output = (
         F.scaled_dot_product_attention(
             query,
@@ -375,20 +231,18 @@ def sdpa_attention_forward(
 
 VARWHISPER_ATTENTION_FUNCTION = {
     # (implementation, type)
-    "flash_attention_2": flash_attention_forward,
+    "flex_attention": flex_attention_forward,
     "eager": eager_attention_forward,
     "sdpa": sdpa_attention_forward,
 }
 
 
 class VarWhisperAttention(nn.Module):
-    """Performs multi-headed self attention on a batch of unpadded sequences.
+    """Multi-headed self- or cross-attention with RoPE on self-attention.
 
-    If Flash Attention 2 is installed, this module uses Flash Attention to improve throughput.
-    If Flash Attention 2 is not installed, the implementation will use PyTorch's SDPA kernel,
-    which requires padding and unpadding inputs, adding some overhead.
-
-    See `forward` method for additional details.
+    The kernel is picked by ``config._attn_implementation`` (see ``VARWHISPER_ATTENTION_FUNCTION``): ``flex_attention``
+    skips padded and causally masked blocks when the caller passes ``flex_block_masks``; ``sdpa`` and ``eager`` take a
+    dense additive mask. Sliding-window layers (``global_attn_every_n_layers > 1``) need ``flex_attention``.
     """
 
     def __init__(
@@ -414,7 +268,6 @@ class VarWhisperAttention(nn.Module):
             )
 
         self.attention_dropout: float = config.attention_dropout
-        self.deterministic_flash_attn = config.deterministic_flash_attn
         self.head_dim = config.d_model // self.num_heads
         self.all_head_size = self.head_dim * self.num_heads
         if self.is_cross_attention:
@@ -423,7 +276,7 @@ class VarWhisperAttention(nn.Module):
         else:
             self.Wqkv = nn.Linear(config.d_model, 3 * self.all_head_size, bias=config.attention_bias)
 
-        if layer_idx % config.global_attn_every_n_layers != 0:
+        if not is_cross_attention and layer_idx % config.global_attn_every_n_layers != 0:
             self.local_attention = (config.local_attention // 2, config.local_attention // 2)
             rope_theta = config.local_rope_theta if config.local_rope_theta is not None else config.global_rope_theta
             self.max_position_embeddings = config.local_attention
@@ -431,12 +284,11 @@ class VarWhisperAttention(nn.Module):
             self.local_attention = (-1, -1)
             rope_theta = config.global_rope_theta
 
+        if self.local_attention != (-1, -1) and config._attn_implementation != "flex_attention":
+            raise NotImplementedError("Sliding-window attention layers require attn_implementation='flex_attention'")
+
         if self.is_cross_attention:
             self.rotary_emb = None
-        elif config._attn_implementation == "flash_attention_2":
-            self.rotary_emb = VarWhisperFlashRotaryEmbedding(
-                dim=self.head_dim, max_seqlen=self.max_position_embeddings, base=rope_theta
-            )
         else:
             config_copy = copy.deepcopy(config)
             config_copy.rope_theta = rope_theta
@@ -451,8 +303,6 @@ class VarWhisperAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         key_value_states: Optional[torch.Tensor] = None,
-        cu_seqlens: Optional[torch.Tensor] = None,
-        max_seqlen: Optional[int] = None,
         cache_position: Optional[torch.LongTensor] = None,
         past_key_value: Optional[EncoderDecoderCache | Cache] = None,
         position_ids: Optional[torch.LongTensor] = None,
@@ -460,25 +310,6 @@ class VarWhisperAttention(nn.Module):
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Cache]]:
         bs = hidden_states.shape[0]
-        is_varlen = cu_seqlens is not None
-
-        attn_func = partial(
-            VARWHISPER_ATTENTION_FUNCTION[self.config._attn_implementation],
-            module=self,
-            local_attention=self.local_attention,
-            sliding_window_mask=None,
-            bs=bs,
-            dim=self.all_head_size,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-            output_attentions=output_attentions,
-            **kwargs,
-        )
-
-        if is_varlen:
-            assert not self.config.use_cache
-            past_key_value = None  # past_key_value not supported for varlen inputs
-            cache_position = None
 
         is_updated = False
         if past_key_value is not None:
@@ -490,78 +321,40 @@ class VarWhisperAttention(nn.Module):
             else:
                 past_key_value = past_key_value.self_attention_cache
 
-        if self.config._attn_implementation == "flash_attention_2":
-            if self.is_cross_attention:
-                q = self.Wq(hidden_states)
-                q = q.view(-1, self.num_heads, self.head_dim) if is_varlen else q.view(bs, -1, self.num_heads, self.head_dim)
+        if self.is_cross_attention:
+            query_states = self.Wq(hidden_states).view(bs, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
-                if past_key_value and is_updated:
-                    # reuse k,v, cross_attentions
-                    key_states, value_states = past_key_value[self.layer_idx]
-                    kv = torch.stack((key_states, value_states), dim=2).transpose(1, 3)  # (bs, seqlen, 2, nheads, head_dim)
-                else:
-                    kv = self.Wkv(key_value_states)
-                    kv = kv.view(-1, 2, self.num_heads, self.head_dim) if is_varlen else kv.view(bs, -1, 2, self.num_heads, self.head_dim)
-
-                    if past_key_value is not None:
-                        key_states, value_states = kv.transpose(1, 3).unbind(dim=2)
-                        past_key_value.update(key_states, value_states, self.layer_idx)
-
-                attn_outputs = attn_func(qkv=q, kv=kv)
+            if past_key_value and is_updated:
+                # reuse k,v, cross_attentions
+                key_states, value_states = past_key_value[self.layer_idx]
             else:
-                qkv = self.Wqkv(hidden_states)
-                qkv = qkv.view(-1, 3, self.num_heads, self.head_dim) if is_varlen else qkv.view(bs, -1, 3, self.num_heads, self.head_dim)
-
-                qkv = self.rotary_emb.forward(
-                    qkv,
-                    cu_seqlens=cu_seqlens,
-                    max_seqlen=max_seqlen,
-                    seqlen_offset=position_ids[:, 0] if position_ids is not None and max_seqlen is not None else 0,
-                )
+                kv = self.Wkv(key_value_states).view(bs, -1, 2, self.num_heads, self.head_dim)
+                key_states, value_states = kv.transpose(1, 3).unbind(dim=2)
 
                 if past_key_value is not None:
-                    q, key_states, value_states = qkv.unbind(dim=2)
-
-                    key_states, value_states = key_states.transpose(1, 2), value_states.transpose(1, 2) # (bs, nheads, seqlen, head_dim)
-                    key_states, value_states = past_key_value.update(
-                        key_states, value_states, self.layer_idx, {"cache_position": cache_position}
-                    )
-                    kv = torch.stack((key_states, value_states), dim=2).transpose(1, 3)  # (bs, seqlen, 2, nheads, head_dim)
-                    kv = kv[:, :cache_position[-1] + 1]  # trim to the current cache position
-
-                    attn_outputs = attn_func(qkv=q, kv=kv)
-                else:
-                    attn_outputs = attn_func(qkv=qkv)
+                    past_key_value.update(key_states, value_states, self.layer_idx)
         else:
-            if self.is_cross_attention:
-                query_states = self.Wq(hidden_states).view(bs, -1, self.num_heads, self.head_dim).transpose(1, 2)
+            qkv = self.Wqkv(hidden_states).view(bs, -1, 3, self.num_heads, self.head_dim)
+            query_states, key_states, value_states = qkv.transpose(1, 3).unbind(dim=2)
 
-                if past_key_value and is_updated:
-                    # reuse k,v, cross_attentions
-                    key_states, value_states = past_key_value[self.layer_idx]
-                else:
-                    kv = self.Wkv(key_value_states).view(bs, -1, 2, self.num_heads, self.head_dim)
-                    key_states, value_states = kv.transpose(1, 3).unbind(dim=2)
+            cos, sin = self.rotary_emb(query_states, position_ids=position_ids)
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-                    if past_key_value is not None:
-                        past_key_value.update(key_states, value_states, self.layer_idx)
-            else:
-                qkv = self.Wqkv(hidden_states).view(bs, -1, 3, self.num_heads, self.head_dim)
-                query_states, key_states, value_states = qkv.transpose(1, 3).unbind(dim=2)
+            if past_key_value is not None:
+                # sin and cos are specific to RoPE models; cache_position needed for the static cache
+                cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
+                key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
-                cos, sin = self.rotary_emb(query_states, position_ids=position_ids)
-                query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
-                if past_key_value is not None:
-                    # sin and cos are specific to RoPE models; cache_position needed for the static cache
-                    cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
-                    key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
-
-            attn_outputs = attn_func(
-                query=query_states,
-                key=key_states,
-                value=value_states,
-            )
+        attn_outputs = VARWHISPER_ATTENTION_FUNCTION[self.config._attn_implementation](
+            self,
+            query_states,
+            key_states,
+            value_states,
+            bs=bs,
+            dim=self.all_head_size,
+            output_attentions=output_attentions,
+            **kwargs,
+        )
 
         hidden_states, *rest = attn_outputs
         hidden_states = self.out_drop(self.Wo(hidden_states))
@@ -670,10 +463,6 @@ class VarWhisperDecoderLayer(GradientCheckpointingLayer):
             past_key_value: Optional[EncoderDecoderCache] = None,
             cache_position: Optional[torch.LongTensor] = None,
             position_ids: Optional[torch.LongTensor] = None,
-            cu_seqlens: Optional[torch.LongTensor] = None,
-            max_seqlen: Optional[int] = None,
-            encoder_cu_seqlens: Optional[torch.LongTensor] = None,
-            encoder_max_seqlen: Optional[int] = None,
             output_attentions: Optional[bool] = False,
     ) -> torch.Tensor:
         """
@@ -698,8 +487,6 @@ class VarWhisperDecoderLayer(GradientCheckpointingLayer):
             attention_mask=attention_mask,
             cache_position=cache_position,
             position_ids=position_ids,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
             output_attentions=output_attentions
         )
         hidden_states = self_attn_outputs[0]
@@ -715,10 +502,6 @@ class VarWhisperDecoderLayer(GradientCheckpointingLayer):
                 key_value_states=encoder_hidden_states,
                 past_key_value=past_key_value,
                 position_ids=position_ids,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                cu_seqlens_k=encoder_cu_seqlens,
-                max_seqlen_k=encoder_max_seqlen,
                 output_attentions=output_attentions
             )
             hidden_states = cross_attn_outputs[0]
@@ -744,7 +527,7 @@ class VarWhisperPreTrainedModel(PreTrainedModel):
     main_input_name = "input_features"
     supports_gradient_checkpointing = True
     _no_split_modules = ["VarWhisperEncoderLayer", "VarWhisperDecoderLayer"]
-    _supports_flash_attn_2 = True
+    _supports_flex_attn = True
     _supports_sdpa = True
     _supports_cache_class = True
     _supports_static_cache = True
@@ -825,6 +608,11 @@ class VarWhisperEncoder(VarWhisperPreTrainedModel):
 
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
+        if self.config._attn_implementation == "flex_attention" and attention_mask is None:
+            attention_mask = flex_block_masks(
+                self.config, hidden_states.shape[0], hidden_states.shape[1], hidden_states.device, causal=False
+            )
+
         encoder_states = () if output_hidden_states else None
         all_attentions = () if output_attentions else None
 
@@ -855,89 +643,6 @@ class VarWhisperEncoder(VarWhisperPreTrainedModel):
         )
 
 
-def _unpad_varwhisper_input(
-    inputs: torch.Tensor,
-    attention_mask: torch.Tensor,
-    position_ids: Optional[torch.Tensor] = None,
-    labels: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """
-    Remove padding from input sequences.
-
-    Args:
-        inputs: (batch, seqlen, ...) or (batch, seqlen)
-        attention_mask: (batch, seqlen), bool / int, 1 means valid and 0 means not valid.
-        position_ids: (batch, seqlen), int, position ids
-        labels: (batch, seqlen), int, labels
-
-    Returns:
-        unpadded_inputs: (total_nnz, ...), where total_nnz = number of tokens selected in attention_mask.
-        indices: (total_nnz)
-        cu_seqlens: (batch + 1), the cumulative sequence lengths
-        max_seqlen_in_batch: int
-        unpadded_position_ids: (total_nnz) or None
-        unpadded_labels: (total_nnz) or None
-    """
-    seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
-    indices = torch.nonzero(attention_mask.flatten(), as_tuple=False).flatten()
-    max_seqlen_in_batch = int(seqlens_in_batch.max().item())
-    cu_seqlens = torch.nn.functional.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0))
-
-    if inputs.dim() == 2:
-        unpadded_inputs = inputs.flatten()[indices]
-    else:
-        batch, seqlen, *rest = inputs.shape
-        shape = batch * seqlen
-        unpadded_inputs = inputs.view(shape, *rest)[indices]
-
-    unpadded_position_ids = position_ids.flatten()[indices] if position_ids is not None else None
-    unpadded_labels = labels.flatten()[indices] if labels is not None else None
-
-    return unpadded_inputs, indices, cu_seqlens, max_seqlen_in_batch, unpadded_position_ids, unpadded_labels
-
-
-def _unpad_encoder_hidden_states(encoder_hidden_states: torch.Tensor,):
-    # encoder_hidden_states contains no padding, so we just flatten it and compute cu_seqlens
-    batch, seqlen, *rest = encoder_hidden_states.shape
-    shape = batch * seqlen
-    unpadded_encoder_hidden_states = encoder_hidden_states.view(shape, *rest)
-
-    encoder_cu_seqlens = torch.arange(0, shape + 1, step=seqlen, dtype=torch.int32, device=encoder_hidden_states.device)
-
-    return unpadded_encoder_hidden_states, encoder_cu_seqlens, seqlen
-
-
-def _pad_varwhisper_output(
-    inputs: torch.Tensor,
-    indices: torch.Tensor,
-    batch: int,
-    seqlen: int,
-) -> torch.Tensor:
-    """
-    Add padding to sequences.
-
-    Args:
-        inputs: (total_nnz, ...) or (total_nnz,), where total_nnz = number of tokens selected in attention_mask.
-        indices: (total_nnz)
-        batch: int, batch size
-        seqlen: int, max sequence length
-
-    Returns:
-        padded_inputs: (batch, seqlen, ...) or (batch, seqlen)
-    """
-    if inputs.dim() == 1:
-        output = torch.zeros(batch * seqlen, dtype=inputs.dtype, device=inputs.device)
-        output[indices] = inputs
-        padded_inputs = output.view(batch, seqlen)
-    else:
-        _, *rest = inputs.shape
-        output = torch.zeros(batch * seqlen, *rest, dtype=inputs.dtype, device=inputs.device)
-        output[indices] = inputs
-        padded_inputs = output.view(batch, seqlen, *rest)
-
-    return padded_inputs
-
-
 class VarWhisperDecoder(VarWhisperPreTrainedModel):
     main_input_name = "input_ids"
 
@@ -952,8 +657,6 @@ class VarWhisperDecoder(VarWhisperPreTrainedModel):
         self.layers = nn.ModuleList(
             [VarWhisperDecoderLayer(config, layer_idx) for layer_idx in range(config.decoder_layers)]
         )
-        self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
-        self._use_sdpa = config._attn_implementation == "sdpa"
 
         self.layer_norm = nn.RMSNorm(config.d_model)
 
@@ -1002,26 +705,6 @@ class VarWhisperDecoder(VarWhisperPreTrainedModel):
 
         if attention_mask is None:
             attention_mask = torch.ones((batch_size, seq_len), device=device, dtype=torch.bool)
-
-        repad = False
-        cu_seqlens, max_seqlen = None, self.config.max_target_positions
-        encoder_cu_seqlens, encoder_max_seqlen = None, None
-        if self.config._attn_implementation == "flash_attention_2" and not use_cache:
-            repad = True
-            if inputs_embeds is None:
-                with torch.no_grad():
-                    input_ids, indices, cu_seqlens, max_seqlen, *_ = _unpad_varwhisper_input(
-                        inputs=input_ids, attention_mask=attention_mask
-                    )
-            else:
-                inputs_embeds, indices, cu_seqlens, max_seqlen, *_ = _unpad_varwhisper_input(
-                    inputs=inputs_embeds, attention_mask=attention_mask
-                )
-
-            if encoder_hidden_states is not None:
-                encoder_hidden_states, encoder_cu_seqlens, encoder_max_seqlen = _unpad_encoder_hidden_states(
-                    encoder_hidden_states.contiguous()
-                )
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -1090,10 +773,6 @@ class VarWhisperDecoder(VarWhisperPreTrainedModel):
                 output_attentions=output_attentions,
                 cache_position=cache_position,
                 position_ids=position_ids,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                encoder_cu_seqlens=encoder_cu_seqlens,
-                encoder_max_seqlen=encoder_max_seqlen,
             )
             hidden_states = layer_outputs[0]
 
@@ -1107,25 +786,6 @@ class VarWhisperDecoder(VarWhisperPreTrainedModel):
         # add hidden states from the last decoder layer
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
-
-        if repad:
-            hidden_states = _pad_varwhisper_output(
-                inputs=hidden_states, indices=indices, batch=batch_size, seqlen=seq_len
-            )
-            if all_hidden_states is not None:
-                all_hidden_states = tuple(
-                    _pad_varwhisper_output(inputs=hs, indices=indices, batch=batch_size, seqlen=seq_len)
-                    for hs in all_hidden_states
-                )
-        # If the attention implementation is FA2 and there is no need for repadding, there might still be the batch
-        # dimension missing
-        elif (
-            self.config._attn_implementation == "flash_attention_2"
-            and all_hidden_states is not None
-            and all_hidden_states[-1].dim() == 2
-        ):
-            hidden_states = hidden_states.unsqueeze(0)
-            all_hidden_states = tuple(hs.unsqueeze(0) for hs in all_hidden_states)
 
         next_cache = past_key_values if use_cache else None
         if return_self_attention_cache:
@@ -1155,10 +815,17 @@ class VarWhisperDecoder(VarWhisperPreTrainedModel):
             past_key_values: Cache,
             output_attentions: bool,
     ):
-        if self.config._attn_implementation == "flash_attention_2":
-            if attention_mask is not None and 0.0 in attention_mask:
-                return attention_mask
-            return None
+        # Full-sequence passes (training, scoring) use flex block masks; cached decoding falls through to SDPA masks.
+        if (
+                self.config._attn_implementation == "flex_attention"
+                and past_key_values is None
+                and not output_attentions
+                and attention_mask.dim() == 2
+        ):
+            return flex_block_masks(
+                self.config, input_tensor.shape[0], input_tensor.shape[1], input_tensor.device,
+                causal=True, key_padding_mask=attention_mask,
+            )
 
         # For SDPA, when possible, we will rely on its `is_causal` argument instead of its `attn_mask` argument, in
         # order to dispatch on Flash Attention 2. This feature is not compatible with static cache, as SDPA will fail
@@ -1167,7 +834,7 @@ class VarWhisperDecoder(VarWhisperPreTrainedModel):
         using_static_cache = isinstance(past_key_values, StaticCache)
 
         # When output attentions is True, sdpa implementation's forward method calls the eager implementation's forward
-        if self.config._attn_implementation == "sdpa" and not using_static_cache and not output_attentions:
+        if self.config._attn_implementation in ("sdpa", "flex_attention") and not using_static_cache and not output_attentions:
             if AttentionMaskConverter._ignore_causal_mask_sdpa(
                     attention_mask,
                     inputs_embeds=input_tensor,
@@ -1199,7 +866,7 @@ class VarWhisperDecoder(VarWhisperPreTrainedModel):
         )
 
         if (
-                self.config._attn_implementation == "sdpa"
+                self.config._attn_implementation in ("sdpa", "flex_attention")
                 and attention_mask is not None
                 and attention_mask.device.type == "cuda"
                 and not output_attentions

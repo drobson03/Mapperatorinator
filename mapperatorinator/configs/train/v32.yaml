@@ -5,7 +5,7 @@ defaults:
 
 compile: true          # PyTorch 2.0 optimization
 mixed_precision: 'bf16'         # Enable mixed precision (no/fp16/bf16/fp8)
-attn_implementation: 'flash_attention_2'  # Attention implementation (eager/sdpa/flash_attention_2)
+attn_implementation: 'flex_attention'  # Attention implementation (flex_attention/sdpa/eager)
 
 data:                  # Data settings
   dataset_type: "web"

@@ -24,7 +24,6 @@ class SpectrogramConfig:  # torchaudio log-mel spectrogram
 class ModelConfig:
     name: str = "OliBomby/varwhisper-small"  # VarWhisper backbone (OliBomby/varwhisper-{tiny,base,small,...})
     rope_scaling: dict = field(default_factory=lambda: { "factor": 1.0, "rope_type": "default" })
-    deterministic_flash_attn: bool = False
     attention_bias: bool = False
     global_attn_every_n_layers: int = 1
     local_attention: int = 128
@@ -157,7 +156,7 @@ class TrainConfig:
     device: str = "gpu"
     mixed_precision: Optional[str] = "bf16"
     precision: Optional[str] = None
-    attn_implementation: str = "sdpa"
+    attn_implementation: str = "flex_attention"
     seed: int = 42
     checkpoint_path: str = ""
     pretrained_path: str = ""
