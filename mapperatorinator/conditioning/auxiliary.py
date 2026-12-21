@@ -13,8 +13,13 @@ from mapperatorinator.conditioning.bs_roformer import (
     BS_ROFORMER_REPO,
     BS_ROFORMER_REVISION,
     STEM_FEATURE_DIM,
+    TOPLINE_STEM_INDICES,
+    VOCAL_STEM_INDEX,
     extract_stem_features,
+    gate_vocal_states,
     load_bs_roformer_sw,
+    modulate_topline_states,
+    separate_16k_stems,
 )
 
 # Checkpoints and feature layouts are part of the adapter and cache contract.
@@ -22,9 +27,19 @@ SOURCES = {
     "parakeet": ("nvidia/parakeet-ctc-0.6b", "ad09ba1cc62743fbc9814de5d2016fca9096485a", 1024),
     "muscriptor": ("MuScriptor/muscriptor-small", "8c127f603b807520fa465c838e9bfee8a91ada4e", 768),
     "stems": (BS_ROFORMER_REPO, BS_ROFORMER_REVISION, STEM_FEATURE_DIM),
+    "topline": (
+        f"MuScriptor/muscriptor-small+{BS_ROFORMER_REPO}",
+        f"8c127f60-{BS_ROFORMER_REVISION[:8]}",
+        768,
+    ),
+    "vocal_speech": (
+        f"nvidia/parakeet-ctc-0.6b+{BS_ROFORMER_REPO}",
+        f"ad09ba1c-{BS_ROFORMER_REVISION[:8]}",
+        1024,
+    ),
 }
-# Encoders whose features already live on a fixed, unnormalized energy scale.
-UNNORMALIZED_SOURCES = frozenset({"stems"})
+# Encoders whose features already live on a fixed, unnormalized energy/activity scale.
+UNNORMALIZED_SOURCES = frozenset({"stems", "topline", "vocal_speech"})
 VERSION = 1
 
 
@@ -69,26 +84,68 @@ def muscriptor(device):
     return lambda wave: music_states(model, wave.to(device))
 
 
-def stems(device):
-    """6-stem BS-RoFormer-SW (bass/drums/other/vocals/guitar/piano) + unnormalized dynamics."""
-    import torchaudio
+def _make_shared_stem_providers(device, shared):
+    """Build stem-dependent providers sharing one BS-RoFormer-SW separation per audio window."""
+    def get_stems(wave):
+        digest = hashlib.sha256(wave.numpy().tobytes()).hexdigest()
+        cached = shared.get("last_stems")
+        if cached is not None and cached[0] == digest:
+            return cached[1]
+        if "separator" not in shared:
+            repo, revision, _ = SOURCES["stems"]
+            shared["separator"] = load_bs_roformer_sw(device, repo=repo, revision=revision)
+        sep16 = separate_16k_stems(shared["separator"], wave)
+        shared["last_stems"] = (digest, sep16)
+        return sep16
 
-    repo, revision, _ = SOURCES["stems"]
-    separator = load_bs_roformer_sw(device, repo=repo, revision=revision)
-    target_sr = separator.sample_rate
+    return get_stems
+
+
+def stems(device, *, shared=None):
+    """6-stem BS-RoFormer-SW (bass/drums/other/vocals/guitar/piano) + unnormalized dynamics."""
+    get_stems = _make_shared_stem_providers(device, shared if shared is not None else {})
 
     def extract(wave):
-        wav16 = wave.to(device=device, dtype=torch.float32)
-        wav44 = torchaudio.functional.resample(wav16, 16000, target_sr)
-        stereo44 = torch.stack((wav44, wav44), dim=0)
-        sep44 = separator.separate(stereo44)  # (6, 2, L_44k)
-        sep16 = torchaudio.functional.resample(sep44.mean(dim=1), target_sr, 16000)
-        return extract_stem_features(sep16, wav16)
+        sep16 = get_stems(wave)
+        return extract_stem_features(sep16, wave.to(device=sep16.device, dtype=torch.float32))
 
     return extract
 
 
-PROVIDERS = {"parakeet": parakeet, "muscriptor": muscriptor, "stems": stems}
+def topline(device, *, shared=None):
+    """MuScriptor transformer states on BS-RoFormer-SW topline (vocals+other+guitar+piano), loudness-modulated."""
+    shared = shared if shared is not None else {}
+    get_stems = _make_shared_stem_providers(device, shared)
+
+    def extract(wave):
+        if "muscriptor_fn" not in shared:
+            shared["muscriptor_fn"] = muscriptor(device)
+        sep16 = get_stems(wave)
+        topline_wav = sep16[list(TOPLINE_STEM_INDICES)].sum(dim=0)
+        states = shared["muscriptor_fn"](topline_wav.cpu())
+        return modulate_topline_states(states, topline_wav)
+
+    return extract
+
+
+def vocal_speech(device, *, shared=None):
+    """Parakeet Fast-Conformer states on BS-RoFormer-SW isolated vocals, activity-gated on silence."""
+    shared = shared if shared is not None else {}
+    get_stems = _make_shared_stem_providers(device, shared)
+
+    def extract(wave):
+        if "parakeet_fn" not in shared:
+            shared["parakeet_fn"] = parakeet(device)
+        sep16 = get_stems(wave)
+        vocal_wav = sep16[VOCAL_STEM_INDEX]
+        # Skip Parakeet completely on pure instrumental windows where vocals are silent.
+        if vocal_wav.pow(2).mean().sqrt().item() < 0.005:
+            expected_t = max(1, (vocal_wav.numel() + 1279) // 1280)
+            return torch.zeros(expected_t, SOURCES["vocal_speech"][2], dtype=torch.float32)
+        states = shared["parakeet_fn"](vocal_wav.cpu())
+        return gate_vocal_states(states, vocal_wav)
+
+    return extract
 
 
 def rms(x):
@@ -102,6 +159,7 @@ class Features:
         self.directory = Path(directory) if directory else None
         self.require_cached = require_cached
         self.providers = {}
+        self._shared = {}
 
     @torch.no_grad()
     def one(self, name, wave, device):
@@ -117,7 +175,23 @@ class Features:
             if name not in self.providers:
                 # Initializing an encoder should not alter training data augmentation.
                 with torch.random.fork_rng(devices=[]):
-                    self.providers[name] = PROVIDERS[name](device)
+                    if name == "parakeet":
+                        if "parakeet_fn" not in self._shared:
+                            self._shared["parakeet_fn"] = parakeet(device)
+                        fn = self._shared["parakeet_fn"]
+                    elif name == "muscriptor":
+                        if "muscriptor_fn" not in self._shared:
+                            self._shared["muscriptor_fn"] = muscriptor(device)
+                        fn = self._shared["muscriptor_fn"]
+                    elif name == "stems":
+                        fn = stems(device, shared=self._shared)
+                    elif name == "topline":
+                        fn = topline(device, shared=self._shared)
+                    elif name == "vocal_speech":
+                        fn = vocal_speech(device, shared=self._shared)
+                    else:
+                        raise ValueError(f"Unknown auxiliary encoder: {name}")
+                    self.providers[name] = fn
             with torch.autocast(device_type=device.type, enabled=False):
                 value = self.providers[name](wave).float().cpu().contiguous()
             if path:
@@ -128,8 +202,12 @@ class Features:
 
     def __call__(self, frames):
         waves = frames.detach().cpu().float().contiguous()
-        return {name: torch.stack([self.one(name, wave, frames.device) for wave in waves]).to(frames.device)
-                for name in self.names}
+        # Iterate wave-first so stem-derived providers (topline, vocal_speech, stems) reuse one separation per wave.
+        per_name = {name: [] for name in self.names}
+        for wave in waves:
+            for name in self.names:
+                per_name[name].append(self.one(name, wave, frames.device))
+        return {name: torch.stack(items).to(frames.device) for name, items in per_name.items()}
 
 
 def _make_projection(in_dim, width, proj_type="linear"):

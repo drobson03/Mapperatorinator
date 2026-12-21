@@ -8,6 +8,7 @@ with zero external dependencies beyond PyTorch, torchaudio, einops, safetensors,
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 from einops import rearrange
@@ -19,6 +20,8 @@ from torch.nn import functional as F
 BS_ROFORMER_REPO = "lumabeat/bs-roformer-sw"
 BS_ROFORMER_REVISION = "24f22b26c5adbbef20883f38854e8cefeee0f790"
 STEM_NAMES = ("bass", "drums", "other", "vocals", "guitar", "piano")
+TOPLINE_STEM_INDICES = (2, 3, 4, 5)  # other (sax/synths/leads), vocals, guitar, piano (strips bass & drums)
+VOCAL_STEM_INDEX = 3
 STEM_MEL_BINS = 38
 STEM_DYN_DIMS = 4
 MIX_DYN_DIMS = 4
@@ -286,7 +289,13 @@ class BSRoformer(nn.Module):
         return recon.reshape(b, self.num_stems, c, length)
 
     @torch.no_grad()
-    def separate(self, stereo_44k: torch.Tensor, *, overlap: int | None = None) -> torch.Tensor:
+    def separate(
+        self,
+        stereo_44k: torch.Tensor,
+        *,
+        overlap: int | None = None,
+        chunk_batch_size: int = 4,
+    ) -> torch.Tensor:
         """Overlap-add separation of arbitrary-length stereo 44.1 kHz audio `(2, L)` -> `(6, 2, L)`."""
         if stereo_44k.ndim != 2 or stereo_44k.shape[0] != self.audio_channels:
             raise ValueError(f"Expected shape ({self.audio_channels}, L), got {tuple(stereo_44k.shape)}")
@@ -313,27 +322,41 @@ class BSRoformer(nn.Module):
         acc = torch.zeros(self.num_stems, self.audio_channels, length, dtype=torch.float32, device=device)
         weight = torch.zeros(length, dtype=torch.float32, device=device)
 
-        starts = list(range(0, max(1, length - chunk + 1), step))
-        if starts[-1] + chunk < length:
-            starts.append(max(0, length - chunk))
+        # Evenly distribute chunks across [0, length - chunk] to avoid redundant near-duplicate tail chunks.
+        span = length - chunk
+        if ov >= 2 and span <= chunk - fade:
+            starts = [0, span]
+        else:
+            n_steps = max(1, math.ceil(span / step))
+            starts = sorted({int(round(i * span / n_steps)) for i in range(n_steps + 1)})
 
-        for start in starts:
-            end = min(length, start + chunk)
-            seg = stereo_44k[:, start:end]
-            pad = chunk - seg.shape[1]
-            if pad > 0:
-                seg = F.pad(seg, (0, pad))
+        bsz = max(1, int(chunk_batch_size))
+        for b_idx in range(0, len(starts), bsz):
+            batch_starts = starts[b_idx:b_idx + bsz]
+            segs = []
+            lens = []
+            for start in batch_starts:
+                end = min(length, start + chunk)
+                seg = stereo_44k[:, start:end]
+                pad = chunk - seg.shape[1]
+                if pad > 0:
+                    seg = F.pad(seg, (0, pad))
+                segs.append(seg)
+                lens.append(end - start)
+            batch_tensor = torch.stack(segs, dim=0).to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                est = self.forward_chunk(seg.unsqueeze(0).to(device))[0, :, :, :end - start].float()
-            w = win[:end - start]
-            if start == 0:
-                w = w.clone()
-                w[:min(fade, len(w))] = 1.0
-            if end == length:
-                w = w.clone()
-                w[-min(fade, len(w)):] = 1.0
-            acc[:, :, start:end] += est * w[None, None, :]
-            weight[start:end] += w
+                ests = self.forward_chunk(batch_tensor).float()
+            for idx, (start, seg_len) in enumerate(zip(batch_starts, lens)):
+                end = start + seg_len
+                w = win[:seg_len]
+                if start == 0:
+                    w = w.clone()
+                    w[:min(fade, len(w))] = 1.0
+                if end == length:
+                    w = w.clone()
+                    w[-min(fade, len(w)):] = 1.0
+                acc[:, :, start:end] += ests[idx, :, :, :seg_len] * w[None, None, :]
+                weight[start:end] += w
 
         return acc / weight.clamp_min(1e-6)[None, None, :]
 
@@ -445,3 +468,60 @@ def extract_stem_features(
     out = torch.cat([per_stem_flat, mix_feats], dim=-1)
     expected_t = max(1, (mix.numel() + hop_length - 1) // hop_length)
     return out[:min(t_frames, expected_t)].float().contiguous()
+
+
+@torch.no_grad()
+def separate_16k_stems(separator: BSRoformer, wave_16k: torch.Tensor) -> torch.Tensor:
+    """Separate a mono 16 kHz waveform `(L,)` into 6 mono 16 kHz stems `(6, L)`."""
+    import torchaudio
+
+    device = separator.final_norm.gamma.device
+    wav16 = wave_16k.to(device=device, dtype=torch.float32).reshape(-1)
+    wav44 = torchaudio.functional.resample(wav16, 16000, separator.sample_rate)
+    stereo44 = torch.stack((wav44, wav44), dim=0)
+    sep44 = separator.separate(stereo44)  # (6, 2, L_44k)
+    sep16 = torchaudio.functional.resample(sep44.mean(dim=1), separator.sample_rate, 16000)
+    target_len = wav16.numel()
+    if sep16.shape[-1] > target_len:
+        sep16 = sep16[:, :target_len]
+    elif sep16.shape[-1] < target_len:
+        sep16 = F.pad(sep16, (0, target_len - sep16.shape[-1]))
+    return sep16.float().contiguous()
+
+
+def frame_rms_envelope(wave_16k: torch.Tensor, n_frames: int, *, win_samples: int = 800) -> torch.Tensor:
+    """Compute a smooth, unnormalized per-frame RMS envelope of shape `(n_frames,)`."""
+    wav = wave_16k.detach().float().reshape(-1)
+    if wav.numel() == 0 or n_frames <= 0:
+        return torch.zeros(max(0, n_frames), device=wav.device, dtype=torch.float32)
+    win = min(max(1, win_samples), wav.numel())
+    hop = max(1, win // 4)
+    padded = F.pad(wav, (win // 2, win // 2))
+    frames = padded.unfold(0, win, hop)
+    rms = frames.pow(2).mean(dim=-1).clamp_min(1e-12).sqrt()
+    env = F.interpolate(rms.view(1, 1, -1), size=n_frames, mode="linear", align_corners=False)
+    return env.view(n_frames)
+
+
+def modulate_topline_states(states: torch.Tensor, topline_wave_16k: torch.Tensor) -> torch.Tensor:
+    """Layer-norm MuScriptor topline states, then restore true unnormalized verse-vs-chorus loudness."""
+    normed = F.layer_norm(states.float(), (states.size(-1),))
+    rms = frame_rms_envelope(topline_wave_16k.to(states.device), states.size(0))
+    # Quiet verse (~0.01-0.03 RMS) -> ~0.35-0.50; loud chorus / sax solo (~0.15-0.30 RMS) -> ~1.0-1.3.
+    loudness_scale = 0.25 + 0.75 * (torch.log1p(rms * 50.0) / 3.0).clamp(0.0, 1.5)
+    return (normed * loudness_scale.unsqueeze(-1)).contiguous()
+
+
+def gate_vocal_states(
+    states: torch.Tensor,
+    vocal_wave_16k: torch.Tensor,
+    *,
+    silence_rms: float = 0.005,
+    full_rms: float = 0.05,
+) -> torch.Tensor:
+    """Layer-norm Parakeet vocal states, then smoothly zero out instrumental / silent frames."""
+    normed = F.layer_norm(states.float(), (states.size(-1),))
+    rms = frame_rms_envelope(vocal_wave_16k.to(states.device), states.size(0))
+    span = max(1e-5, full_rms - silence_rms)
+    activity = ((rms - silence_rms) / span).clamp(0.0, 1.0)
+    return (normed * activity.unsqueeze(-1)).contiguous()

@@ -12,7 +12,7 @@ from mapperatorinator.rl.checkpoint import (
     save_adapter,
     save_checkpoint,
 )
-from mapperatorinator.rl.data import build_dataset, iter_windows
+from mapperatorinator.rl.data import build_dataset, iter_windows, prefetch_batches
 from mapperatorinator.rl.grpo import (
     REWARD_KEYS,
     RefPolicySnapshot,
@@ -134,13 +134,14 @@ def run_training(
     aux_features = features if names else None
 
     def prepare_conditions(conditions):
-        conditions = {k: v.to(opts.device) for k, v in conditions.items()}
+        conditions = {k: v.to(opts.device, non_blocking=True) for k, v in conditions.items()}
         if frozen_encoder:
             conditions = encode_conditions(base.get_encoder(), conditions, aux_features)
         return conditions
 
     def usable_windows():
-        return iter_windows(DataLoader(dataset, batch_size=1), tokenizer, args.data, opts.tokens)
+        batches = prefetch_batches(DataLoader(dataset, batch_size=1), maxsize=6)
+        return iter_windows(batches, tokenizer, args.data, opts.tokens)
 
     pending_metrics = []
     checkpoint_written = output.exists()
@@ -227,7 +228,11 @@ def run_training(
                             continue
                         pass_usable += 1
                         dec_in, labels, conditions = sft_ex
-                        examples.append((dec_in.to(opts.device), labels.to(opts.device), prepare_conditions(conditions)))
+                        examples.append((
+                            dec_in.to(opts.device, non_blocking=True),
+                            labels.to(opts.device, non_blocking=True),
+                            prepare_conditions(conditions),
+                        ))
                         if len(examples) < opts.sft_accum:
                             continue
                         run_sft_step()
@@ -283,7 +288,7 @@ def run_training(
                     seen_usable += 1
                     continue
                 seen_usable += 1
-                prefix = prefix.to(opts.device)
+                prefix = prefix.to(opts.device, non_blocking=True)
                 target_sr = target_sr_of(conditions)
                 diff_params = conditions.get("diff_params")
                 conditions = prepare_conditions(conditions)

@@ -521,6 +521,7 @@ def generate(
     best_result = None
     best_metrics = None
     best_score = float("inf")
+    enc_hidden_cache = {} if use_sr_calibration else None
 
     for attempt in range(num_attempts):
         if attempt > 0 and args.seed is not None:
@@ -534,6 +535,7 @@ def generate(
                 out_context=output_type,
                 beatmap_path=beatmap_path,
                 extra_in_context=extra_in_context,
+                enc_hidden_cache=enc_hidden_cache,
                 verbose=verbose,
             )
 

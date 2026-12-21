@@ -158,6 +158,7 @@ class Processor(object):
             out_context: list[ContextType] = None,
             beatmap_path: Optional[str] = None,
             extra_in_context: Optional[dict[ContextType, tuple[list[Event], list[int]] | tuple[list[Event], list[int], torch.Tensor] | list[TimingPoint]]] = None,
+            enc_hidden_cache: Optional[dict[str, torch.Tensor]] = None,
             verbose: bool = True,
     ) -> list[tuple[list[Event], list[int]]]:
         """Generate a list of Event object lists and their timestamps given source sequences.
@@ -208,6 +209,8 @@ class Processor(object):
             req_special_tokens=req_special_tokens,
             verbose=verbose,
         )
+        if not self.parallel and enc_hidden_cache is not None:
+            inputs["enc_hidden_cache"] = enc_hidden_cache
 
         generate_func = self.generate_parallel if self.parallel else self.generate_sequential
         self._reset_generation_stats()
@@ -268,6 +271,7 @@ class Processor(object):
             out_context: list[dict[str, Any]],
             model_kwargs: dict[str, Any],
             req_special_tokens: list[str],
+            enc_hidden_cache: Optional[dict[str, torch.Tensor]] = None,
             verbose: bool = True,
     ):
         """Generate windows sequentially, reusing encoder outputs precomputed in a
@@ -283,27 +287,34 @@ class Processor(object):
         diff_params = model_kwargs.get("diff_params")
         decode_kwargs = {k: v for k, v in model_kwargs.items() if k != "diff_params"}
 
-        # Precompute encoder outputs for all windows in one batched pass
-        t0 = _time.perf_counter() if verbose else 0
-        if verbose:
-            print(f"Precomputing encoder outputs for {n_windows} windows...")
-        if isinstance(self.model, InferenceClient):
-            # The client doesn't own the model, so the server precomputes.
-            # Conditioning is expanded per window because the server may split
-            # the request into multiple batches.
-            precompute_kwargs = {"inputs": all_frames}
-            if diff_params is not None:
-                precompute_kwargs["diff_params"] = diff_params.expand(n_windows, *diff_params.shape[1:]).contiguous()
-            enc_hidden = self.model.precompute_encoder(precompute_kwargs)  # (N, L_enc, D)
+        # Precompute encoder outputs for all windows in one batched pass (reusable across sr_candidates)
+        if enc_hidden_cache is not None and "enc_hidden" in enc_hidden_cache:
+            enc_hidden = enc_hidden_cache["enc_hidden"]
+            if verbose:
+                print(f"Reusing precomputed encoder outputs for {n_windows} windows.")
         else:
-            with torch.no_grad():
-                enc_hidden = precompute_encoder_outputs(
-                    self.model, all_frames, diff_params,
-                    batch_size=self.max_batch_size,
-                )
-        if verbose:
-            print(f"Encoder precompute: {_time.perf_counter() - t0:.2f}s "
-                  f"({(_time.perf_counter() - t0) / n_windows * 1000:.1f} ms/window)")
+            t0 = _time.perf_counter() if verbose else 0
+            if verbose:
+                print(f"Precomputing encoder outputs for {n_windows} windows...")
+            if isinstance(self.model, InferenceClient):
+                # The client doesn't own the model, so the server precomputes.
+                # Conditioning is expanded per window because the server may split
+                # the request into multiple batches.
+                precompute_kwargs = {"inputs": all_frames}
+                if diff_params is not None:
+                    precompute_kwargs["diff_params"] = diff_params.expand(n_windows, *diff_params.shape[1:]).contiguous()
+                enc_hidden = self.model.precompute_encoder(precompute_kwargs)  # (N, L_enc, D)
+            else:
+                with torch.no_grad():
+                    enc_hidden = precompute_encoder_outputs(
+                        self.model, all_frames, diff_params,
+                        batch_size=self.max_batch_size,
+                    )
+            if enc_hidden_cache is not None:
+                enc_hidden_cache["enc_hidden"] = enc_hidden
+            if verbose:
+                print(f"Encoder precompute: {_time.perf_counter() - t0:.2f}s "
+                      f"({(_time.perf_counter() - t0) / n_windows * 1000:.1f} ms/window)")
 
         for i, context in enumerate(out_context):
             if context["finished"]:

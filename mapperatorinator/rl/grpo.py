@@ -86,8 +86,9 @@ def encode_conditions(encoder, conditions, features=None):
     auxiliary = features(conditions["frames"]) if features is not None and features.names else None
     diff_params = conditions.get("diff_params")
     # difficulty is decoder-side metadata (SR targeting); diff_params feed the trainable conditioning below.
-    encoded = encoder(**{k: v for k, v in conditions.items() if k not in ("diff_params", "difficulty")},
-                      return_dict=True)
+    enc_inputs = {k: v for k, v in conditions.items() if k not in ("diff_params", "difficulty")}
+    with torch.no_grad(), autocast_ctx(conditions["frames"].device):
+        encoded = encoder(**enc_inputs, return_dict=True)
     result = {"encoder_outputs": encoded}
     if auxiliary is not None:
         result["aux_features"] = auxiliary
@@ -385,7 +386,14 @@ def conditioning_snapshot(model):
     }
 
 
-def forward(model, ids, conditions, pad):
+def autocast_ctx(device):
+    """bf16 autocast on CUDA devices that support it, otherwise a no-op."""
+    if torch.device(device).type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return nullcontext()
+
+
+def forward(model, ids, conditions, pad, *, use_cache=False, past_key_values=None, attention_mask=None):
     use_diff_cond = conditions.get("active_diff_cond", True) and hasattr(model, "diff_cond")
     if "encoder_outputs" in conditions:
         encoder_outputs = conditions["encoder_outputs"]
@@ -401,8 +409,16 @@ def forward(model, ids, conditions, pad):
         model_cond = {k: v for k, v in conditions.items() if k not in CONTROL_KEYS}
         if not use_diff_cond:
             model_cond.pop("diff_params", None)
-    return model(**model_cond, decoder_input_ids=ids, decoder_attention_mask=ids.ne(pad),
-                 use_cache=False)
+    mask = ids.ne(pad) if attention_mask is None else attention_mask
+    kwargs = dict(
+        decoder_input_ids=ids,
+        decoder_attention_mask=mask,
+        use_cache=use_cache,
+    )
+    if past_key_values is not None:
+        kwargs["past_key_values"] = past_key_values
+    with autocast_ctx(ids.device):
+        return model(**model_cond, **kwargs)
 
 
 class RefPolicySnapshot:
@@ -442,17 +458,35 @@ def filter_top_p(logits, top_p):
 
 @torch.no_grad()
 def sample(model, prefix, conditions, tokenizer, count, length, generator=None, *, temperature=1.0, top_p=1.0):
-    """Sample `count` MAP continuations of up to `length` tokens (without KV cache)."""
-    # Cache the audio encoding for this group only. Recompute it with gradients for updates.
+    """Sample `count` MAP continuations of up to `length` tokens."""
+    # Cache audio encoding + decoder KV states for O(L) sampling instead of O(L^2).
     ids = prefix.expand(count, -1)
     done = torch.zeros(count, device=ids.device, dtype=torch.bool)
     lengths = torch.zeros_like(done, dtype=torch.long)
+    past = None
+    enc_cond = conditions
     for step in range(length):
-        out = forward(model, prefix if not step else ids, conditions, tokenizer.pad_id)
-        if not step:
+        if step == 0:
+            out = forward(model, prefix, enc_cond, tokenizer.pad_id, use_cache=False)
             hidden = out.encoder_last_hidden_state.expand(count, -1, -1)
-            conditions = {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden)}
-        logits = out.logits[:, -1].float().expand(count, -1)
+            enc_cond = {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden)}
+            logits = out.logits[:, -1].float().expand(count, -1)
+        elif past is None:
+            out = forward(model, ids, enc_cond, tokenizer.pad_id, use_cache=True)
+            past = out.past_key_values
+            logits = out.logits[:, -1].float()
+        else:
+            out = forward(
+                model,
+                ids[:, -1:],
+                enc_cond,
+                tokenizer.pad_id,
+                use_cache=True,
+                past_key_values=past,
+                attention_mask=ids.ne(tokenizer.pad_id),
+            )
+            past = out.past_key_values
+            logits = out.logits[:, -1].float()
         if temperature != 1.0:
             logits = logits / temperature
         logits = filter_top_p(logits, top_p)
@@ -668,6 +702,8 @@ def _ablation_modes(model):
         modes.append((f"lora+{name}", (name,), False))
     if "parakeet" in names and "muscriptor" in names and len(names) > 2:
         modes.append(("lora+para+musc", ("parakeet", "muscriptor"), False))
+    if "muscriptor" in names and "topline" in names and len(names) > 2:
+        modes.append(("lora+musc+top", ("muscriptor", "topline"), False))
     if len(names) > 1 and diff_cond is not None:
         modes.append(("lora+aux", tuple(names), False))
     if (len(names) > 1) or (len(names) >= 1 and diff_cond is not None):

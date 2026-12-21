@@ -1,6 +1,8 @@
 """Datasets for LoRA fine-tuning: config, status filters, track splits, MAP windows and held-out eval windows."""
 import random
 from pathlib import Path
+import queue
+import threading
 
 import torch
 from hydra import compose, initialize_config_dir
@@ -126,6 +128,51 @@ def build_dataset(args, tokenizer, *, test=False, windows_per_map=0):
     if not test:
         dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
     return limit_windows_per_map(dataset, windows_per_map)
+
+def prefetch_batches(iterable, maxsize=6):
+    """Overlap CPU audio decoding and beatmap parsing with GPU work, keeping the exact order."""
+    q = queue.Queue(maxsize=max(1, int(maxsize)))
+    stop = threading.Event()
+    sentinel = object()
+
+    def put(item):
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def producer():
+        try:
+            for item in iterable:
+                put((True, item))
+                if stop.is_set():
+                    return
+        except BaseException as exc:
+            put((False, exc))
+        finally:
+            put((True, sentinel))
+
+    thread = threading.Thread(target=producer, daemon=True)
+    thread.start()
+    try:
+        while True:
+            ok, payload = q.get()
+            if not ok:
+                raise payload
+            if payload is sentinel:
+                return
+            yield payload
+    finally:
+        stop.set()
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        thread.join(timeout=1.0)
+
 
 def iter_windows(batches, tokenizer, data_args, tokens, *, min_hits=2):
     """Yield (batch, prefix, conditions, target token ids, reference hits) for usable MAP windows."""

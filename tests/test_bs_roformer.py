@@ -6,7 +6,14 @@ import unittest
 import torch
 
 from mapperatorinator.conditioning.auxiliary import SOURCES, load_fusion, read_fusion_sources
-from mapperatorinator.conditioning.bs_roformer import BSRoformer, STEM_FEATURE_DIM, STEM_NAMES, extract_stem_features
+from mapperatorinator.conditioning.bs_roformer import (
+    BSRoformer,
+    STEM_FEATURE_DIM,
+    STEM_NAMES,
+    extract_stem_features,
+    gate_vocal_states,
+    modulate_topline_states,
+)
 from mapperatorinator.rl.grpo import log_probs
 from test_grpo import tiny_base
 from mapperatorinator.rl.checkpoint import aux_names, load_or_init_model, save_checkpoint, unwrap_base_model
@@ -83,6 +90,22 @@ class TestBSRoformerAndStems(unittest.TestCase):
         self.assertGreater(other_share_on_other, 0.8)
         self.assertLess(vocal_share_on_other, 0.1)
 
+    def test_topline_modulation_and_vocal_gating(self):
+        sr = 16000
+        t = torch.linspace(0, 1.0, sr)
+        tone = torch.sin(2 * torch.pi * 440.0 * t)
+        states_768 = torch.randn(100, 768)
+        quiet_top = modulate_topline_states(states_768, 0.01 * tone)
+        loud_top = modulate_topline_states(states_768, 0.25 * tone)
+        self.assertGreater(loud_top.norm().item(), quiet_top.norm().item() * 1.8)
+
+        states_1024 = torch.randn(50, 1024)
+        # First half silent (sax solo / instrumental), second half active vocals.
+        vocal_wav = torch.cat([torch.zeros(sr // 2), 0.15 * tone[:sr // 2]])
+        gated = gate_vocal_states(states_1024, vocal_wav)
+        self.assertLess(gated[:15].abs().max().item(), 1e-5)
+        self.assertGreater(gated[35:].pow(2).mean().sqrt().item(), 0.8)
+
     def test_aux_names_and_superset_resume_expansion(self):
         self.assertEqual(aux_names("both"), ["parakeet", "muscriptor"])
         self.assertEqual(aux_names("all"), list(SOURCES))
@@ -130,9 +153,9 @@ class TestBSRoformerAndStems(unittest.TestCase):
                 groups=0, updates=0, seed=1, names=names, generator=None, pending_metrics=[],
             )
             clean_base = unwrap_base_model(model)
-            # Resume 2-branch checkpoint with --aux all -> attaches zero-init stems preserving exact log-probs!
+            # Resume 2-branch checkpoint with --aux parakeet,muscriptor,stems -> attaches zero-init stems!
             expanded, exp_names, _ = load_or_init_model(
-                clean_base, args, names=aux_names("all"), decoder_only=False, device="cpu", resume=ckpt
+                clean_base, args, names=aux_names("parakeet,muscriptor,stems"), decoder_only=False, device="cpu", resume=ckpt
             )
             self.assertEqual(exp_names, ["parakeet", "muscriptor", "stems"])
             self.assertEqual(expanded.audio_fusion.proj_type, "mlp")
