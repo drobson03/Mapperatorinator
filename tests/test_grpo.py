@@ -514,13 +514,14 @@ class Tests(unittest.TestCase):
             )
         self.assertAlmostEqual(cfg.label_smoothing, 0.15, places=6)
 
-    def test_rhythm_stacking_reward_penalizes_burst_spam_and_zero_px_stacks(self):
+    def test_rhythm_stacking_reward_penalizes_burst_spam_and_general_stacking(self):
         from mapperatorinator.rl.grpo import Hit, reward_breakdown
 
-        # Clean 1/2-beat reference (200 ms spacing, well-spaced positions).
-        ref = [Hit(1000 + i * 200, 100 + (i % 5) * 70, 120 + (i // 5) * 60, "circle") for i in range(16)]
+        # Clean 1/2-beat reference (200 ms spacing, well-spaced ~3R positions).
+        ref = [Hit(1000 + i * 200, 80 + (i % 4) * 110, 90 + (i // 4) * 90, "circle") for i in range(16)]
         exact = reward_breakdown(ref, 0, ref, use_rosu=False)
         self.assertAlmostEqual(exact["rhythm"], 1.0, places=6)
+        self.assertAlmostEqual(exact["flow"], 1.0, places=6)
         self.assertAlmostEqual(exact["total"], 1.0, places=6)
 
         # Unsolicited 1/4-beat doubles/triples/streams spam on the same time range.
@@ -528,26 +529,36 @@ class Tests(unittest.TestCase):
         for i in range(8):
             t0 = 1000 + i * 400
             for j in range(4):
-                spam.append(Hit(t0 + j * 90, 100 + ((i + j) % 5) * 60, 140 + (i % 3) * 60, "circle"))
+                spam.append(Hit(t0 + j * 90, 80 + ((i + j) % 4) * 100, 100 + (i % 3) * 90, "circle"))
         bd_spam = reward_breakdown(spam, 0, ref, use_rosu=False)
         self.assertGreater(bd_spam["fast_rate"], 0.6)
         self.assertLess(bd_spam["rhythm"], 0.4)
 
-        # Identical burst timings, but collapsed into 0-px stacks vs properly spaced stream.
+        # Non-zero-px (20px ≈ 0.55R) overlapping stacks on normal 1/2-beat gaps must ALSO be sharply penalized.
+        sloppy_overlap = [
+            Hit(1000 + i * 200, 200 + (i % 2) * 20, 180 + ((i // 2) % 2) * 15, "circle")
+            for i in range(16)
+        ]
+        bd_sloppy = reward_breakdown(sloppy_overlap, 0, ref, use_rosu=False)
+        self.assertGreater(bd_sloppy["stack_rate"], 0.8)
+        self.assertLess(bd_sloppy["rhythm"], 0.25)
+        self.assertLess(bd_sloppy["flow"], 0.7)
+
+        # Identical burst timings, but collapsed into tight overlaps (<0.5R) vs spaced stream (>1.5R).
         spaced_burst = [
-            Hit(1000 + i * 90, 100 + i * 28, 180 + (i % 3) * 20, "circle")
+            Hit(1000 + i * 90, 40 + (i % 7) * 65, 140 + (i // 7) * 80, "circle")
             for i in range(10)
         ]
-        stacked_burst = [
-            Hit(1000 + i * 90, 200, 180, "circle")
+        tight_burst = [
+            Hit(1000 + i * 90, 200 + (i % 2) * 18, 180, "circle")
             for i in range(10)
         ]
         bd_spaced = reward_breakdown(spaced_burst, 0, spaced_burst, use_rosu=False)
-        bd_stacked = reward_breakdown(stacked_burst, 0, spaced_burst, use_rosu=False)
+        bd_tight = reward_breakdown(tight_burst, 0, spaced_burst, use_rosu=False)
         self.assertAlmostEqual(bd_spaced["rhythm"], 1.0, places=6)
-        self.assertGreater(bd_stacked["stack_rate"], 0.9)
-        self.assertLess(bd_stacked["rhythm"], 0.7)
-        self.assertLess(bd_stacked["total"], bd_spaced["total"] - 0.1)
+        self.assertGreater(bd_tight["stack_rate"], 0.9)
+        self.assertLess(bd_tight["rhythm"], 0.25)
+        self.assertLess(bd_tight["total"], bd_spaced["total"] - 0.15)
 
 
 if __name__ == "__main__":

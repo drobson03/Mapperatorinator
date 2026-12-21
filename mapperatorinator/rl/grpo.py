@@ -1,9 +1,9 @@
 """Group-relative policy updates for V32 osu!standard MAP continuations."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
-from math import cos, dist, exp, pi, sqrt
+from math import cos, dist, exp, log1p, pi, sqrt
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 
 import torch
 from torch.nn import functional as F
@@ -140,36 +140,77 @@ def movement(notes):
             for a, b in zip(notes, notes[1:])]
 
 
-def rhythm_stacking_metrics(notes, *, fast_ms: int = 140, stack_px: float = 8.0):
-    """Measure fast-gap (<=1/4 burst/stream) rate, 0-px stacked fast rate, max stack run, and burst run rates."""
+def _cs_from_diff_params(diff_params, default: float = 4.0) -> float:
+    if diff_params is None:
+        return default
+    vals = diff_params.detach().cpu().reshape(-1).tolist() if hasattr(diff_params, "detach") else list(diff_params)
+    return float(vals[0]) if vals else default
+
+
+def _circle_radius(cs: float) -> float:
+    return max(12.0, 54.4 - 4.48 * float(cs))
+
+
+def _overlap_kernel(d: float, radius: float) -> float:
+    """Smooth [0, 1] circle overlap: 1.0 at 0px, 0.5 at 1R, 0.0 at >=2R (non-overlapping)."""
+    return max(0.0, 1.0 - d / (2.0 * radius))
+
+
+def rhythm_stacking_metrics(notes, *, cs: float = 4.0, fast_ms: int = 140, recent_ms: int = 750):
+    """Measure fast-gap burst rates plus radius-aware general stacking/overlap across ALL gaps."""
     n = len(notes)
+    radius = _circle_radius(cs)
     if n < 2:
-        return dict(fast_rate=0.0, stack_rate=0.0, max_stack_run=1 if n else 0, doubles=0.0, triples=0.0, streams=0.0)
+        return dict(
+            fast_rate=0.0,
+            stack_rate=0.0,
+            consec_overlap=0.0,
+            recent_overlap=0.0,
+            max_overlap_run=1 if n else 0,
+            med_spacing_r=0.0,
+            doubles=0.0,
+            triples=0.0,
+            streams=0.0,
+        )
 
     n_gaps = n - 1
     n_fast = 0
-    n_stacked_fast = 0
+    n_overlap_1r = 0
+    consec_ov_sum = 0.0
+    recent_ov_sum = 0.0
+    spacings_r = []
     cur_fast = 0
-    cur_stack = 1
-    max_stack_run = 1
+    cur_ov = 1
+    max_overlap_run = 1
     runs = {2: 0, 3: 0, 4: 0}
 
-    for a, b in zip(notes, notes[1:]):
+    for i in range(1, n):
+        a, b = notes[i - 1], notes[i]
         dt = b.ms - a.ms
         d = dist((a.x, a.y), (b.x, b.y))
-        is_fast = 0 < dt <= fast_ms
-        is_stacked = d < stack_px
-        if is_stacked:
-            cur_stack += 1
-            if cur_stack > max_stack_run:
-                max_stack_run = cur_stack
+        spacings_r.append(d / radius)
+        ov = _overlap_kernel(d, radius)
+        consec_ov_sum += ov
+        if d < radius:
+            n_overlap_1r += 1
+        if d < 1.5 * radius:
+            cur_ov += 1
+            if cur_ov > max_overlap_run:
+                max_overlap_run = cur_ov
         else:
-            cur_stack = 1
-        if is_fast:
+            cur_ov = 1
+
+        # Worst overlap against any of the previous 4 objects still visible within recent_ms.
+        best_recent = ov if dt <= recent_ms else 0.0
+        for j in range(max(0, i - 4), i - 1):
+            if b.ms - notes[j].ms <= recent_ms:
+                dj = dist((notes[j].x, notes[j].y), (b.x, b.y))
+                best_recent = max(best_recent, _overlap_kernel(dj, radius))
+        recent_ov_sum += best_recent
+
+        if 0 < dt <= fast_ms:
             n_fast += 1
             cur_fast += 1
-            if is_stacked:
-                n_stacked_fast += 1
         elif cur_fast > 0:
             run_len = cur_fast + 1
             runs[2 if run_len == 2 else 3 if run_len == 3 else 4] += 1
@@ -180,31 +221,39 @@ def rhythm_stacking_metrics(notes, *, fast_ms: int = 140, stack_px: float = 8.0)
 
     return dict(
         fast_rate=n_fast / n_gaps,
-        stack_rate=n_stacked_fast / n_gaps,
-        max_stack_run=max_stack_run,
+        stack_rate=n_overlap_1r / n_gaps,
+        consec_overlap=consec_ov_sum / n_gaps,
+        recent_overlap=recent_ov_sum / n_gaps,
+        max_overlap_run=max_overlap_run,
+        med_spacing_r=median(spacings_r),
         doubles=runs[2] / n,
         triples=runs[3] / n,
         streams=runs[4] / n,
     )
 
 
-def rhythm_stacking_score(notes, target):
-    """Bounded (0, 1] score penalizing excess 1/4-beat burst spam and 0-px stacked bursts relative to target."""
-    cand = rhythm_stacking_metrics(notes)
-    ref = rhythm_stacking_metrics(target)
+def rhythm_stacking_score(notes, target, *, cs: float = 4.0):
+    """Bounded (0, 1] score penalizing excess burst spam and general circle stacking/overlap (all gaps, <2R)."""
+    cand = rhythm_stacking_metrics(notes, cs=cs)
+    ref = rhythm_stacking_metrics(target, cs=cs)
 
-    # Penalize unsolicited burst/stream spam harder than slightly sparser rhythms.
+    # Penalize unsolicited fast-gap (<=140ms) burst/stream spam harder than sparser rhythms.
     fast_over = max(0.0, cand["fast_rate"] - ref["fast_rate"])
     fast_under = max(0.0, ref["fast_rate"] - cand["fast_rate"])
     burst_score = exp(-(1.5 * fast_over + 0.6 * fast_under) / 0.12)
 
-    # Penalize 0-px stacked fast bursts and long identical-coordinate stacks.
-    stk_over = max(0.0, cand["stack_rate"] - ref["stack_rate"])
-    stk_under = max(0.0, ref["stack_rate"] - cand["stack_rate"])
-    stack_score = exp(-(1.5 * stk_over + 0.5 * stk_under) / 0.08)
-    excess_stack_run = max(0, cand["max_stack_run"] - max(2, ref["max_stack_run"]))
-    if excess_stack_run > 0:
-        stack_score *= exp(-0.5 * excess_stack_run)
+    # Smooth radius-aware overlap penalty across ALL gaps + recent 4-hit window (blocks 0px -> 20px loophole).
+    consec_over = max(0.0, cand["consec_overlap"] - ref["consec_overlap"])
+    consec_under = max(0.0, ref["consec_overlap"] - cand["consec_overlap"])
+    recent_over = max(0.0, cand["recent_overlap"] - ref["recent_overlap"])
+    recent_under = max(0.0, ref["recent_overlap"] - cand["recent_overlap"])
+    stack_score = (
+        exp(-(2.0 * consec_over + 0.5 * consec_under) / 0.08)
+        * exp(-(1.5 * recent_over + 0.4 * recent_under) / 0.10)
+    )
+    excess_ov_run = max(0, cand["max_overlap_run"] - max(2, ref["max_overlap_run"]))
+    if excess_ov_run > 0:
+        stack_score *= exp(-0.4 * excess_ov_run)
 
     # Match double / triple / 4+ stream rates per hit.
     run_err = (
@@ -214,8 +263,9 @@ def rhythm_stacking_score(notes, target):
     )
     run_score = exp(-run_err / 0.10)
 
-    rhythm = (burst_score ** 0.45) * (stack_score ** 0.35) * (run_score ** 0.20)
-    return rhythm, cand["fast_rate"], cand["stack_rate"]
+    rhythm = (burst_score ** 0.35) * (stack_score ** 0.45) * (run_score ** 0.20)
+    spacing_score = exp(-abs(log1p(cand["med_spacing_r"]) - log1p(ref["med_spacing_r"])) / 0.35)
+    return rhythm, spacing_score, cand["fast_rate"], cand["stack_rate"]
 
 
 def reward_breakdown(
@@ -242,13 +292,15 @@ def reward_breakdown(
             i += 1
     timing = 2 * matches / (len(notes) + len(target))
     density = min(len(notes), len(target)) / max(len(notes), len(target))
+    cs = _cs_from_diff_params(diff_params)
+    rhythm, spacing_score, fast_rate, stack_rate = rhythm_stacking_score(notes, target, cs=cs)
     speeds, expected = movement(notes), movement(target)
-    flow = 1 / (1 + abs(mean(speeds or [0]) - mean(expected or [0])))
+    speed_flow = 1 / (1 + abs(mean(speeds or [0]) - mean(expected or [0])))
+    flow = 0.5 * speed_flow + 0.5 * spacing_score
     patterns = lambda seq: {(a.kind, b.kind, round((b.ms - a.ms) / 20))
                             for a, b in zip(seq, seq[1:])}
     a, b = patterns(notes), patterns(target)
     variety = len(a & b) / max(1, len(a | b))
-    rhythm, fast_rate, stack_rate = rhythm_stacking_score(notes, target)
     errors += sum(not (0 <= h.x <= 512 and 0 <= h.y <= 384) for h in notes)
     errors += sum(b.ms <= a.ms for a, b in zip(notes, notes[1:]))
     penalty = min(1.0, errors / len(notes))
@@ -967,7 +1019,7 @@ def format_eval_table(results):
     """Render evaluation / ablation metrics as a compact fixed-width table."""
     header = (
         f"{'mode':<20} {'reward':>8} {'d_rew':>8} {'timing':>7} {'dens':>6} "
-        f"{'flow':>6} {'sr':>6} {'pp':>6} {'|dSR|':>6} {'valid':>6} {'nll':>7} {'d_nll':>8} {'kl':>8}"
+        f"{'flow':>6} {'rhy':>6} {'ov<1R':>6} {'sr':>6} {'pp':>6} {'|dSR|':>6} {'valid':>6} {'nll':>7} {'d_nll':>8} {'kl':>8}"
     )
     lines = [header, "-" * len(header)]
     for label, entry in results.items():
@@ -975,7 +1027,8 @@ def format_eval_table(results):
         d_nll = entry.get("nll_delta", 0.0)
         lines.append(
             f"{label:<20} {entry['reward']:>8.4f} {d_rew:>+8.4f} {entry['timing']:>7.4f} "
-            f"{entry['density']:>6.4f} {entry['flow']:>6.4f} {entry.get('sr', 0.0):>6.4f} "
+            f"{entry['density']:>6.4f} {entry['flow']:>6.4f} {entry.get('rhythm', 0.0):>6.4f} "
+            f"{entry.get('stack_rate', 0.0) * 100:>5.1f}% {entry.get('sr', 0.0):>6.4f} "
             f"{entry.get('pp', 0.0):>6.4f} {entry.get('sr_abs_err', 0.0):>6.3f} "
             f"{entry['valid_rate'] * 100:>5.1f}% {entry['nll']:>7.4f} {d_nll:>+8.4f} {entry['kl']:>8.5f}"
         )

@@ -213,6 +213,7 @@ def run_training(
     sft_completed = 0
     sft_eval = None
     best_sft_nll = float("inf")
+    best_grpo_reward = float("-inf")
     interrupted = False
 
     def maybe_save_best_sft(eval_res, step_num):
@@ -229,6 +230,23 @@ def run_training(
             save_adapter(best_dir, model, args, names=names, diff_params_predictor=diff_params_predictor)
             print(
                 f"Saved best SFT checkpoint at sft={step_num} ({key} nll={nll:.4f}) to {best_dir}",
+                flush=True,
+            )
+
+    def maybe_save_best_grpo(eval_res, group_num):
+        nonlocal best_grpo_reward
+        if not eval_res:
+            return
+        key = "full" if "full" in eval_res else ("policy" if "policy" in eval_res else None)
+        if key is None:
+            return
+        rew = eval_res[key].get("reward")
+        if rew is not None and rew > best_grpo_reward:
+            best_grpo_reward = rew
+            best_dir = output / "best_grpo"
+            save_adapter(best_dir, model, args, names=names, diff_params_predictor=diff_params_predictor)
+            print(
+                f"Saved best GRPO checkpoint at group={group_num} ({key} reward={rew:.4f}) to {best_dir}",
                 flush=True,
             )
 
@@ -433,7 +451,8 @@ def run_training(
                     checkpoint_written = True
                     print(f"Saved checkpoint at group={total_groups} to {output}", flush=True)
                 if eval_windows and opts.eval_every > 0 and run_groups % opts.eval_every == 0 and run_groups < opts.steps:
-                    run_eval(total_groups)
+                    mid_grpo_eval = run_eval(total_groups)
+                    maybe_save_best_grpo(mid_grpo_eval, total_groups)
                 if run_groups >= opts.steps:
                     break
         except KeyboardInterrupt:
@@ -443,6 +462,7 @@ def run_training(
     final_eval = sft_eval
     if not interrupted and eval_windows and opts.steps > 0 and total_updates > 0:
         final_eval = run_eval(total_groups)
+        maybe_save_best_grpo(final_eval, total_groups)
 
     if not total_updates and not sft_completed:
         raise SystemExit("No informative groups or SFT steps. Check the MMRS data or increase --tokens/--group.")
