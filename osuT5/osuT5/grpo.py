@@ -233,6 +233,53 @@ def sft_window(batch):
     return decoder_input_ids, trimmed_labels, conditions
 
 
+def is_rest_window(batch, tokenizer, data):
+    """True for windows whose human map part has fewer than 2 hit objects (break, intro, outro)."""
+    labels = batch["labels"][0].tolist()
+    if tokenizer.context_sos[ContextType.MAP] not in labels:
+        return False
+    window = map_window(batch, tokenizer, len(labels))
+    return window is None or len(hits(window[2], tokenizer, data)[0]) < 2
+
+
+@torch.no_grad()
+def rest_probe(model, items, tokenizer, *, disable_adapter=False):
+    """Teacher-forced probability that the map part is left empty (MAP eos right after MAP sos).
+
+    ``items`` are (decoder_input_ids, conditions, is_rest). Reports the mean on held-out rest
+    windows (``rest_p``, should be high) and on normally mapped windows (``false_rest_p``,
+    should stay near zero). ``disable_adapter`` scores the stock model without adapters,
+    auxiliary features or difficulty conditioning.
+    """
+    map_sos = tokenizer.context_sos[ContextType.MAP]
+    map_eos = tokenizer.context_eos[ContextType.MAP]
+    adapter_ctx = model.disable_adapter if disable_adapter and hasattr(model, "disable_adapter") else nullcontext
+    rest, normal = [], []
+    was_training = model.training
+    model.eval()
+    try:
+        for ids, conditions, rest_window in items:
+            positions = (ids[0] == map_sos).nonzero(as_tuple=False)
+            if positions.numel() == 0:
+                continue
+            end = int(positions[0].item()) + 1
+            cond = conditions
+            if disable_adapter:
+                cond = {k: v for k, v in conditions.items() if k not in ("aux_features", "diff_params")}
+            with adapter_ctx():
+                logits = forward(model, ids[:, :end], cond, tokenizer.pad_id).logits
+            prob = torch.softmax(logits[0, -1].float(), dim=-1)[map_eos].item()
+            (rest if rest_window else normal).append(prob)
+    finally:
+        model.train(was_training)
+    return {
+        "rest_p": mean(rest) if rest else None,
+        "false_rest_p": mean(normal) if normal else None,
+        "rest_windows": len(rest),
+        "normal_windows": len(normal),
+    }
+
+
 def parameter_groups(model):
     """Partition trainable parameters into LoRA, fusion/cond projections, and scalar gates."""
     proj_params = []

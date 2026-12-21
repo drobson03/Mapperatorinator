@@ -32,9 +32,11 @@ from osuT5.grpo import (
     evaluate_windows,
     format_eval_table,
     hits,
+    is_rest_window,
     load_training_state,
     map_window,
     parameter_groups,
+    rest_probe,
     reward_breakdown,
     sample,
     save_training_state,
@@ -471,6 +473,44 @@ def collect_eval_windows(
     return count if precompute else windows
 
 
+def collect_rest_probe(dataset, tokenizer, args, *, max_each):
+    """Held-out (decoder_input_ids, raw conditions, is_rest) windows for the rest probe.
+
+    Takes up to ``max_each`` rest windows (human map left empty) and as many normally mapped
+    windows, at most one mapped window per track so the comparison spans many songs.
+    """
+    items = []
+    n_rest = n_mapped = 0
+    orig_start, orig_end = dataset.start, dataset.end
+    try:
+        for track_idx in range(orig_start, orig_end):
+            dataset.start, dataset.end = track_idx, track_idx + 1
+            mapped_from_track = 0
+            for batch in DataLoader(dataset, batch_size=1):
+                rest_window = is_rest_window(batch, tokenizer, args.data)
+                if rest_window and n_rest >= max_each:
+                    continue
+                if not rest_window and (n_mapped >= max_each or mapped_from_track >= 1):
+                    continue
+                if not rest_window and map_window(batch, tokenizer, len(batch["labels"][0])) is None:
+                    continue
+                sft_ex = sft_window(batch)
+                if sft_ex is None:
+                    continue
+                ids, _, conditions = sft_ex
+                items.append((ids, conditions, rest_window))
+                if rest_window:
+                    n_rest += 1
+                else:
+                    n_mapped += 1
+                    mapped_from_track += 1
+                if n_rest >= max_each and n_mapped >= max_each:
+                    return items
+    finally:
+        dataset.start, dataset.end = orig_start, orig_end
+    return items
+
+
 def filter_eval_windows(windows, names):
     """Project shared eval windows down to a specific variant's auxiliary feature subset."""
     filtered = []
@@ -553,6 +593,7 @@ def run_training(
     ablate_eval=False,
     use_diff_cond=False,
     diff_params_predictor=None,
+    rest_probe_items=None,
 ):
     model, names, state = load_or_init_model(
         base,
@@ -600,6 +641,49 @@ def run_training(
     pending_metrics = []
     checkpoint_written = output.exists()
 
+    def prepare_conditions(conditions):
+        """Move window conditions to the device and run the frozen encoder + aux features once."""
+        conditions = {k: v.to(opts.device, non_blocking=True) for k, v in conditions.items()}
+        if not (has_extra_cond or decoder_only):
+            return conditions
+        auxiliary = features(conditions["frames"]) if names else None
+        diff_params = conditions.get("diff_params")
+        enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
+        with torch.no_grad(), _cuda_bf16_ctx(opts.device):
+            encoded = base.get_encoder()(**enc_inputs, return_dict=True)
+        prepared = {"encoder_outputs": encoded}
+        if auxiliary is not None:
+            prepared["aux_features"] = auxiliary
+        if diff_params is not None:
+            prepared["diff_params"] = diff_params
+        return prepared
+
+    prepared_rest_items = None
+
+    def run_rest_probe():
+        nonlocal prepared_rest_items
+        if not rest_probe_items:
+            return None
+        if prepared_rest_items is None:
+            prepared_rest_items = [
+                (ids.to(opts.device), prepare_conditions(cond), rest_window)
+                for ids, cond, rest_window in rest_probe_items
+            ]
+        return {
+            "base": rest_probe(model, prepared_rest_items, tokenizer, disable_adapter=True),
+            "policy": rest_probe(model, prepared_rest_items, tokenizer),
+        }
+
+    def format_rest_probe(probe):
+        def fmt(v):
+            return "n/a" if v is None else f"{v:.3f}"
+        b, q = probe["base"], probe["policy"]
+        return (
+            f"Rest probe (P[empty map], {q['rest_windows']} rest / {q['normal_windows']} mapped held-out windows): "
+            f"rest_p base={fmt(b['rest_p'])} policy={fmt(q['rest_p'])} | "
+            f"false_rest_p base={fmt(b['false_rest_p'])} policy={fmt(q['false_rest_p'])}"
+        )
+
     def run_eval(step_label, *, phase="grpo"):
         if not eval_windows:
             return None
@@ -640,6 +724,10 @@ def run_training(
             policy_res["nll_delta"] = policy_res["nll"] - base_res["nll"]
             results = {"base": base_res, "policy": policy_res}
         print(f"\nHeld-out eval @ {phase}={step_label}:\n{format_eval_table(results)}\n", flush=True)
+        probe = run_rest_probe()
+        if probe is not None:
+            results["rest_probe"] = probe
+            print(format_rest_probe(probe) + "\n", flush=True)
         pending_metrics.append({"type": "eval", "phase": phase, "group": step_label, "results": results})
         if checkpoint_written:
             append_metrics(output, pending_metrics)
@@ -699,35 +787,26 @@ def run_training(
                     gate_lr=opts.sft_gate_lr,
                 )
                 examples = []
+                sft_windows_seen = 0
+                sft_rest_windows = 0
                 while sft_completed < opts.sft_steps and not interrupted:
                     pass_usable = 0
                     for batch in prefetch_batches(DataLoader(dataset, batch_size=1), maxsize=6):
-                        window = map_window(batch, tokenizer, opts.tokens)
-                        if window is None:
+                        rest_window = is_rest_window(batch, tokenizer, args.data)
+                        if rest_window and not opts.sft_rests:
                             continue
-                        _, _, target = window
-                        reference, _ = hits(target, tokenizer, args.data)
-                        if len(reference) < 2:
+                        if not rest_window and map_window(batch, tokenizer, opts.tokens) is None:
                             continue
                         sft_ex = sft_window(batch)
                         if sft_ex is None:
                             continue
                         pass_usable += 1
+                        sft_windows_seen += 1
+                        sft_rest_windows += int(rest_window)
                         dec_in, labels, conditions = sft_ex
                         dec_in = dec_in.to(opts.device, non_blocking=True)
                         labels = labels.to(opts.device, non_blocking=True)
-                        conditions = {k: v.to(opts.device, non_blocking=True) for k, v in conditions.items()}
-                        if has_extra_cond or decoder_only:
-                            auxiliary = features(conditions["frames"]) if names else None
-                            diff_params = conditions.get("diff_params")
-                            enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
-                            with torch.no_grad(), _cuda_bf16_ctx(opts.device):
-                                encoded = base.get_encoder()(**enc_inputs, return_dict=True)
-                            conditions = {"encoder_outputs": encoded}
-                            if auxiliary is not None:
-                                conditions["aux_features"] = auxiliary
-                            if diff_params is not None:
-                                conditions["diff_params"] = diff_params
+                        conditions = prepare_conditions(conditions)
                         examples.append((dec_in, labels, conditions))
                         if len(examples) < opts.sft_accum:
                             continue
@@ -740,7 +819,11 @@ def run_training(
                             "step": sft_completed,
                             **sft_metrics.to_dict(),
                         })
-                        print(format_sft_log(sft_completed, opts.sft_steps, sft_metrics, has_extra_cond), flush=True)
+                        print(
+                            format_sft_log(sft_completed, opts.sft_steps, sft_metrics, has_extra_cond)
+                            + f" | rests={sft_rest_windows}/{sft_windows_seen}",
+                            flush=True,
+                        )
                         if checkpoint_written:
                             append_metrics(output, pending_metrics)
                         if opts.sft_eval_every > 0 and eval_windows and sft_completed % opts.sft_eval_every == 0 and sft_completed < opts.sft_steps:
@@ -1023,6 +1106,18 @@ def build_parser():
     parser.add_argument("--sft-proj-lr", type=float, default=3e-4, help="Fusion projection learning rate during SFT")
     parser.add_argument("--sft-gate-lr", type=float, default=1e-3, help="Fusion gate learning rate during SFT")
     parser.add_argument("--sft-eval-every", type=int, default=0, help="Run held-out eval every N SFT steps (0 = end only)")
+    parser.add_argument(
+        "--sft-rests",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Train on rest windows (breaks, intros, outros: <2 human objects) at their natural rate so the model learns where to leave the map empty",
+    )
+    parser.add_argument(
+        "--eval-rest-windows",
+        type=int,
+        default=24,
+        help="Held-out rest and mapped windows scored by the rest probe at every eval (0 = off)",
+    )
     parser.add_argument("--rate", action="store_true", help="Blend manual ratings with automatic rewards")
     parser.add_argument("--seed", type=int, default=None, help="Random seed override")
     parser.add_argument("--resume", type=Path, help="Existing adapter/checkpoint directory to resume or evaluate")
@@ -1316,6 +1411,7 @@ def main():
         diff_params_predictor = load_diff_params_predictor(opts.resume, device="cpu")
 
     eval_windows = None
+    rest_probe_items = None
     if eval_end > eval_start:
         eval_dataset = get_dataset(args, test=True, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
         use_dc_for_eval = opts.diff_cond or (opts.resume is not None and has_diff_cond(opts.resume))
@@ -1336,6 +1432,13 @@ def main():
             f"Prepared {len(eval_windows)} held-out window(s) from tracks [{eval_start}, {eval_end})",
             flush=True,
         )
+        if opts.eval_rest_windows > 0 and not opts.eval_only:
+            rest_probe_items = collect_rest_probe(eval_dataset, tokenizer, args, max_each=opts.eval_rest_windows)
+            n_rest = sum(1 for *_, r in rest_probe_items if r)
+            print(
+                f"Prepared rest probe: {n_rest} rest + {len(rest_probe_items) - n_rest} mapped held-out window(s)",
+                flush=True,
+            )
 
     if opts.eval_only:
         if opts.resume is not None:
@@ -1452,6 +1555,7 @@ def main():
         ablate_eval=bool(names) or opts.diff_cond or (opts.resume is not None and has_diff_cond(opts.resume)),
         use_diff_cond=opts.diff_cond,
         diff_params_predictor=diff_params_predictor,
+        rest_probe_items=rest_probe_items,
     )
 
 
