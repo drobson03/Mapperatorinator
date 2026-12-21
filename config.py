@@ -69,6 +69,8 @@ class InferenceConfig:
     num_beams: int = 1  # Number of beams for beam search
     super_timing: bool = True  # Use super timing generator (slow but accurate timing)
     merge_redundant_redlines: bool = True  # Drop generated red lines that don't move any beat (same/double/half BPM on the same grid)
+    add_breaks: bool = True  # Write break periods into gaps between objects
+    break_min_gap_ms: float = 5000.0  # Minimum gap between objects (ms) that gets a break period
     timer_num_beams: int = 2  # Number of beams for beam search
     timer_bpm_threshold: float = 0.7  # Threshold requirement for BPM change in timer, higher values will result in less BPM changes
     timer_cfg_scale: float = 1.0  # Scale of classifier-free guidance for timer

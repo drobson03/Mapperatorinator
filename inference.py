@@ -29,6 +29,7 @@ from osuT5.osuT5.inference import Preprocessor, Processor, Postprocessor, Beatma
     generation_config_from_beatmap, beatmap_config_from_beatmap, background_line
 from osuT5.osuT5.inference.server import InferenceClient
 from osuT5.osuT5.inference.super_timing_generator import SuperTimingGenerator
+from osuT5.osuT5.breaks import add_break_periods
 from osuT5.osuT5.model import Mapperatorinator
 from osuT5.osuT5.rosu_metrics import compute_beatmap_metrics, format_beatmap_metrics
 from osuT5.osuT5.tokenizer import ContextType
@@ -659,6 +660,9 @@ def generate(
         result = postprocessor.add_to_beatmap(result, beatmap_path)
         if verbose:
             logger.info(f"Merged generated content with reference beatmap")
+
+    if args.add_breaks:
+        result = add_break_periods(result, min_gap_ms=args.break_min_gap_ms)
 
     if args.add_to_beatmap and args.overwrite_reference_beatmap:
         output_osu_path = Path(beatmap_path)
