@@ -1,0 +1,8 @@
+defaults:
+  - default
+  - _self_
+
+name: 'OliBomby/varwhisper-small'
+
+overwrite:
+  tie_word_embeddings: false

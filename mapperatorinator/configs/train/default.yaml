@@ -1,0 +1,126 @@
+defaults:
+  - /train/base@_here_
+
+compile: true          # PyTorch 2.0 optimization
+device: gpu             # Training device (cpu/gpu)
+mixed_precision: 'bf16'         # Enable mixed precision (no/fp16/bf16)
+precision: 'fp32'               # Model weight precision (null/fp32/fp16/bf16)
+attn_implementation: 'flex_attention'  # Attention implementation (flex_attention/sdpa/eager)
+seed: 42                # Project seed
+
+checkpoint_path: ''     # Project checkpoint directory (to resume training)
+pretrained_path: ''     # Path to pretrained model weights (to do transfer learning)
+pretrained_gamemode: null  # Only load weights for the specified gamemode from a multi-gamemode checkpoint
+enable_lora: false              # Use LoRA for finetuning
+mode: 'train'
+
+data:                  # Data settings
+  dataset_type: 'mmrs'  # Dataset type (mmrs/web)
+  train_dataset_path: '/workspace/datasets/MMRS39389'  # Training dataset directory
+  train_dataset_start: 0  # Training dataset start index
+  train_dataset_end: 38689    # Training dataset end index
+  test_dataset_path: '/workspace/datasets/MMRS39389'   # Testing/validation dataset directory
+  test_dataset_start: 38689   # Testing/validation dataset start index
+  test_dataset_end: 39389     # Testing/validation dataset end index
+  src_seq_len: 512
+  tgt_seq_len: 384
+  sample_rate: ${..model.spectrogram.sample_rate}
+  hop_length: ${..model.spectrogram.hop_length}
+  cycle_length: 16
+  num_diff_classes: 24  # Number of difficulty classes
+  max_diff: 12          # Maximum difficulty of difficulty classes
+  num_cs_classes: 21     # Number of circle size classes
+  diff_dropout_prob: 0.2
+  mapper_dropout_prob: 0.2
+  cs_dropout_prob: 0.2
+  year_dropout_prob: 0.2
+  descriptor_dropout_prob: 0.2
+  timing_random_offset: 0
+  timing_random_offset_2: 0
+  timing_random_offset_prob: 1.0  # Probability of using random timing offset
+  min_difficulty: 0     # Minimum difficulty to consider including in the dataset
+  max_difficulty: 100   # Maximum difficulty to consider including in the dataset
+  sample_weights_path: ''    # Path to sample weights
+  rhythm_weight: 1.0    # Weight of rhythm tokens in the loss calculation
+  label_smoothing: 0.0  # Label smoothing for the loss calculation
+  lookback: 0             # Fraction of audio sequence to fill with tokens from previous inference window
+  lookahead: 0            # Fraction of audio sequence to skip at the end of the audio window
+  lookback_prob: 0.0  # Probability of using the lookback augmentation for a beatmap in the dataset
+  context_types:      # List of context types to include in the dataset (V32: timing, map and SV out, nothing in)
+    - "in": []
+      "out": ['${context_type:timing}', '${context_type:map}', '${context_type:sv}']
+  context_weights: [1]   # List of weights for each context type. Determines how often each context type is sampled
+  descriptors_path: 'project-riz/osu-beatmap-tags'   # HF dataset with beatmap tag votes (descriptor_source=web)
+  mappers_path: ''       # Path to file with all beatmap mappers
+  position_precision: 1  # Precision of hit object coordinates
+  position_range: [-256, 768, -256, 640]  # Range of hit object coordinates
+  dt_augment_prob: 0.0   # Probability of augmenting the dataset with DT
+  dt_augment_range: [1.5, 1.5]  # Range of DT augmentation
+  dt_augment_sqrt: false  # Sample DT augmentation from a square root distribution
+  flip_horizontal_prob: 0.0  # Probability of horizontally flipping beatmap positions during training
+  flip_vertical_prob: 0.0  # Probability of vertically flipping beatmap positions during training
+  min_year: null  # Minimum year of the beatmap to include in the dataset
+  max_year: null  # Maximum year of the beatmap to include in the dataset
+  frame_offset_augment_prob: 1.0  # Probability of augmenting beatmap sequences with frame offset
+  snapping_random_prob: 0.0  # Probability of randomizing hit object snapping in the dataset
+  sustain_interval: null  # Time in milliseconds between sustain tokens for held notes. Should be shorter than the lookback window.
+  position_refinement: null  # Add a second pass of position tokens with higher precision
+  descriptor_source: 'web'  # Source of beatmap descriptors (web/user_tags)
+  min_top_tag_count: 2  # Minimum count of a tag in the dataset to be included as a descriptor
+  tags_metadata_path: "${asset:tags_2026.json}"  # Tag id/name table defining the descriptor vocabulary
+  ranked_statuses: [1, 2]  # List of ranked statuses to include in the dataset (-2 = graveyard, -1 = wip, 0 = pending, 1 = ranked, 2 = approved, 3 = qualified, 4 = loved)
+  dataset_subset: null  # Subset of the dataset to use for web dataset
+  train_dataset_streaming: true  # Use streaming mode for training dataset
+  test_dataset_streaming: false  # Use streaming mode for testing/validation dataset
+
+dataloader:             # Dataloader settings
+  num_workers: 8
+  pin_memory: true
+  drop_last: false
+  balancer_buffer_size: 0  # Buffer size for the dataset balancer. Set to 0 to disable balancing.
+  balancer_prefetch_factor: 0.5  # Prefetch factor for the dataloader when using the dataset balancer. Determines how much of the balancer buffer is prefetched into the dataloader buffer.
+
+optim:                  # Optimizer settings
+  name: muon            # muon (Muon + AdamW for embeddings/heads) or adamw
+  base_lr: 2e-2         # Should be scaled with the number of devices present
+  base_lr_2: 3e-4        # Secondary learning rate for the internal optimizer
+  batch_size: 129       # This is the batch size per GPU
+  total_steps: 65536
+  warmup_steps: 10000
+  sustain_steps: 0      # Steps to sustain the learning rate after warmup
+  lr_scheduler: cosine
+  weight_decay: 0.0
+  grad_clip: 1.0
+  grad_acc: 3
+  final_cosine: 1e-5
+
+eval:                   # Evaluation settings 
+  every_steps: 1000
+  steps: 500
+
+checkpoint:             # Checkpoint settings
+  every_steps: 5000
+  local_total_limit: 2  # Number of local Accelerate checkpoints to retain on disk
+  cleanup_wandb_cache_before_save: true
+  wandb_cache_cleanup_size: '1GB'
+
+logging:                # Logging settings
+  log_with: 'wandb'     # Logging service (wandb/tensorboard)
+  every_steps: 10
+  grad_l2: true
+  weights_l2: true
+  mode: 'online'
+
+lora:
+  r: 64
+  lora_alpha: 128
+  target_modules: ['k_proj', 'v_proj', 'q_proj', 'out_proj']
+  lora_dropout: 0.05
+  bias: "none"
+  init_lora_weights: "pissa"
+
+hydra:
+  job:
+    chdir: True
+  run:
+    dir: ./logs/${now:%Y-%m-%d}/${now:%H-%M-%S}

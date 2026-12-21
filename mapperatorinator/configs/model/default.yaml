@@ -1,0 +1,18 @@
+# VarWhisper backbone + log-mel spectrogram settings (see config.ModelConfig)
+rope_scaling:
+  rope_type: "default"
+  factor: 1.0
+attention_bias: true
+global_attn_every_n_layers: 1
+local_attention: 128
+local_rope_theta: 10000
+global_rope_theta: 10000
+
+spectrogram:
+  sample_rate: 16000
+  hop_length: 128
+  n_fft: 1024
+  n_mels: 128
+  f_min: 20
+  f_max: 8000
+  pad_mode: 'reflect'
