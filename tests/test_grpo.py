@@ -514,6 +514,41 @@ class Tests(unittest.TestCase):
             )
         self.assertAlmostEqual(cfg.label_smoothing, 0.15, places=6)
 
+    def test_rhythm_stacking_reward_penalizes_burst_spam_and_zero_px_stacks(self):
+        from mapperatorinator.rl.grpo import Hit, reward_breakdown
+
+        # Clean 1/2-beat reference (200 ms spacing, well-spaced positions).
+        ref = [Hit(1000 + i * 200, 100 + (i % 5) * 70, 120 + (i // 5) * 60, "circle") for i in range(16)]
+        exact = reward_breakdown(ref, 0, ref, use_rosu=False)
+        self.assertAlmostEqual(exact["rhythm"], 1.0, places=6)
+        self.assertAlmostEqual(exact["total"], 1.0, places=6)
+
+        # Unsolicited 1/4-beat doubles/triples/streams spam on the same time range.
+        spam = []
+        for i in range(8):
+            t0 = 1000 + i * 400
+            for j in range(4):
+                spam.append(Hit(t0 + j * 90, 100 + ((i + j) % 5) * 60, 140 + (i % 3) * 60, "circle"))
+        bd_spam = reward_breakdown(spam, 0, ref, use_rosu=False)
+        self.assertGreater(bd_spam["fast_rate"], 0.6)
+        self.assertLess(bd_spam["rhythm"], 0.4)
+
+        # Identical burst timings, but collapsed into 0-px stacks vs properly spaced stream.
+        spaced_burst = [
+            Hit(1000 + i * 90, 100 + i * 28, 180 + (i % 3) * 20, "circle")
+            for i in range(10)
+        ]
+        stacked_burst = [
+            Hit(1000 + i * 90, 200, 180, "circle")
+            for i in range(10)
+        ]
+        bd_spaced = reward_breakdown(spaced_burst, 0, spaced_burst, use_rosu=False)
+        bd_stacked = reward_breakdown(stacked_burst, 0, spaced_burst, use_rosu=False)
+        self.assertAlmostEqual(bd_spaced["rhythm"], 1.0, places=6)
+        self.assertGreater(bd_stacked["stack_rate"], 0.9)
+        self.assertLess(bd_stacked["rhythm"], 0.7)
+        self.assertLess(bd_stacked["total"], bd_spaced["total"] - 0.1)
+
 
 if __name__ == "__main__":
     unittest.main()

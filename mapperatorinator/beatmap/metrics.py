@@ -209,21 +209,29 @@ def sr_pp_reward(
 ) -> dict[str, float]:
     """Bounded (0, 1] SR accuracy, PP/skill balance, and peak-strain spike guard scores."""
     sr_err = cand.stars - ref.stars
-    sr_scale = max(0.5, 0.25 * ref.stars)
+    sr_scale = max(0.35, 0.15 * ref.stars)
     sr_score = math.exp(-abs(sr_err) / sr_scale)
 
-    # Extra penalty for local spikes that overshoot both the reference section and target map SR.
+    # Extra penalties when drifting sharply above the target ceiling or below the target floor.
     if target_sr is not None and math.isfinite(target_sr) and target_sr > 0.0:
         ceiling = max(float(target_sr), ref.stars) + 0.35
         if cand.stars > ceiling:
             sr_score *= math.exp(-(cand.stars - ceiling) / 0.5)
+        floor = min(float(target_sr), ref.stars) - 0.50
+        if cand.stars < floor:
+            sr_score *= math.exp(-(floor - cand.stars) / 0.6)
 
     pp_err = cand.pp - ref.pp
     pp_mag = math.exp(-abs(math.log1p(cand.pp) - math.log1p(ref.pp)) / 0.6)
 
-    cand_ratio = cand.aim / max(1e-4, cand.aim + cand.speed)
-    ref_ratio = ref.aim / max(1e-4, ref.aim + ref.speed)
-    balance = math.exp(-abs(cand_ratio - ref_ratio) / 0.20)
+    cand_total_skill = max(1e-4, cand.aim + cand.speed + cand.reading)
+    ref_total_skill = max(1e-4, ref.aim + ref.speed + ref.reading)
+    skill_l1 = (
+        abs(cand.aim / cand_total_skill - ref.aim / ref_total_skill)
+        + abs(cand.speed / cand_total_skill - ref.speed / ref_total_skill)
+        + abs(cand.reading / cand_total_skill - ref.reading / ref_total_skill)
+    ) * 0.5
+    balance = math.exp(-skill_l1 / 0.20)
 
     cand_peak = max(cand.max_aim_strain, cand.max_speed_strain)
     ref_peak = max(ref.max_aim_strain, ref.max_speed_strain, 1.0)

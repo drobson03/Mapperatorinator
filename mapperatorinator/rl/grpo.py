@@ -1,7 +1,7 @@
 """Group-relative policy updates for V32 osu!standard MAP continuations."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
-from math import cos, dist, pi, sqrt
+from math import cos, dist, exp, pi, sqrt
 from pathlib import Path
 from statistics import mean
 
@@ -23,8 +23,8 @@ MODEL_CONDITION_KEYS = ("frames", "difficulty", "diff_params", *AUDIO_META_KEYS)
 # Condition entries consumed by `forward` / reward / feature code rather than passed to the model.
 CONTROL_KEYS = ("aux_features", "active_aux", "active_diff_cond", "target_sr", *AUDIO_META_KEYS)
 REWARD_KEYS = (
-    "total", "timing", "density", "flow", "variety",
-    "sr", "pp", "sr_err", "sr_abs_err", "pp_err", "penalty", "valid",
+    "total", "timing", "density", "flow", "variety", "rhythm",
+    "sr", "pp", "sr_err", "sr_abs_err", "pp_err", "fast_rate", "stack_rate", "penalty", "valid",
 )
 
 
@@ -140,6 +140,84 @@ def movement(notes):
             for a, b in zip(notes, notes[1:])]
 
 
+def rhythm_stacking_metrics(notes, *, fast_ms: int = 140, stack_px: float = 8.0):
+    """Measure fast-gap (<=1/4 burst/stream) rate, 0-px stacked fast rate, max stack run, and burst run rates."""
+    n = len(notes)
+    if n < 2:
+        return dict(fast_rate=0.0, stack_rate=0.0, max_stack_run=1 if n else 0, doubles=0.0, triples=0.0, streams=0.0)
+
+    n_gaps = n - 1
+    n_fast = 0
+    n_stacked_fast = 0
+    cur_fast = 0
+    cur_stack = 1
+    max_stack_run = 1
+    runs = {2: 0, 3: 0, 4: 0}
+
+    for a, b in zip(notes, notes[1:]):
+        dt = b.ms - a.ms
+        d = dist((a.x, a.y), (b.x, b.y))
+        is_fast = 0 < dt <= fast_ms
+        is_stacked = d < stack_px
+        if is_stacked:
+            cur_stack += 1
+            if cur_stack > max_stack_run:
+                max_stack_run = cur_stack
+        else:
+            cur_stack = 1
+        if is_fast:
+            n_fast += 1
+            cur_fast += 1
+            if is_stacked:
+                n_stacked_fast += 1
+        elif cur_fast > 0:
+            run_len = cur_fast + 1
+            runs[2 if run_len == 2 else 3 if run_len == 3 else 4] += 1
+            cur_fast = 0
+    if cur_fast > 0:
+        run_len = cur_fast + 1
+        runs[2 if run_len == 2 else 3 if run_len == 3 else 4] += 1
+
+    return dict(
+        fast_rate=n_fast / n_gaps,
+        stack_rate=n_stacked_fast / n_gaps,
+        max_stack_run=max_stack_run,
+        doubles=runs[2] / n,
+        triples=runs[3] / n,
+        streams=runs[4] / n,
+    )
+
+
+def rhythm_stacking_score(notes, target):
+    """Bounded (0, 1] score penalizing excess 1/4-beat burst spam and 0-px stacked bursts relative to target."""
+    cand = rhythm_stacking_metrics(notes)
+    ref = rhythm_stacking_metrics(target)
+
+    # Penalize unsolicited burst/stream spam harder than slightly sparser rhythms.
+    fast_over = max(0.0, cand["fast_rate"] - ref["fast_rate"])
+    fast_under = max(0.0, ref["fast_rate"] - cand["fast_rate"])
+    burst_score = exp(-(1.5 * fast_over + 0.6 * fast_under) / 0.12)
+
+    # Penalize 0-px stacked fast bursts and long identical-coordinate stacks.
+    stk_over = max(0.0, cand["stack_rate"] - ref["stack_rate"])
+    stk_under = max(0.0, ref["stack_rate"] - cand["stack_rate"])
+    stack_score = exp(-(1.5 * stk_over + 0.5 * stk_under) / 0.08)
+    excess_stack_run = max(0, cand["max_stack_run"] - max(2, ref["max_stack_run"]))
+    if excess_stack_run > 0:
+        stack_score *= exp(-0.5 * excess_stack_run)
+
+    # Match double / triple / 4+ stream rates per hit.
+    run_err = (
+        abs(cand["doubles"] - ref["doubles"])
+        + abs(cand["triples"] - ref["triples"])
+        + 1.5 * abs(cand["streams"] - ref["streams"])
+    )
+    run_score = exp(-run_err / 0.10)
+
+    rhythm = (burst_score ** 0.45) * (stack_score ** 0.35) * (run_score ** 0.20)
+    return rhythm, cand["fast_rate"], cand["stack_rate"]
+
+
 def reward_breakdown(
     notes,
     errors,
@@ -170,11 +248,22 @@ def reward_breakdown(
                             for a, b in zip(seq, seq[1:])}
     a, b = patterns(notes), patterns(target)
     variety = len(a & b) / max(1, len(a | b))
+    rhythm, fast_rate, stack_rate = rhythm_stacking_score(notes, target)
     errors += sum(not (0 <= h.x <= 512 and 0 <= h.y <= 384) for h in notes)
     errors += sum(b.ms <= a.ms for a, b in zip(notes, notes[1:]))
     penalty = min(1.0, errors / len(notes))
 
-    result.update(timing=timing, density=density, flow=flow, variety=variety, penalty=penalty, valid=1.0)
+    result.update(
+        timing=timing,
+        density=density,
+        flow=flow,
+        variety=variety,
+        rhythm=rhythm,
+        fast_rate=fast_rate,
+        stack_rate=stack_rate,
+        penalty=penalty,
+        valid=1.0,
+    )
 
     rosu = None
     if use_rosu and len(notes) >= 2 and len(target) >= 2:
@@ -187,16 +276,24 @@ def reward_breakdown(
         result.update(sr=rosu["sr_score"], pp=rosu["pp_score"],
                       sr_err=rosu["sr_err"], sr_abs_err=rosu["sr_abs_err"], pp_err=rosu["pp_err"])
         result["total"] = (
-            .30 * timing
-            + .15 * density
-            + .15 * flow
-            + .10 * variety
+            .25 * timing
+            + .12 * density
+            + .12 * flow
+            + .08 * variety
+            + .13 * rhythm
             + .18 * result["sr"]
             + .12 * result["pp"]
             - penalty
         )
     else:
-        result["total"] = .45 * timing + .2 * density + .2 * flow + .15 * variety - penalty
+        result["total"] = (
+            .38 * timing
+            + .17 * density
+            + .17 * flow
+            + .12 * variety
+            + .16 * rhythm
+            - penalty
+        )
     return result
 
 

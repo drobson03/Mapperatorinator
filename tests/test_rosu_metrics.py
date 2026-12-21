@@ -92,6 +92,11 @@ class TestRosuMetricsAndAnchor(unittest.TestCase):
         self.assertLess(mismatch["pp_score"], 0.6)
         self.assertGreater(mismatch["sr_err"], 2.0)
 
+        # Undershooting a harder reference/target SR is also sharply penalized.
+        undershoot = sr_pp_reward(easy_m, jump_m, target_sr=jump_m.stars)
+        self.assertLess(undershoot["sr_score"], 0.1)
+        self.assertLess(undershoot["sr_err"], -2.0)
+
         # reward_breakdown stays 1.0 for identical hit sequence and drops sharply on SR mismatch.
         exact_bd = reward_breakdown(easy, 0, easy, target_sr=easy_m.stars)
         self.assertAlmostEqual(exact_bd["total"], 1.0, places=6)
