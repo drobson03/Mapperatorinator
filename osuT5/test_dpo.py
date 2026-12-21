@@ -16,12 +16,14 @@ from osuT5.dpo import (
     dpo_step,
     extract_hq_audio_segment,
     sample_candidates,
+    segments_logp,
     sequence_logp,
+    simpo_loss,
     write_wav_segment,
 )
 from osuT5.event import ContextType, Event, EventType as E
 from osuT5.grpo import build_optimizer
-from rlhf import load_active_ratings, make_rater_handler
+from rlhf import build_parser, load_active_ratings, make_rater_handler
 from test_grpo import tiny_base
 from train_grpo import config, load_or_init_model
 
@@ -168,6 +170,96 @@ class DpoTests(unittest.TestCase):
         self.assertGreater(m1.gate_grad_norm, 0.0)
         self.assertGreater(m2.margin, m1.margin)
         self.assertLess(m2.loss, m1.loss)
+
+    def test_simpo_loss_and_anchored_step(self):
+        torch.manual_seed(29)
+        loss_win, acc_win, margin_win, _, _ = simpo_loss(
+            torch.tensor(-1.0), torch.tensor(-1.5), beta=2.0, gamma=0.3
+        )
+        loss_lose, acc_lose, _, _, _ = simpo_loss(
+            torch.tensor(-1.5), torch.tensor(-1.0), beta=2.0, gamma=0.3
+        )
+        self.assertEqual(acc_win.item(), 1.0)
+        self.assertEqual(acc_lose.item(), 0.0)
+        self.assertAlmostEqual(margin_win.item(), 1.0, places=5)
+        self.assertLess(loss_win.item(), loss_lose.item())
+        # gamma keeps a nonzero loss even when the chosen map is already ahead.
+        loss_tied, _, _, _, _ = simpo_loss(torch.tensor(-1.0), torch.tensor(-1.0), beta=2.0, gamma=0.3)
+        self.assertGreater(loss_tied.item(), float(torch.log(torch.tensor(2.0))))
+
+        args = config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(base, args, names=["parakeet"], decoder_only=True, device="cpu")
+        with torch.no_grad():
+            model.audio_fusion.gates["parakeet"].fill_(0.05)
+            encoded = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+        cond = {"encoder_outputs": encoded, "aux_features": {"parakeet": torch.randn(1, 3, 1024)}}
+        prefix = torch.tensor([[1, 3]])
+        # Unequal lengths: SimPO must not need reference log-probs and must stay length-normalized.
+        pair = {
+            "prefix": prefix,
+            "conditions": cond,
+            "chosen": torch.tensor([5, 6, 7, 8, 5, 6]),
+            "rejected": torch.tensor([6, 5, 8]),
+        }
+        optimizer = build_optimizer(model, lr=1e-2, proj_lr=1e-2, gate_lr=5e-2)
+        m1 = dpo_step(model, optimizer, [pair], 0, beta=2.0, label_smoothing=0.0,
+                      loss_type="simpo", gamma=0.3, nll_weight=0.1)
+        m2 = dpo_step(model, optimizer, [pair], 0, beta=2.0, label_smoothing=0.0,
+                      loss_type="simpo", gamma=0.3, nll_weight=0.1)
+        self.assertGreater(m1.lora_grad_norm, 0.0)
+        self.assertGreater(m1.nll_chosen, 0.0)
+        self.assertEqual(m1.kl_chosen, 0.0)
+        self.assertGreater(m2.margin, m1.margin)
+        self.assertLess(m2.loss, m1.loss)
+        self.assertLess(m2.nll_chosen, m1.nll_chosen)
+        with self.assertRaises(ValueError):
+            dpo_step(model, optimizer, [pair], 0, loss_type="dpo")
+
+    def test_segmented_pair_gradient_matches_single_pass(self):
+        torch.manual_seed(31)
+        args = config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(base, args, names=[], decoder_only=True, device="cpu")
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "lora_B" in name:
+                    param.normal_(0, 0.05)
+            enc1 = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+            enc2 = base.get_encoder()(input_features=torch.full((1, 4, 16), 0.5), return_dict=True)
+        seg = lambda enc, prefix, acts: {
+            "prefix": torch.tensor([prefix]), "conditions": {"encoder_outputs": enc}, "actions": torch.tensor(acts)
+        }
+        chosen = [seg(enc1, [1, 3], [5, 6, 7]), seg(enc2, [1, 3, 5], [8, 5, 6, 7])]
+        rejected = [seg(enc1, [1, 3], [6, 5]), seg(enc2, [1, 3, 6], [7, 8, 8])]
+        kw = dict(beta=2.0, label_smoothing=0.0, loss_type="simpo", gamma=0.3, nll_weight=0.1)
+
+        def grads_after(pair):
+            optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.0)
+            dpo_step(model, optimizer, [pair], 0, max_grad_norm=1e9, **kw)
+            return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+        g_seg = grads_after({"chosen_segments": chosen, "rejected_segments": rejected})
+        # Reference: same loss computed in one differentiable pass.
+        model.zero_grad(set_to_none=True)
+        sw, mw = segments_logp(model, chosen, 0)
+        sl, ml = segments_logp(model, rejected, 0)
+        loss, *_ = simpo_loss(mw, ml, beta=2.0, gamma=0.3, label_smoothing=0.0)
+        (loss + 0.1 * -mw).backward()
+        g_ref = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        self.assertTrue(g_ref)
+        self.assertEqual(set(g_seg), set(g_ref))
+        for name in g_ref:
+            torch.testing.assert_close(g_seg[name], g_ref[name], rtol=1e-4, atol=1e-6)
+
+    def test_train_cli_accepts_multiple_pair_dirs(self):
+        opts = build_parser().parse_args(["train", "pairs-v1", "pairs-v2", "pairs-v3", "out", "--aux", "all"])
+        self.assertEqual([p.name for p in opts.pairs_dirs], ["pairs-v1", "pairs-v2", "pairs-v3"])
+        self.assertEqual(opts.output.name, "out")
+        self.assertEqual(opts.loss, "simpo")
+        self.assertAlmostEqual(opts.nll_weight, 0.1)
 
     def test_rater_server_blind_swap_and_undo(self):
         with TemporaryDirectory() as tmp:

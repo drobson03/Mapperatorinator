@@ -372,6 +372,7 @@
       </div>
       <div class="meta-right">
         <label class="toggle"><input type="checkbox" id="chk-loop" checked> Loop</label>
+        <label class="toggle" title="Visual offset. Raise it if circles look early compared to the music (e.g. Bluetooth headphones); lower it if they look late. Hit ticks are always locked to the music.">Offset <input type="number" id="inp-offset" value="0" step="5" style="width: 4.5em;"> ms</label>
         <button id="btn-speed" onclick="toggleSpeed()">1.00×</button>
       </div>
     </div>
@@ -448,12 +449,147 @@ let state = {
   ticks: "off",    // "off" | "A" | "B" | "REF"
   speed: 1.0,
   audioCtx: null,
-  firedHits: new Set(),
-  lastAudioMs: -1e9,
   styledCache: {},
+  visualOffsetMs: 0,
 };
 
-const audioEl = document.getElementById("audio");
+// Sample-accurate Web Audio playback. Visuals follow the *audible* output position
+// (context clock minus output latency) and hit ticks are scheduled on the same clock
+// as the music, so neither drifts with coarse <audio>.currentTime updates.
+const player = {
+  buffer: null,
+  source: null,
+  paused: true,
+  offset: 0,          // clip seconds where playback (re)starts
+  startCtx: 0,        // AudioContext time at which `offset` is played
+  rate: 1.0,
+  loadToken: 0,
+  onended: null,
+  tickHorizon: 0,     // clip seconds up to which ticks are scheduled
+  liveTicks: [],
+
+  ctx() { ensureAudioCtx(); return state.audioCtx; },
+
+  async load(url) {
+    const token = ++this.loadToken;
+    this.stop();
+    this.buffer = null;
+    this.offset = 0;
+    const resp = await fetch(url, { cache: "no-store" });
+    const data = await resp.arrayBuffer();
+    const buf = await this.ctx().decodeAudioData(data);
+    if (token === this.loadToken) this.buffer = buf;
+  },
+
+  get duration() { return this.buffer ? this.buffer.duration : 0; },
+
+  scheduledTime() {
+    if (this.paused || !state.audioCtx) return this.offset;
+    return this.offset + Math.max(0, state.audioCtx.currentTime - this.startCtx) * this.rate;
+  },
+
+  audibleTime() {
+    if (this.paused || !state.audioCtx) return this.offset;
+    const ctx = state.audioCtx;
+    let ctxNow = ctx.currentTime - (ctx.outputLatency || 0) - (ctx.baseLatency || 0);
+    if (typeof ctx.getOutputTimestamp === "function") {
+      const ts = ctx.getOutputTimestamp();
+      if (ts && ts.performanceTime > 0 && ts.contextTime > 0) {
+        ctxNow = ts.contextTime + (performance.now() - ts.performanceTime) / 1000.0;
+      }
+    }
+    const t = this.offset + (ctxNow - this.startCtx) * this.rate - state.visualOffsetMs / 1000.0;
+    return Math.max(0, Math.min(this.duration, t));
+  },
+
+  play() {
+    if (!this.buffer || !this.paused) return;
+    const ctx = this.ctx();
+    if (this.offset >= this.duration - 0.01) this.offset = 0;
+    const src = ctx.createBufferSource();
+    src.buffer = this.buffer;
+    src.playbackRate.value = this.rate;
+    src.connect(ctx.destination);
+    this.startCtx = ctx.currentTime + 0.05;
+    src.onended = () => {
+      if (this.source !== src) return;
+      this.source = null;
+      this.paused = true;
+      this.offset = this.duration;
+      this.clearTicks();
+      if (this.onended) this.onended();
+    };
+    src.start(this.startCtx, this.offset);
+    this.source = src;
+    this.paused = false;
+    this.tickHorizon = this.offset;
+  },
+
+  pause() {
+    if (this.paused) return;
+    this.offset = Math.min(this.duration, this.scheduledTime());
+    this.stop();
+  },
+
+  stop() {
+    const src = this.source;
+    this.source = null;
+    this.paused = true;
+    if (src) {
+      src.onended = null;
+      try { src.stop(); } catch (e) {}
+    }
+    this.clearTicks();
+  },
+
+  seek(sec) {
+    const wasPlaying = !this.paused;
+    this.pause();
+    this.offset = Math.max(0, Math.min(this.duration, sec));
+    if (wasPlaying) this.play();
+  },
+
+  setRate(rate) {
+    const wasPlaying = !this.paused;
+    this.pause();
+    this.rate = rate;
+    if (wasPlaying) this.play();
+  },
+
+  scheduleTicks() {
+    if (this.paused || !state.pair || state.ticks === "off" || !state.audioCtx) return;
+    const objs = state.styledCache[state.ticks] || [];
+    const ctx = state.audioCtx;
+    const horizon = this.scheduledTime() + 0.25 * this.rate;
+    const startMs = state.pair.audio_start_ms;
+    for (const o of objs) {
+      const sec = (o.ms - startMs) / 1000.0;
+      if (sec < this.tickHorizon || sec >= horizon) continue;
+      const when = this.startCtx + (sec - this.offset) / this.rate;
+      if (when < ctx.currentTime) continue;
+      this.liveTicks.push(playTick(o.kind === "slider", when));
+    }
+    this.tickHorizon = Math.max(this.tickHorizon, horizon);
+    this.liveTicks = this.liveTicks.filter(t => t.end > ctx.currentTime);
+  },
+
+  resetTicks() {
+    this.clearTicks();
+    this.tickHorizon = this.scheduledTime();
+  },
+
+  clearTicks() {
+    for (const t of this.liveTicks) {
+      try { t.osc.stop(); } catch (e) {}
+    }
+    this.liveTicks = [];
+  },
+};
+
+try {
+  const saved = Number(window.localStorage.getItem("rlhf-visual-offset-ms"));
+  if (Number.isFinite(saved)) state.visualOffsetMs = saved;
+} catch (e) {}
 const canvasLeft = document.getElementById("stage-left");
 const ctxLeft = canvasLeft.getContext("2d");
 const canvasRight = document.getElementById("stage-right");
@@ -470,9 +606,8 @@ function ensureAudioCtx() {
   }
 }
 
-function playTick(isSlider) {
-  if (!state.audioCtx) return;
-  const now = state.audioCtx.currentTime;
+function playTick(isSlider, when) {
+  const now = when;
   const osc = state.audioCtx.createOscillator();
   const gain = state.audioCtx.createGain();
   osc.type = isSlider ? "triangle" : "sine";
@@ -484,6 +619,7 @@ function playTick(isSlider) {
   gain.connect(state.audioCtx.destination);
   osc.start(now);
   osc.stop(now + 0.055);
+  return { osc, end: now + 0.06 };
 }
 
 function styleObjects(objs) {
@@ -508,7 +644,7 @@ function countsText(objs) {
 
 function currentSongMs() {
   if (!state.pair) return 0;
-  return state.pair.audio_start_ms + audioEl.currentTime * 1000.0;
+  return state.pair.audio_start_ms + player.audibleTime() * 1000.0;
 }
 
 function updateStats(stats) {
@@ -586,8 +722,7 @@ function setView(mode) {
 
 function setTicks(mode) {
   state.ticks = mode;
-  state.firedHits.clear();
-  state.lastAudioMs = currentSongMs();
+  player.resetTicks();
   updateViewChrome();
 }
 
@@ -598,7 +733,7 @@ function cycleTicks() {
 }
 
 async function loadNext() {
-  audioEl.pause();
+  player.stop();
   const resp = await fetch("/api/next");
   const data = await resp.json();
   updateStats(data.stats);
@@ -618,8 +753,6 @@ async function loadNext() {
     B: styleObjects(data.pair.objects_b),
     REF: styleObjects(data.pair.objects_ref),
   };
-  state.firedHits.clear();
-  state.lastAudioMs = -1e9;
 
   document.getElementById("pair-id").textContent = `Pair ${data.pair.id}`;
   document.getElementById("pair-diff").textContent = `${Number(data.pair.difficulty || 0).toFixed(2)}★`;
@@ -631,9 +764,8 @@ async function loadNext() {
   document.getElementById("view-ref").classList.toggle("hidden", !hasRef);
   if (!hasRef && state.view === "REF") state.view = "sbs";
 
-  audioEl.src = `/audio/${encodeURIComponent(data.pair.id)}.wav?t=${Date.now()}`;
-  audioEl.playbackRate = state.speed;
-  audioEl.currentTime = 0;
+  player.rate = state.speed;
+  await player.load(`/audio/${encodeURIComponent(data.pair.id)}.wav?t=${Date.now()}`);
   scrubber.max = Math.max(100, Math.round(data.pair.audio_duration_ms));
   scrubber.value = 0;
   document.getElementById("time-end").textContent = `${(data.pair.audio_duration_ms / 1000).toFixed(2)}s`;
@@ -644,33 +776,30 @@ async function loadNext() {
 function togglePlay() {
   if (!state.pair) return;
   ensureAudioCtx();
-  if (audioEl.paused) {
-    audioEl.playbackRate = state.speed;
-    audioEl.play().catch(() => {});
+  if (player.paused) {
+    player.play();
   } else {
-    audioEl.pause();
+    player.pause();
   }
 }
 
 function replayCurrent() {
   if (!state.pair) return;
   ensureAudioCtx();
-  state.firedHits.clear();
-  state.lastAudioMs = -1e9;
-  audioEl.currentTime = 0;
-  audioEl.playbackRate = state.speed;
-  audioEl.play().catch(() => {});
+  player.stop();
+  player.offset = 0;
+  player.play();
 }
 
 function toggleSpeed() {
   state.speed = state.speed === 1.0 ? 0.75 : 1.0;
-  audioEl.playbackRate = state.speed;
+  player.setRate(state.speed);
   document.getElementById("btn-speed").textContent = `${state.speed.toFixed(2)}×`;
 }
 
 async function submitVote(choice) {
   if (!state.pair) return;
-  audioEl.pause();
+  player.stop();
   await fetch("/api/rate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -680,23 +809,31 @@ async function submitVote(choice) {
 }
 
 async function undoLast() {
-  audioEl.pause();
+  player.stop();
   await fetch("/api/undo", { method: "POST" });
   await loadNext();
 }
 
-audioEl.addEventListener("ended", () => {
+player.onended = () => {
   if (document.getElementById("chk-loop").checked && state.pair) {
     replayCurrent();
   }
-});
+};
 
 scrubber.addEventListener("input", () => {
   if (!state.pair) return;
-  audioEl.currentTime = Number(scrubber.value) / 1000.0;
-  state.firedHits.clear();
-  state.lastAudioMs = currentSongMs();
+  player.seek(Number(scrubber.value) / 1000.0);
 });
+
+const offsetInput = document.getElementById("inp-offset");
+offsetInput.value = String(state.visualOffsetMs);
+offsetInput.addEventListener("input", () => {
+  const v = Number(offsetInput.value);
+  state.visualOffsetMs = Number.isFinite(v) ? v : 0;
+  try { window.localStorage.setItem("rlhf-visual-offset-ms", String(state.visualOffsetMs)); } catch (e) {}
+});
+
+setInterval(() => player.scheduleTicks(), 25);
 
 document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT") return;
@@ -942,26 +1079,14 @@ function draw() {
   }
 
   const t = currentSongMs();
-  const relMs = audioEl.currentTime * 1000.0;
-  if (!audioEl.paused) {
+  player.scheduleTicks();
+  const relMs = player.audibleTime() * 1000.0;
+  if (!player.paused) {
     scrubber.value = Math.round(relMs);
   }
   document.getElementById("time-cur").textContent = `${(relMs / 1000).toFixed(2)}s`;
-  document.getElementById("btn-play").innerHTML = audioEl.paused
+  document.getElementById("btn-play").innerHTML = player.paused
     ? 'Play (<kbd>Space</kbd>)' : 'Pause (<kbd>Space</kbd>)';
-
-  // Hitsound ticks for whichever side is selected
-  if (!audioEl.paused && state.ticks !== "off" && t >= state.lastAudioMs) {
-    const tickObjs = state.styledCache[state.ticks] || [];
-    for (let i = 0; i < tickObjs.length; i++) {
-      const o = tickObjs[i];
-      if (!state.firedHits.has(i) && o.ms >= state.lastAudioMs - 5 && o.ms <= t + 12) {
-        state.firedHits.add(i);
-        playTick(o.kind === "slider");
-      }
-    }
-  }
-  state.lastAudioMs = t;
 
   const diff = Number(state.pair.difficulty || 5.0);
   if (state.view === "sbs") {
