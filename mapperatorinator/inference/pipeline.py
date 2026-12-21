@@ -543,6 +543,7 @@ def generate(
                 in_context=args.in_context,
                 out_context=output_type,
                 beatmap_path=beatmap_path,
+                audio_path=audio_path,
                 extra_in_context=extra_in_context,
                 enc_hidden_cache=enc_hidden_cache,
                 verbose=verbose,

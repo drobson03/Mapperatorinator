@@ -91,8 +91,15 @@ def build_logits_processors(tokenizer, cfg_scale, timeshift_bias, temperature, l
 
 
 @torch.no_grad()
-def precompute_encoder_outputs(model, frames: torch.Tensor, diff_params: torch.Tensor | None = None,
-                               batch_size: int = 16) -> torch.Tensor:
+def precompute_encoder_outputs(
+    model,
+    frames: torch.Tensor,
+    diff_params: torch.Tensor | None = None,
+    batch_size: int = 16,
+    *,
+    audio_path: str | None = None,
+    frame_times_ms: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Run the encoder (mel + transformer encoder + optional fusion/difficulty conditioning) for all windows.
 
     The encoder is a pure function of the audio window + static conditioning, so
@@ -104,6 +111,8 @@ def precompute_encoder_outputs(model, frames: torch.Tensor, diff_params: torch.T
         frames: (N, L_raw) raw audio windows, fp32
         diff_params: difficulty-conditioner parameters, a single row (broadcast) or one row per window
         batch_size: chunk size for the encoder forward
+        audio_path: optional path to the original stereo audio file for song-level auxiliary encoders
+        frame_times_ms: optional (N,) window start timestamps in milliseconds
 
     Returns: (N, L_enc, D) tensor of encoder hidden states in input order, on
              CPU so long songs don't pin the whole song's encoder state in VRAM
@@ -131,22 +140,35 @@ def precompute_encoder_outputs(model, frames: torch.Tensor, diff_params: torch.T
             # A single parameter row is broadcast across the batch by the conditioner.
             if dp.ndim > 1 and dp.shape[0] > 1:
                 dp = dp[start:end]
-        hidden = encoder(frames[start:end].to(device), diff_params=dp, return_dict=True).last_hidden_state
+        enc_kwargs = {"diff_params": dp, "return_dict": True}
+        if audio_path is not None and frame_times_ms is not None:
+            enc_kwargs["audio_paths"] = [audio_path] * (end - start)
+            enc_kwargs["window_starts_ms"] = frame_times_ms[start:end]
+        hidden = encoder(frames[start:end].to(device), **enc_kwargs).last_hidden_state
         chunks.append(hidden.cpu())  # (b, L_enc, D)
 
     return torch.cat(chunks, dim=0)
 
 
 @torch.no_grad()
-def model_precompute_encoder(model, model_kwargs):
+def model_precompute_encoder(model, model_kwargs, *, audio_path: str | None = None):
     """Server-side handler for the precompute-encoder op. Returns ((N, L_enc, D)
     CPU tensor, stats)."""
+    if audio_path is None:
+        audio_path = model_kwargs.pop("audio_path", None)
+    frame_times_ms = model_kwargs.pop("frame_times_ms", None)
     model_kwargs = {k: v.to(model.device) if isinstance(v, torch.Tensor) else v for k, v in model_kwargs.items()}
     frames = model_kwargs['inputs']
 
     start_time = time.perf_counter()
-    hidden = precompute_encoder_outputs(model, frames, model_kwargs.get("diff_params"),
-                                        batch_size=frames.shape[0])  # returned on CPU
+    hidden = precompute_encoder_outputs(
+        model,
+        frames,
+        model_kwargs.get("diff_params"),
+        batch_size=frames.shape[0],
+        audio_path=audio_path,
+        frame_times_ms=frame_times_ms,
+    )  # returned on CPU
     elapsed_seconds = time.perf_counter() - start_time
 
     stats = {

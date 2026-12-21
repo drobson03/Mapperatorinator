@@ -264,7 +264,9 @@ class InferenceServer:
 
                 op = generate_kwargs.pop('op', None)
                 if op == PRECOMPUTE_ENCODER_OP:
-                    outputs, stats = model_precompute_encoder(self.model, model_kwargs)
+                    outputs, stats = model_precompute_encoder(
+                        self.model, model_kwargs, audio_path=generate_kwargs.get('audio_path')
+                    )
                 else:
                     outputs, stats = self._model_generate(model_kwargs, generate_kwargs)
                 generated_tokens_per_sample = stats.get('generated_tokens_per_sample', [])
@@ -474,14 +476,17 @@ class InferenceClient:
 
         raise RuntimeError(f"Failed to get a valid response after {max_retries} attempts.")
 
-    def precompute_encoder(self, model_kwargs):
+    def precompute_encoder(self, model_kwargs, *, audio_path=None):
         """Precompute encoder outputs for N windows on the server.
 
-        model_kwargs must hold 'inputs' (N, L_raw) plus optional 'diff_params'.
+        model_kwargs must hold 'inputs' (N, L_raw) plus optional 'diff_params' / 'frame_times_ms'.
         Returns an (N, L_enc, D) CPU tensor to pass
         per window as model_kwargs['encoder_outputs'] in generate requests.
         """
-        return self.generate(model_kwargs, {'op': PRECOMPUTE_ENCODER_OP})
+        gen_kwargs = {'op': PRECOMPUTE_ENCODER_OP}
+        if audio_path is not None:
+            gen_kwargs['audio_path'] = audio_path
+        return self.generate(model_kwargs, gen_kwargs)
 
     def ensure_server(self):
         """Ensure the background inference server is running.

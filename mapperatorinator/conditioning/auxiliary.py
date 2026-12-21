@@ -1,4 +1,5 @@
-"""Frozen 16 kHz audio feature providers and trainable V32 residual fusion."""
+"""Frozen 16 kHz / 44.1 kHz stereo audio feature providers and trainable V32 residual fusion."""
+from collections import OrderedDict
 import hashlib
 import os
 from pathlib import Path
@@ -9,17 +10,21 @@ from torch.nn import functional as F
 from safetensors.torch import load_file, save_file
 
 from mapperatorinator.atomic_io import atomic_write, load_weights, read_manifest, save_module
+from mapperatorinator.audio import load_stereo_audio_file
 from mapperatorinator.conditioning.bs_roformer import (
     BS_ROFORMER_REPO,
     BS_ROFORMER_REVISION,
+    SONG_STEM_FEATURE_DIM,
     STEM_FEATURE_DIM,
     TOPLINE_STEM_INDICES,
     VOCAL_STEM_INDEX,
+    extract_song_stem_features,
     extract_stem_features,
     gate_vocal_states,
     load_bs_roformer_sw,
     modulate_topline_states,
     separate_16k_stems,
+    separate_stereo_44k_to_16k,
 )
 
 # Checkpoints and feature layouts are part of the adapter and cache contract.
@@ -37,9 +42,28 @@ SOURCES = {
         f"ad09ba1c-{BS_ROFORMER_REVISION[:8]}",
         1024,
     ),
+    "song_stems": (
+        f"song-stereo+{BS_ROFORMER_REPO}",
+        f"v2-{BS_ROFORMER_REVISION[:8]}",
+        SONG_STEM_FEATURE_DIM,
+    ),
+    "song_topline": (
+        f"song-stereo+MuScriptor/muscriptor-small+{BS_ROFORMER_REPO}",
+        f"v2-8c127f60-{BS_ROFORMER_REVISION[:8]}",
+        768,
+    ),
+    "song_vocal": (
+        f"song-stereo+nvidia/parakeet-ctc-0.6b+{BS_ROFORMER_REPO}",
+        f"v2-ad09ba1c-{BS_ROFORMER_REVISION[:8]}",
+        1024,
+    ),
 }
 # Encoders whose features already live on a fixed, unnormalized energy/activity scale.
-UNNORMALIZED_SOURCES = frozenset({"stems", "topline", "vocal_speech"})
+UNNORMALIZED_SOURCES = frozenset({
+    "stems", "topline", "vocal_speech", "song_stems", "song_topline", "song_vocal",
+})
+# Encoders backed by full-song 44.1 kHz stereo separation + song-wide dynamics when audio_path is available.
+SONG_SOURCES = frozenset({"song_stems", "song_topline", "song_vocal"})
 VERSION = 1
 
 
@@ -138,14 +162,111 @@ def vocal_speech(device, *, shared=None):
             shared["parakeet_fn"] = parakeet(device)
         sep16 = get_stems(wave)
         vocal_wav = sep16[VOCAL_STEM_INDEX]
-        # Skip Parakeet completely on pure instrumental windows where vocals are silent.
-        if vocal_wav.pow(2).mean().sqrt().item() < 0.005:
-            expected_t = max(1, (vocal_wav.numel() + 1279) // 1280)
-            return torch.zeros(expected_t, SOURCES["vocal_speech"][2], dtype=torch.float32)
-        states = shared["parakeet_fn"](vocal_wav.cpu())
-        return gate_vocal_states(states, vocal_wav)
+        return _extract_vocal_states(shared["parakeet_fn"], vocal_wav)
 
     return extract
+
+
+def _extract_vocal_states(parakeet_fn, vocal_wav: torch.Tensor, *, chunk_samples: int = 30 * 16000) -> torch.Tensor:
+    """Run Parakeet in bounded-memory chunks on isolated vocals, skipping silent spans."""
+    wav = vocal_wav.detach().float().cpu().reshape(-1)
+    dim = SOURCES["vocal_speech"][2]
+    if wav.numel() == 0:
+        return torch.zeros(1, dim, dtype=torch.float32)
+    chunks = []
+    for chunk in wav.split(chunk_samples):
+        if chunk.pow(2).mean().sqrt().item() < 0.005:
+            expected_t = max(1, (chunk.numel() + 1279) // 1280)
+            chunks.append(torch.zeros(expected_t, dim, dtype=torch.float32))
+        else:
+            states = parakeet_fn(chunk)
+            chunks.append(gate_vocal_states(states, chunk.to(states.device)).cpu())
+    return torch.cat(chunks, dim=0).contiguous()
+
+
+def _extract_song_stems_and_mix(device, shared, audio_path: str, speed: float):
+    """Separate a full 44.1 kHz stereo audio file once per (audio_path, speed) and reuse across song sources."""
+    key = (str(Path(audio_path).resolve()), round(float(speed), 5))
+    cached = shared.get("last_song_stems")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    if "separator" not in shared:
+        repo, revision, _ = SOURCES["stems"]
+        shared["separator"] = load_bs_roformer_sw(device, repo=repo, revision=revision)
+    stereo_44k = torch.from_numpy(
+        load_stereo_audio_file(audio_path, sample_rate=shared["separator"].sample_rate, speed=float(speed), normalize=True)
+    )
+    sep16, mix16 = separate_stereo_44k_to_16k(shared["separator"], stereo_44k, target_sample_rate=16000)
+    shared["last_song_stems"] = (key, (sep16, mix16))
+    return sep16, mix16
+
+
+def _extract_song_feature_track(name: str, device, shared, audio_path: str, speed: float) -> tuple[torch.Tensor, float]:
+    """Extract a full-song feature tensor `(T_song, D)` and its duration in ms."""
+    sep16, mix16 = _extract_song_stems_and_mix(device, shared, audio_path, speed)
+    duration_ms = float(mix16.numel()) * 1000.0 / 16000.0
+    if name == "song_stems":
+        feats = extract_song_stem_features(sep16.to(device), mix16.to(device)).cpu()
+    elif name == "song_topline":
+        if "muscriptor_fn" not in shared:
+            shared["muscriptor_fn"] = muscriptor(device)
+        topline_wav = sep16[list(TOPLINE_STEM_INDICES)].sum(dim=0)
+        states = shared["muscriptor_fn"](topline_wav)
+        feats = modulate_topline_states(states, topline_wav.to(states.device)).cpu()
+    elif name == "song_vocal":
+        if "parakeet_fn" not in shared:
+            shared["parakeet_fn"] = parakeet(device)
+        feats = _extract_vocal_states(shared["parakeet_fn"], sep16[VOCAL_STEM_INDEX]).cpu()
+    else:
+        raise ValueError(f"Unknown song-level auxiliary encoder: {name}")
+    return feats.float().contiguous(), duration_ms
+
+
+def slice_song_track(
+    track: torch.Tensor,
+    song_duration_ms: float,
+    start_ms: float,
+    window_samples: int,
+    *,
+    sample_rate: int = 16000,
+) -> torch.Tensor:
+    """Slice a fixed-length window out of a full-song feature track `(T_song, D)`."""
+    t_song, dim = track.shape
+    if t_song == 0 or song_duration_ms <= 0.0:
+        return torch.zeros(1, dim, dtype=torch.float32)
+    fps = t_song / (song_duration_ms / 1000.0)
+    win_dur_s = float(window_samples) / float(sample_rate)
+    expected = max(1, int(round(win_dur_s * fps)))
+    start_idx = int(round((float(start_ms) / 1000.0) * fps))
+    end_idx = start_idx + expected
+
+    pad_left = max(0, -start_idx)
+    pad_right = max(0, end_idx - t_song)
+    lo = max(0, start_idx)
+    hi = min(t_song, end_idx)
+    if lo >= hi:
+        return torch.zeros(expected, dim, dtype=torch.float32)
+    chunk = track[lo:hi]
+    if pad_left > 0 or pad_right > 0:
+        chunk = F.pad(chunk, (0, 0, pad_left, pad_right))
+    if chunk.shape[0] != expected:
+        if chunk.shape[0] > expected:
+            chunk = chunk[:expected]
+        else:
+            chunk = F.pad(chunk, (0, 0, 0, expected - chunk.shape[0]))
+    return chunk.contiguous()
+
+
+def _file_digest(audio_path: str, speed: float) -> str:
+    h = hashlib.sha256()
+    with open(audio_path, "rb") as handle:
+        while True:
+            chunk = handle.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    h.update(f":speed={float(speed):.5f}".encode("ascii"))
+    return h.hexdigest()
 
 
 def rms(x):
@@ -154,12 +275,59 @@ def rms(x):
 
 class Features:
     """Load frozen models lazily. A warm cache needs no auxiliary model memory."""
-    def __init__(self, names, directory=None, *, require_cached=False):
+    def __init__(self, names, directory=None, *, require_cached=False, song_cache_size=4):
         self.names = tuple(names)
         self.directory = Path(directory) if directory else None
         self.require_cached = require_cached
         self.providers = {}
         self._shared = {}
+        self._song_lru: OrderedDict[tuple[str, str, float], tuple[torch.Tensor, float]] = OrderedDict()
+        self._song_cache_size = max(1, int(song_cache_size))
+        self._file_digests: dict[tuple[str, float], str] = {}
+
+    def _get_song_track(self, name: str, audio_path: str, speed: float, device) -> tuple[torch.Tensor, float]:
+        resolved = str(Path(audio_path).resolve())
+        speed_f = round(float(speed), 5)
+        lru_key = (name, resolved, speed_f)
+        if lru_key in self._song_lru:
+            self._song_lru.move_to_end(lru_key)
+            return self._song_lru[lru_key]
+
+        path = None
+        if self.directory:
+            d_key = (resolved, speed_f)
+            digest = self._file_digests.get(d_key)
+            if digest is None:
+                digest = _file_digest(resolved, speed_f)
+                self._file_digests[d_key] = digest
+            path = self.directory / f"v{VERSION}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
+
+        if path and path.is_file():
+            loaded = load_file(path)
+            track = loaded["features"].float()
+            duration_ms = float(loaded["duration_ms"].item())
+        else:
+            if self.require_cached:
+                raise FileNotFoundError(f"Missing {name} song features: {path}")
+            with torch.random.fork_rng(devices=[]):
+                with torch.autocast(device_type=device.type, enabled=False):
+                    track, duration_ms = _extract_song_feature_track(name, device, self._shared, resolved, speed_f)
+            if path:
+                atomic_write(
+                    path,
+                    lambda temp: save_file(
+                        {"features": track, "duration_ms": torch.tensor([duration_ms], dtype=torch.float64)},
+                        temp,
+                    ),
+                )
+
+        if track.ndim != 2 or not len(track) or track.size(1) != SOURCES[name][2] or not track.isfinite().all():
+            raise ValueError(f"Invalid {name} song features")
+
+        self._song_lru[lru_key] = (track, duration_ms)
+        while len(self._song_lru) > self._song_cache_size:
+            self._song_lru.popitem(last=False)
+        return track, duration_ms
 
     @torch.no_grad()
     def one(self, name, wave, device):
@@ -185,9 +353,14 @@ class Features:
                         fn = self._shared["muscriptor_fn"]
                     elif name == "stems":
                         fn = stems(device, shared=self._shared)
-                    elif name == "topline":
+                    elif name == "song_stems":
+                        get_stems = _make_shared_stem_providers(device, self._shared)
+                        fn = lambda w, gs=get_stems: extract_song_stem_features(
+                            gs(w), w.to(device=gs(w).device, dtype=torch.float32)
+                        )
+                    elif name in ("topline", "song_topline"):
                         fn = topline(device, shared=self._shared)
-                    elif name == "vocal_speech":
+                    elif name in ("vocal_speech", "song_vocal"):
                         fn = vocal_speech(device, shared=self._shared)
                     else:
                         raise ValueError(f"Unknown auxiliary encoder: {name}")
@@ -200,26 +373,107 @@ class Features:
             raise ValueError(f"Invalid {name} features")
         return value
 
-    def __call__(self, frames):
+    def __call__(self, frames, *, audio_paths=None, window_starts_ms=None, audio_speeds=None, sample_rate=16000):
         waves = frames.detach().cpu().float().contiguous()
-        # Iterate wave-first so stem-derived providers (topline, vocal_speech, stems) reuse one separation per wave.
+        n_batch = waves.shape[0]
+        if audio_paths is not None and isinstance(audio_paths, (str, Path)):
+            audio_paths = [str(audio_paths)] * n_batch
+        if window_starts_ms is not None and isinstance(window_starts_ms, torch.Tensor):
+            starts = window_starts_ms.detach().cpu().reshape(-1).tolist()
+        elif window_starts_ms is not None:
+            starts = list(window_starts_ms)
+        else:
+            starts = None
+        if audio_speeds is not None and isinstance(audio_speeds, torch.Tensor):
+            speeds = audio_speeds.detach().cpu().reshape(-1).tolist()
+        elif audio_speeds is not None:
+            speeds = list(audio_speeds)
+        else:
+            speeds = [1.0] * n_batch
+
+        # Iterate wave-first so stem-derived providers reuse one separation per song/wave.
         per_name = {name: [] for name in self.names}
-        for wave in waves:
+        for idx, wave in enumerate(waves):
+            apath = audio_paths[idx] if (audio_paths is not None and idx < len(audio_paths)) else None
+            has_song_file = bool(apath) and Path(apath).is_file() and starts is not None and idx < len(starts)
             for name in self.names:
-                per_name[name].append(self.one(name, wave, frames.device))
+                if name in SONG_SOURCES and has_song_file and name not in self.providers:
+                    track, song_dur_ms = self._get_song_track(name, apath, speeds[idx], frames.device)
+                    per_name[name].append(
+                        slice_song_track(track, song_dur_ms, starts[idx], wave.numel(), sample_rate=sample_rate)
+                    )
+                else:
+                    per_name[name].append(self.one(name, wave, frames.device))
         return {name: torch.stack(items).to(frames.device) for name, items in per_name.items()}
 
 
 def _make_projection(in_dim, width, proj_type="linear"):
     if proj_type == "linear":
         return nn.Linear(in_dim, width, bias=False)
-    if proj_type == "mlp":
+    if proj_type in ("mlp", "temporal"):
         return nn.Sequential(
             nn.Linear(in_dim, width, bias=False),
             nn.GELU(),
             nn.Linear(width, width, bias=False),
         )
     raise ValueError(f"Unsupported fusion projection type: {proj_type}")
+
+
+class FrameGate(nn.Module):
+    """Per-frame, per-channel dynamic gate conditioned on [base_hidden, aux_proj].
+
+    Zero-initialized output layer yields ``2 * sigmoid(0) == 1.0`` everywhere at step 0,
+    so upgrading an existing checkpoint preserves its exact outputs before fine-tuning.
+    """
+
+    def __init__(self, width: int, bottleneck: int = 64):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(width * 2, bottleneck),
+            nn.SiLU(),
+            nn.Linear(bottleneck, width),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, base_normed: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
+        return 2.0 * torch.sigmoid(self.net(torch.cat((base_normed, proj), dim=-1)))
+
+
+class TemporalMixer(nn.Module):
+    """Lightweight Conformer-style temporal adapter (depthwise conv + self-attention) on fused encoder states."""
+
+    def __init__(self, width: int, kernel_size: int = 7):
+        super().__init__()
+        self.width = int(width)
+        self.num_heads = next(h for h in (8, 4, 2, 1) if self.width % h == 0)
+        self.head_dim = self.width // self.num_heads
+
+        self.norm1 = nn.LayerNorm(self.width)
+        self.dw_conv = nn.Conv1d(
+            self.width, self.width, kernel_size=kernel_size, padding=kernel_size // 2, groups=self.width
+        )
+        self.pw_proj = nn.Linear(self.width, self.width)
+
+        self.norm2 = nn.LayerNorm(self.width)
+        self.qkv = nn.Linear(self.width, self.width * 3, bias=False)
+        self.attn_out = nn.Linear(self.width, self.width, bias=False)
+        self.out_norm = nn.LayerNorm(self.width)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Local onset & envelope refinement via depthwise 1D convolution.
+        h = self.norm1(x)
+        h = self.dw_conv(h.transpose(1, 2)).transpose(1, 2)
+        x = x + self.pw_proj(F.silu(h))
+
+        # Global sequence self-attention across the full 16.4s window.
+        h = self.norm2(x)
+        b, t, d = h.shape
+        q, k, v = self.qkv(h).reshape(b, t, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        attn = F.scaled_dot_product_attention(q, k, v)
+        attn = attn.transpose(1, 2).reshape(b, t, d)
+        x = x + self.attn_out(attn)
+        return self.out_norm(x)
 
 
 class Fusion(nn.Module):
@@ -229,6 +483,25 @@ class Fusion(nn.Module):
         self.proj_type = proj_type
         self.projections = nn.ModuleDict({n: _make_projection(SOURCES[n][2], self.width, proj_type) for n in names})
         self.gates = nn.ParameterDict({n: nn.Parameter(torch.zeros(())) for n in names})
+        if proj_type == "temporal":
+            self.frame_gates = nn.ModuleDict({n: FrameGate(self.width) for n in names})
+            self.temporal_block = TemporalMixer(self.width)
+            self.temporal_gate = nn.Parameter(torch.zeros(()))
+        else:
+            self.frame_gates = None
+            self.temporal_block = None
+            self.temporal_gate = None
+
+    def enable_temporal(self):
+        """Upgrade a linear/mlp Fusion in place with zero-init per-frame gates and a temporal mixer."""
+        if self.proj_type == "temporal":
+            return
+        ref = next(self.parameters(), None)
+        to = {} if ref is None else {"device": ref.device, "dtype": ref.dtype}
+        self.proj_type = "temporal"
+        self.frame_gates = nn.ModuleDict({n: FrameGate(self.width).to(**to) for n in self.projections})
+        self.temporal_block = TemporalMixer(self.width).to(**to)
+        self.temporal_gate = nn.Parameter(torch.zeros((), **to))
 
     def add_source(self, name):
         """Attach a new zero-init auxiliary encoder branch alongside existing trained branches."""
@@ -240,15 +513,22 @@ class Fusion(nn.Module):
         to = {} if ref is None else {"device": ref.device, "dtype": ref.dtype}
         self.projections[name] = _make_projection(SOURCES[name][2], self.width, self.proj_type).to(**to)
         self.gates[name] = nn.Parameter(torch.zeros((), **to))
+        if self.frame_gates is not None:
+            self.frame_gates[name] = FrameGate(self.width).to(**to)
 
-    def _residual(self, name, hidden, features):
+    def _residual(self, name, hidden, features, *, base_normed=None):
         projection = self.projections[name]
         ref_param = next(projection.parameters())
         x = features[name].to(ref_param)
         if name not in UNNORMALIZED_SOURCES:
             x = F.layer_norm(x, (x.size(-1),))
         x = F.interpolate(x.transpose(1, 2), size=hidden.size(1), mode="linear", align_corners=False)
-        return self.gates[name].tanh() * projection(x.transpose(1, 2))
+        proj = projection(x.transpose(1, 2))
+        if self.frame_gates is not None and name in self.frame_gates:
+            if base_normed is None:
+                base_normed = F.layer_norm(hidden.to(ref_param), (hidden.size(-1),))
+            proj = proj * self.frame_gates[name](base_normed, proj)
+        return self.gates[name].tanh() * proj
 
     def _active(self, active):
         names = list(self.projections) if active is None else list(active)
@@ -258,27 +538,60 @@ class Fusion(nn.Module):
         return names
 
     def forward(self, hidden, features, active=None):
-        for name in self._active(active):
-            hidden = hidden + self._residual(name, hidden, features).to(hidden)
-        return hidden
+        active_names = self._active(active)
+        if not active_names:
+            return hidden
+        base_normed = None
+        if self.frame_gates is not None:
+            ref_param = next(self.parameters())
+            base_normed = F.layer_norm(hidden.to(ref_param), (hidden.size(-1),))
+        out = hidden
+        for name in active_names:
+            out = out + self._residual(name, hidden, features, base_normed=base_normed).to(hidden)
+        if self.temporal_block is not None and self.temporal_gate is not None:
+            ref_param = next(self.temporal_block.parameters())
+            out = out + (self.temporal_gate.tanh() * self.temporal_block(out.to(ref_param))).to(hidden)
+        return out
 
     @torch.no_grad()
     def stats(self, hidden=None, features=None, active=None):
         hidden_rms = rms(hidden).clamp_min(1e-8).item() if hidden is not None else None
+        active_names = self._active(active)
+        base_normed = None
+        if hidden is not None and self.frame_gates is not None:
+            ref_param = next(self.parameters())
+            base_normed = F.layer_norm(hidden.to(ref_param), (hidden.size(-1),))
         result = {}
-        for name in self._active(active):
-            proj_norm = sum(
-                p.detach().float().pow(2).sum().item() for p in self.projections[name].parameters()
-            ) ** 0.5
+        pre_temporal = hidden
+        for name in active_names:
+            params = list(self.projections[name].parameters())
+            if self.frame_gates is not None and name in self.frame_gates:
+                params.extend(self.frame_gates[name].parameters())
+            proj_norm = sum(p.detach().float().pow(2).sum().item() for p in params) ** 0.5
             entry = {
                 "gate": self.gates[name].detach().tanh().item(),
                 "proj_norm": proj_norm,
             }
             if hidden is not None and features is not None and name in features:
-                residual_rms = rms(self._residual(name, hidden, features)).item()
+                res = self._residual(name, hidden, features, base_normed=base_normed)
+                pre_temporal = pre_temporal + res.to(hidden)
+                residual_rms = rms(res).item()
                 entry["residual_rms"] = residual_rms
                 entry["relative_rms"] = residual_rms / hidden_rms
             result[name] = entry
+        if self.temporal_block is not None and self.temporal_gate is not None and active_names:
+            t_norm = sum(p.detach().float().pow(2).sum().item() for p in self.temporal_block.parameters()) ** 0.5
+            t_entry = {
+                "gate": self.temporal_gate.detach().tanh().item(),
+                "proj_norm": t_norm,
+            }
+            if pre_temporal is not None and features is not None:
+                ref_param = next(self.temporal_block.parameters())
+                t_res = self.temporal_gate.tanh() * self.temporal_block(pre_temporal.to(ref_param))
+                t_rms = rms(t_res).item()
+                t_entry["residual_rms"] = t_rms
+                t_entry["relative_rms"] = t_rms / hidden_rms
+            result["temporal"] = t_entry
         return result
 
     def save(self, directory):

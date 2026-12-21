@@ -434,6 +434,86 @@ class Tests(unittest.TestCase):
             self.assertEqual(clean.audio_fusion.proj_type, "mlp")
             torch.testing.assert_close(clean.audio_fusion(hidden, aux), out)
 
+    def test_sft_map_only_masking_rest_window_and_rhythm_weight(self):
+        # Timing tokens (before MAP_SOS=3) and trailing tokens (after MAP_EOS=4) are masked out.
+        batch = dict(
+            decoder_input_ids=torch.tensor([[1, 8, 8, 3, 5, 6, 7, 8, 4, 1, 2]]),
+            labels=torch.tensor([[8, 8, 3, 5, 6, 7, 8, 4, 1, 2, -100]]),
+            frames=torch.ones(1, 4, 16),
+        )
+        dec_in, labels, _ = sft_window(batch, Tokens(), map_only=True)
+        self.assertEqual(labels[0, :3].tolist(), [-100, -100, -100])
+        self.assertEqual(labels[0, 3:].tolist(), [5, 6, 7, 8, 4])
+        self.assertEqual(dec_in.shape, labels.shape)
+
+        # Rest window: single supervised MAP_EOS token right after MAP_SOS must be preserved.
+        rest_batch = dict(
+            decoder_input_ids=torch.tensor([[1, 8, 3, 4, 2]]),
+            labels=torch.tensor([[8, 3, 4, 2, -100]]),
+            frames=torch.ones(1, 4, 16),
+        )
+        r_in, r_labels, _ = sft_window(rest_batch, Tokens(), map_only=True)
+        self.assertEqual(r_labels[0].tolist(), [-100, -100, 4])
+        self.assertEqual(r_in.shape, (1, 3))
+
+        # Rhythm-weighted SFT step runs cleanly and updates parameters.
+        torch.manual_seed(31)
+        args = load_config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(base, args, names=[], decoder_only=True, device="cpu")
+        with torch.no_grad():
+            encoded = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+        opts, _ = build_sft_optimizers(model, target="all", optim="adamw", lr=1e-2)
+        m = sft_step(
+            model,
+            opts,
+            [(dec_in, labels, {"encoder_outputs": encoded})],
+            0,
+            rhythm_weight=3.0,
+            rhythm_token_range=(5, 6),
+        )
+        self.assertGreater(m.loss, 0.0)
+        self.assertEqual(m.tokens, 5)
+
+        # Token-normalized loss: mixing a 5-token example and a 1-token rest example weights by total tokens (6),
+        # not per-example mean (which would give the 1-token rest window 50% of the batch gradient).
+        with torch.no_grad():
+            l_map = torch.nn.functional.cross_entropy(
+                model(encoder_outputs=encoded, decoder_input_ids=dec_in, decoder_attention_mask=dec_in.ne(0)).logits.float().reshape(-1, 9),
+                labels.reshape(-1),
+                ignore_index=-100,
+                reduction="sum",
+            ).item()
+            l_rest = torch.nn.functional.cross_entropy(
+                model(encoder_outputs=encoded, decoder_input_ids=r_in, decoder_attention_mask=r_in.ne(0)).logits.float().reshape(-1, 9),
+                r_labels.reshape(-1),
+                ignore_index=-100,
+                reduction="sum",
+            ).item()
+        m_mix = sft_step(
+            model,
+            opts,
+            [(dec_in, labels, {"encoder_outputs": encoded}), (r_in, r_labels, {"encoder_outputs": encoded})],
+            0,
+        )
+        self.assertEqual(m_mix.tokens, 6)
+        self.assertAlmostEqual(m_mix.loss, (l_map + l_rest) / 6.0, places=5)
+
+        # MapperatorinatorConfig preserves configured label_smoothing instead of hardcoding 0.0.
+        from unittest.mock import patch
+        from mapperatorinator.model.configuration_mapperatorinator import MapperatorinatorConfig
+        backbone = VarWhisperConfig(d_model=16, encoder_layers=1, decoder_layers=1,
+                                    encoder_attention_heads=2, decoder_attention_heads=2,
+                                    encoder_ffn_dim=32, decoder_ffn_dim=32)
+        with patch.object(VarWhisperConfig, "from_pretrained", return_value=backbone):
+            cfg = MapperatorinatorConfig(
+                backbone_model_name="OliBomby/varwhisper-small",
+                label_smoothing=0.15,
+                attn_implementation="sdpa",
+            )
+        self.assertAlmostEqual(cfg.label_smoothing, 0.15, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

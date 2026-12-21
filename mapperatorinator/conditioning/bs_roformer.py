@@ -26,6 +26,8 @@ STEM_MEL_BINS = 38
 STEM_DYN_DIMS = 4
 MIX_DYN_DIMS = 4
 STEM_FEATURE_DIM = len(STEM_NAMES) * (STEM_MEL_BINS + STEM_DYN_DIMS) + MIX_DYN_DIMS  # 6*42 + 4 = 256
+SONG_DYN_DIMS = 4
+SONG_STEM_FEATURE_DIM = STEM_FEATURE_DIM + SONG_DYN_DIMS  # 260 (adds song-level macro dynamics)
 
 
 class RMSNorm(nn.Module):
@@ -468,6 +470,103 @@ def extract_stem_features(
     out = torch.cat([per_stem_flat, mix_feats], dim=-1)
     expected_t = max(1, (mix.numel() + hop_length - 1) // hop_length)
     return out[:min(t_frames, expected_t)].float().contiguous()
+
+
+@torch.no_grad()
+def separate_stereo_44k_to_16k(
+    separator: BSRoformer,
+    stereo_44k: torch.Tensor,
+    *,
+    target_sample_rate: int = 16000,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Separate true 44.1 kHz stereo audio `(2, L_44k)` into 6 mono 16 kHz stems `(6, L_16k)` + mix `(L_16k,)`."""
+    import torchaudio
+
+    stereo = stereo_44k.detach().float()
+    if stereo.ndim != 2 or stereo.shape[0] != 2:
+        raise ValueError(f"Expected stereo audio shape (2, L), got {tuple(stereo.shape)}")
+    sep44 = separator.separate(stereo)  # (6, 2, L_44k) on separator device
+    sep_mono44 = sep44.mean(dim=1).cpu()
+    sep16 = torchaudio.functional.resample(sep_mono44, separator.sample_rate, target_sample_rate)
+    mix16 = torchaudio.functional.resample(stereo.mean(dim=0).cpu(), separator.sample_rate, target_sample_rate)
+    n = min(sep16.shape[-1], mix16.numel())
+    return sep16[:, :n].float().contiguous(), mix16[:n].float().contiguous()
+
+
+def _smooth_1d(x: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    if kernel_size <= 1 or x.numel() <= 1:
+        return x
+    k = min(kernel_size, x.numel())
+    if k % 2 == 0:
+        k = max(1, k - 1)
+    pad = k // 2
+    padded = F.pad(x.view(1, 1, -1), (pad, pad), mode="replicate")
+    return F.avg_pool1d(padded, kernel_size=k, stride=1).view(-1)
+
+
+def _active_percentile_rank(x: torch.Tensor, active_mask: torch.Tensor) -> torch.Tensor:
+    """Empirical percentile rank in [0, 1] of each frame against the song's active frames."""
+    active = x[active_mask] if active_mask.any() else x
+    if active.numel() < 2:
+        return torch.full_like(x, 0.5)
+    sorted_vals = torch.sort(active).values
+    idx = torch.searchsorted(sorted_vals, x)
+    return (idx.float() / float(sorted_vals.numel())).clamp(0.0, 1.0)
+
+
+def extract_song_stem_features(
+    stems_16k: torch.Tensor,
+    mix_16k: torch.Tensor,
+    *,
+    sample_rate: int = 16000,
+    hop_length: int = 160,
+    n_fft: int = 512,
+    n_mels: int = STEM_MEL_BINS,
+) -> torch.Tensor:
+    """Extract 100 Hz `(T, 260)` features: 256-dim stem+dynamics + 4 song-level macro-dynamics channels.
+
+    When run on a full song, `stem_contrast` / `mix_contrast` and the 4 macro channels reflect true
+    song-wide dynamics (quiet verse vs loud kiai chorus, build-ups, and drops) rather than 16s local medians.
+    """
+    base = extract_stem_features(
+        stems_16k, mix_16k, sample_rate=sample_rate, hop_length=hop_length, n_fft=n_fft, n_mels=n_mels
+    )
+    t = base.shape[0]
+    if t == 0:
+        return torch.zeros(0, SONG_STEM_FEATURE_DIM, dtype=torch.float32, device=base.device)
+
+    # base[:, 252] = mix_log_rms, base[:, 255] = topline_share; per-stem log_rms at s*42 + 38.
+    mix_log_rms = base[:, 252]
+    topline_share = base[:, 255]
+    topline_log_rms = mix_log_rms * topline_share
+
+    fps = max(1, int(round(sample_rate / hop_length)))  # 100 Hz
+    smooth_mix = _smooth_1d(mix_log_rms, fps)           # ~1s loudness envelope
+    smooth_top = _smooth_1d(topline_log_rms, fps)       # ~1s topline loudness envelope
+
+    # Active mask excludes near-silent intros/outros from song-level median and percentile baselines.
+    active_thresh = max(0.05, float(smooth_mix.max().item()) * 0.15)
+    active_mask = smooth_mix > active_thresh
+    ref_mix = smooth_mix[active_mask] if active_mask.any() else smooth_mix
+    song_med = ref_mix.median()
+
+    # 1. Song-wide relative loudness (verse < 0, chorus/kiai > 0).
+    song_rel_rms = smooth_mix - song_med
+    # 2. Full-song loudness percentile rank in [0, 1].
+    song_rms_pct = _active_percentile_rank(smooth_mix, active_mask)
+    # 3. Full-song topline loudness percentile rank in [0, 1].
+    song_top_pct = _active_percentile_rank(smooth_top, active_mask)
+    # 4. Multi-second energy slope (2s ahead minus 2s behind) capturing build-ups and drops.
+    horizon = min(t - 1, 2 * fps)
+    if horizon > 0:
+        fwd = F.pad(smooth_mix[horizon:].view(1, 1, -1), (0, horizon), mode="replicate").view(-1)
+        bwd = F.pad(smooth_mix[:-horizon].view(1, 1, -1), (horizon, 0), mode="replicate").view(-1)
+        energy_slope = (fwd - bwd).clamp(-2.0, 2.0)
+    else:
+        energy_slope = torch.zeros_like(smooth_mix)
+
+    macro = torch.stack((song_rel_rms, song_rms_pct, song_top_pct, energy_slope), dim=-1)
+    return torch.cat((base, macro), dim=-1).float().contiguous()
 
 
 @torch.no_grad()

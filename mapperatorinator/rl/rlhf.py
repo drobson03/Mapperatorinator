@@ -170,7 +170,7 @@ def generate_pairs(opts):
             seen_usable += 1
 
             prefix_dev = prefix.to(opts.device)
-            cond_dev = {k: v.to(opts.device) for k, v in raw_conditions.items()}
+            cond_dev = {k: (v.to(opts.device) if isinstance(v, torch.Tensor) else v) for k, v in raw_conditions.items()}
             model_cond = encode_conditions(base.get_encoder(), cond_dev, features if names else None)
 
             draws = sample_candidates(
@@ -226,7 +226,7 @@ def generate_pairs(opts):
                 "prefix": prefix.cpu(),
                 "actions_a": a_ids.cpu(),
                 "actions_b": b_ids.cpu(),
-                "conditions": {k: v.cpu() for k, v in raw_conditions.items()},
+                "conditions": {k: (v.cpu() if isinstance(v, torch.Tensor) else v) for k, v in raw_conditions.items()},
                 "ref_sum_logp_a": float(sum_a.item()),
                 "ref_mean_logp_a": float(mean_a.item()),
                 "ref_sum_logp_b": float(sum_b.item()),
@@ -314,7 +314,7 @@ def map_windows_from_beatmap(dataset_root, tokenizer, device, seed):
             "length_ms": length_ms,
             "frames": frames[0],
             "prefix": prefix.cpu(),
-            "conditions": {k: v.cpu() for k, v in raw_conditions.items()},
+            "conditions": {k: (v.cpu() if isinstance(v, torch.Tensor) else v) for k, v in raw_conditions.items()},
             "actions": torch.tensor(target, dtype=torch.long),
             "objects": objects,
         }
@@ -651,7 +651,7 @@ def train_dpo(opts):
     # chosen/rejected under the starting policy so the DPO reference is always the model being
     # tuned (pairs sampled by an older adapter stay valid; SimPO only uses these for drift stats).
     def encode(raw_conditions):
-        cond_dev = {k: v.to(opts.device) for k, v in raw_conditions.items()}
+        cond_dev = {k: (v.to(opts.device) if isinstance(v, torch.Tensor) else v) for k, v in raw_conditions.items()}
         return encode_conditions(base.get_encoder(), cond_dev, features if names else None)
 
     prepared = []

@@ -33,6 +33,24 @@ def load_audio_file(file: str, sample_rate: int, speed: float = 1.0, normalize: 
     return normalize_audio_samples(samples) if normalize else samples
 
 
+def load_stereo_audio_file(file: str, sample_rate: int = 44100, speed: float = 1.0, normalize: bool = True) -> npt.NDArray:
+    """Load an audio file as a stereo (2, L) float32 array at ``sample_rate``.
+
+    Preserves stereo panning and high-frequency content for full-song source separation
+    (e.g. 44.1 kHz stereo BS-RoFormer-SW).
+    """
+    file = Path(file)
+    audio = AudioSegment.from_file(file)
+    audio.frame_rate = int(audio.frame_rate * speed)
+    audio = audio.set_frame_rate(sample_rate)
+    audio = audio.set_channels(2)
+    samples = np.array(audio.get_array_of_samples(), dtype=np.float32)
+    if samples.size % 2 != 0:
+        samples = samples[:-1]
+    stereo = samples.reshape(-1, 2).T.copy()
+    return normalize_audio_samples(stereo) if normalize else stereo
+
+
 def load_web_audio(audio_decoder: Any, sample_rate: int, speed: float = 1.0, normalize: bool = True) -> npt.NDArray:
     """Load audio from a HuggingFace Audio decoder as a numpy time-series array.
 

@@ -114,6 +114,66 @@ class AuxiliaryTests(unittest.TestCase):
             self.assertTrue(all(p.requires_grad for p in trainable_target.audio_fusion.parameters()))
             torch.testing.assert_close(trainable_target.audio_fusion(hidden, inputs), both)
 
+    def test_temporal_fusion_and_mlp_upgrade(self):
+        torch.manual_seed(7)
+        hidden = torch.randn(2, 12, 16)
+        inputs = {
+            "muscriptor": torch.randn(2, 6, 768),
+            "topline": torch.randn(2, 6, 768),
+        }
+        # Fresh temporal fusion is an exact identity at step 0.
+        temporal = Fusion(["muscriptor", "topline"], 16, proj_type="temporal")
+        torch.testing.assert_close(temporal(hidden, inputs), hidden)
+        # Empty active subset returns hidden unchanged even when temporal_gate != 0.
+        with torch.no_grad():
+            temporal.gates["muscriptor"].fill_(0.4)
+            temporal.temporal_gate.fill_(0.5)
+        torch.testing.assert_close(temporal(hidden, inputs, active=()), hidden)
+        out = temporal(hidden, inputs)
+        self.assertFalse(torch.equal(out, hidden))
+        out.square().mean().backward()
+        self.assertIsNotNone(temporal.temporal_gate.grad)
+        self.assertNotEqual(temporal.temporal_gate.grad.item(), 0.0)
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in temporal.frame_gates.parameters()))
+
+        stats = temporal.stats(hidden, inputs)
+        self.assertIn("temporal", stats)
+        self.assertGreater(stats["temporal"]["relative_rms"], 0.0)
+
+        # Save / load roundtrip preserves temporal fusion outputs.
+        with TemporaryDirectory() as tmp:
+            temporal.save(tmp)
+            target = SimpleNamespace(config=SimpleNamespace(hidden_size=16), device="cpu")
+            load_fusion(target, tmp, trainable=False)
+            self.assertEqual(target.audio_fusion.proj_type, "temporal")
+            torch.testing.assert_close(target.audio_fusion(hidden, inputs), out.detach())
+
+        # Upgrading an existing trained MLP fusion via enable_temporal() is bit-exact at step 0.
+        mlp = Fusion(["muscriptor", "topline"], 16, proj_type="mlp")
+        with torch.no_grad():
+            mlp.gates["muscriptor"].fill_(0.3)
+            mlp.gates["topline"].fill_(-0.2)
+        before = mlp(hidden, inputs).detach()
+        mlp.enable_temporal()
+        self.assertEqual(mlp.proj_type, "temporal")
+        torch.testing.assert_close(mlp(hidden, inputs).detach(), before)
+
+        # parameter_groups routes frame_gates & temporal_block to proj_params and temporal_gate to gate_params.
+        from mapperatorinator.rl.grpo import build_sft_optimizers, parameter_groups
+        wrapper = torch.nn.Module()
+        wrapper.audio_fusion = mlp
+        lora_p, proj_p, gate_p = parameter_groups(wrapper)
+        self.assertEqual(lora_p, [])
+        proj_ids = {id(x) for x in proj_p}
+        gate_ids = {id(x) for x in gate_p}
+        self.assertIn(id(mlp.temporal_gate), gate_ids)
+        for p in mlp.temporal_block.parameters():
+            self.assertIn(id(p), proj_ids)
+        for p in mlp.frame_gates.parameters():
+            self.assertIn(id(p), proj_ids)
+        opts, _ = build_sft_optimizers(wrapper, target="fusion", optim="muon", proj_lr=1e-3, gate_lr=1e-2)
+        self.assertEqual(len(opts), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

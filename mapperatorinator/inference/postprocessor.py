@@ -553,11 +553,10 @@ class Postprocessor(object):
 
     def beat_marker_times(self, events: list[Event]) -> list[float]:
         """Times (ms) of the beat/measure/red-line markers in generated timing events."""
-        step = 1 if self.types_first else -1
         return sorted(
-            float(events[i + step].value)
+            float(events[i - 1].value)
             for i, event in enumerate(events)
-            if event.type in BEAT_TYPES and 0 <= i + step < len(events) and events[i + step].type == EventType.TIME_SHIFT
+            if event.type in BEAT_TYPES and i > 0 and events[i - 1].type == EventType.TIME_SHIFT
         )
 
     @staticmethod

@@ -19,7 +19,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from mapperatorinator.atomic_io import write_json_atomic
-from mapperatorinator.conditioning.auxiliary import SOURCES, Features
+from mapperatorinator.conditioning.auxiliary import SONG_SOURCES, SOURCES, Features
 from mapperatorinator.conditioning.difficulty import has_diff_cond, load_diff_params_predictor, train_diff_params_predictor
 from mapperatorinator.model.loading import load_model_loaders
 from mapperatorinator.rl import rlhf, song_maps
@@ -95,6 +95,11 @@ def add_adapter_args(p):
 def add_architecture_args(p):
     p.add_argument("--fusion-mlp", action="store_true", help="2-layer GELU MLP projections inside tanh(gate) fusion")
     p.add_argument(
+        "--fusion-temporal",
+        action="store_true",
+        help="Per-frame dynamic gating + Conformer-style temporal mixer on top of MLP fusion (upgrades --resume in place)",
+    )
+    p.add_argument(
         "--lora-scope",
         choices=["attn", "decoder_all"],
         default="attn",
@@ -147,6 +152,30 @@ def add_training_args(p):
         default=True,
         help="Train on rest windows (breaks, intros, outros: <2 human objects) at their natural rate "
              "so the model learns where to leave the map empty",
+    )
+    p.add_argument(
+        "--sft-map-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask TIMING and empty SV tokens during SFT so gradient capacity focuses on MAP tokens",
+    )
+    p.add_argument(
+        "--sft-rhythm-weight",
+        type=float,
+        default=1.0,
+        help="Loss weight on TIME_SHIFT tokens during SFT (1.0 = unweighted)",
+    )
+    p.add_argument(
+        "--sft-lookback",
+        type=float,
+        default=0.5,
+        help="Lookback window fraction during SFT (0.5 matches inference; 50%% of windows still start at 0)",
+    )
+    p.add_argument(
+        "--sft-timing-jitter",
+        type=int,
+        default=1,
+        help="Per-token random TIME_SHIFT jitter (+/- ticks of 10 ms) on SFT decoder inputs to prevent drift",
     )
     p.add_argument("--rate", action="store_true", help="Blend manual ratings with automatic rewards")
     p.add_argument("--skip-groups", type=int, default=None, help="Usable windows to skip before training")
@@ -333,6 +362,8 @@ def check_training_args(parser, opts):
         parser.error("Use positive --steps (or --steps 0 together with --sft-steps > 0)")
     if min(opts.save_every, opts.eval_tracks, opts.eval_every, opts.sft_steps, opts.sft_eval_every, opts.windows_per_map) < 0:
         parser.error("Counts must be non-negative")
+    if not (0.0 <= opts.sft_lookback < 1.0) or opts.sft_timing_jitter < 0 or opts.sft_rhythm_weight <= 0.0:
+        parser.error("Invalid SFT lookback, timing jitter, or rhythm weight")
     if opts.eval_start is not None and opts.eval_start < 0:
         parser.error("--eval-start must be non-negative")
     if opts.skip_groups is not None and opts.skip_groups < 0:
@@ -392,8 +423,9 @@ def prepare_eval_windows(opts, args, tokenizer, splits, *, base=None, features=N
     _, eval_start, eval_end = splits
     if eval_end <= eval_start:
         return None
+    needs_audio_meta = features is not None and any(n in SONG_SOURCES for n in features.names)
     windows = collect_eval_windows(
-        build_dataset(args, tokenizer, test=True),
+        build_dataset(args, tokenizer, test=True, audio_meta=needs_audio_meta),
         tokenizer,
         args,
         max_windows=opts.eval_windows,
@@ -429,10 +461,22 @@ def cmd_features(parser, opts):
     open_dataset(parser, opts)
     args, splits, features, _, tokenizer = load_session(parser, opts, aux, tracks=opts.tracks, eval_tracks=opts.eval_tracks)
 
+    needs_audio_meta = any(n in SONG_SOURCES for n in aux)
     cached = 0
-    for _, _, conditions, _, _ in iter_windows(DataLoader(build_dataset(args, tokenizer), batch_size=1),
-                                               tokenizer, args.data, opts.tokens):
-        features(conditions["frames"].to(opts.device))
+    for _, _, conditions, _, _ in iter_windows(
+        DataLoader(build_dataset(args, tokenizer, audio_meta=needs_audio_meta), batch_size=1),
+        tokenizer,
+        args.data,
+        opts.tokens,
+    ):
+        feat_kwargs = {}
+        if "audio_path" in conditions:
+            feat_kwargs["audio_paths"] = conditions["audio_path"]
+        if "window_start_ms" in conditions:
+            feat_kwargs["window_starts_ms"] = conditions["window_start_ms"]
+        if "audio_speed" in conditions:
+            feat_kwargs["audio_speeds"] = conditions["audio_speed"]
+        features(conditions["frames"].to(opts.device), **feat_kwargs)
         cached += 1
         print(f"Cached window {cached}", flush=True)
         if cached >= opts.windows:
@@ -440,7 +484,7 @@ def cmd_features(parser, opts):
     _, eval_start, eval_end = splits
     if eval_end > eval_start:
         collect_eval_windows(
-            build_dataset(args, tokenizer, test=True),
+            build_dataset(args, tokenizer, test=True, audio_meta=needs_audio_meta),
             tokenizer,
             args,
             max_windows=opts.eval_windows,
@@ -507,8 +551,12 @@ def cmd_train(parser, opts):
     )
     rest_probe_items = None
     if eval_windows and opts.eval_rest_windows > 0:
+        needs_audio_meta = any(n in SONG_SOURCES for n in aux)
         rest_probe_items = collect_rest_probe(
-            build_dataset(args, tokenizer, test=True), tokenizer, args, max_each=opts.eval_rest_windows
+            build_dataset(args, tokenizer, test=True, audio_meta=needs_audio_meta),
+            tokenizer,
+            args,
+            max_each=opts.eval_rest_windows,
         )
         n_rest = sum(1 for *_, rest_window in rest_probe_items if rest_window)
         print(

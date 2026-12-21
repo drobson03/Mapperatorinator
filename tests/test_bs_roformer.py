@@ -5,14 +5,17 @@ import unittest
 
 import torch
 
-from mapperatorinator.conditioning.auxiliary import SOURCES, load_fusion, read_fusion_sources
+from mapperatorinator.conditioning.auxiliary import Features, SONG_SOURCES, SOURCES, load_fusion, read_fusion_sources, slice_song_track
 from mapperatorinator.conditioning.bs_roformer import (
     BSRoformer,
+    SONG_STEM_FEATURE_DIM,
     STEM_FEATURE_DIM,
     STEM_NAMES,
+    extract_song_stem_features,
     extract_stem_features,
     gate_vocal_states,
     modulate_topline_states,
+    separate_stereo_44k_to_16k,
 )
 from mapperatorinator.rl.grpo import log_probs
 from test_grpo import tiny_base
@@ -176,6 +179,78 @@ class TestBSRoformerAndStems(unittest.TestCase):
             reloaded_base = unwrap_base_model(expanded)
             load_fusion(reloaded_base, ckpt3, trainable=False)
             self.assertEqual(list(reloaded_base.audio_fusion.projections), ["parakeet", "muscriptor", "stems"])
+
+    def test_song_stereo_separation_macro_dynamics_and_caching(self):
+        import wave
+        from unittest.mock import patch
+        import numpy as np
+
+        sr = 16000
+        # 6s synthetic song: 3s quiet verse followed by 3s loud chorus.
+        t_half = torch.linspace(0, 3.0, 3 * sr)
+        tone = torch.sin(2 * torch.pi * 440.0 * t_half)
+        stems = torch.zeros(6, 6 * sr)
+        stems[3, :3 * sr] = 0.04 * tone
+        stems[3, 3 * sr:] = 0.45 * tone
+        stems[1, 3 * sr:] = 0.25 * torch.sin(2 * torch.pi * 110.0 * t_half)
+        mix = stems.sum(dim=0)
+
+        feats = extract_song_stem_features(stems, mix)
+        self.assertEqual(feats.shape[1], SONG_STEM_FEATURE_DIM)
+        self.assertTrue(feats.isfinite().all())
+        # Macro channels [256:260]: song_rel_rms, song_rms_pct, song_top_pct, energy_slope.
+        verse_pct = feats[50:200, 257].mean().item()
+        chorus_pct = feats[380:530, 257].mean().item()
+        self.assertGreater(chorus_pct, verse_pct + 0.35)
+        # Transition around t=3.0s (frame 300) has strongly positive energy slope.
+        transition_slope = feats[270:330, 259].mean().item()
+        self.assertGreater(transition_slope, 0.15)
+
+        # Tiny BSRoformer stereo separation to 16 kHz.
+        tiny_sep = BSRoformer(self._tiny_config()).eval()
+        sep16, mix16 = separate_stereo_44k_to_16k(tiny_sep, torch.randn(2, 1600), target_sample_rate=16000)
+        self.assertEqual(tuple(sep16.shape), (6, 1600))
+        self.assertEqual(tuple(mix16.shape), (1600,))
+
+        # Window slicing handles exact lengths and tail padding cleanly.
+        win_verse = slice_song_track(feats, 6000.0, 0.0, 2 * sr)
+        win_tail = slice_song_track(feats, 6000.0, 5000.0, 2 * sr)
+        self.assertEqual(win_verse.shape, (200, SONG_STEM_FEATURE_DIM))
+        self.assertEqual(win_tail.shape, (200, SONG_STEM_FEATURE_DIM))
+        self.assertTrue(torch.all(win_tail[110:] == 0.0))
+
+        # Features computes full-song stereo separation ONCE across multiple windows and caches on disk.
+        self.assertIn("song_stems", SONG_SOURCES)
+        self.assertEqual(aux_names("song_all"), ["song_stems", "song_topline", "song_vocal"])
+        with TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "song.wav"
+            stereo_int16 = (np.random.default_rng(0).standard_normal((1600, 2)) * 8000).clip(-32767, 32767).astype("<i2")
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(stereo_int16.tobytes())
+
+            cache_dir = Path(tmp) / "cache"
+            calls = {"sep": 0}
+
+            def fake_load_sep(device, **_kw):
+                calls["sep"] += 1
+                return tiny_sep
+
+            store = Features(["song_stems"], cache_dir)
+            frames = torch.randn(2, 800)
+            starts = torch.tensor([0.0, 25.0])
+            with patch("mapperatorinator.conditioning.auxiliary.load_bs_roformer_sw", side_effect=fake_load_sep):
+                out1 = store(frames, audio_paths=[str(wav_path), str(wav_path)], window_starts_ms=starts)
+            self.assertEqual(calls["sep"], 1)
+            self.assertEqual(out1["song_stems"].shape[0], 2)
+            self.assertEqual(out1["song_stems"].shape[2], SONG_STEM_FEATURE_DIM)
+
+            # Cold cache reload needs no model at all.
+            cold = Features(["song_stems"], cache_dir, require_cached=True)
+            out2 = cold(frames, audio_paths=[str(wav_path), str(wav_path)], window_starts_ms=starts)
+            torch.testing.assert_close(out1["song_stems"], out2["song_stems"])
 
 
 if __name__ == "__main__":

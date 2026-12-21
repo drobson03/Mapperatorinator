@@ -1,9 +1,13 @@
 """GRPO fine-tuning loop with optional supervised (SFT) warm-up, periodic held-out eval and checkpointing."""
 
+from copy import deepcopy
 from statistics import mean, pstdev
 
 import torch
 from torch.utils.data import DataLoader
+
+from mapperatorinator.conditioning.auxiliary import SONG_SOURCES
+from mapperatorinator.event import EventType
 
 from mapperatorinator.rl.checkpoint import (
     append_metrics,
@@ -103,6 +107,11 @@ def run_training(
     diff_params_predictor=None,
     rest_probe_items=None,
 ):
+    fusion_proj = (
+        "temporal"
+        if getattr(opts, "fusion_temporal", False)
+        else ("mlp" if getattr(opts, "fusion_mlp", False) else "linear")
+    )
     model, names, state = load_or_init_model(
         base,
         args,
@@ -111,7 +120,7 @@ def run_training(
         device=opts.device,
         resume=resume,
         use_diff_cond=use_diff_cond,
-        fusion_proj="mlp" if getattr(opts, "fusion_mlp", False) else "linear",
+        fusion_proj=fusion_proj,
         lora_scope=getattr(opts, "lora_scope", "attn"),
     )
     has_extra_cond = bool(names) or hasattr(model, "diff_cond")
@@ -141,14 +150,18 @@ def run_training(
     )
 
     windows_per_map = getattr(opts, "windows_per_map", 0)
-    dataset = build_dataset(args, tokenizer, windows_per_map=windows_per_map)
+    needs_audio_meta = any(n in SONG_SOURCES for n in names)
+    dataset = build_dataset(args, tokenizer, windows_per_map=windows_per_map, audio_meta=needs_audio_meta)
     if not dataset.end:
         raise ValueError("Empty MMRS dataset")
     frozen_encoder = has_extra_cond or decoder_only
     aux_features = features if names else None
 
     def prepare_conditions(conditions):
-        conditions = {k: v.to(opts.device, non_blocking=True) for k, v in conditions.items()}
+        conditions = {
+            k: (v.to(opts.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+            for k, v in conditions.items()
+        }
         if frozen_encoder:
             conditions = encode_conditions(base.get_encoder(), conditions, aux_features)
         return conditions
@@ -223,9 +236,29 @@ def run_training(
         if opts.sft_target == "fusion" and not has_extra_cond:
             print("Skipping fusion-only SFT warm-up (no auxiliary encoders or diff_cond active)", flush=True)
         else:
+            sft_map_only = getattr(opts, "sft_map_only", True)
+            sft_rhythm_weight = float(getattr(opts, "sft_rhythm_weight", 1.0))
+            sft_lookback = getattr(opts, "sft_lookback", None)
+            sft_timing_jitter = int(getattr(opts, "sft_timing_jitter", 0) or 0)
+            rhythm_token_range = None
+            if sft_rhythm_weight != 1.0 and EventType.TIME_SHIFT in getattr(tokenizer, "event_start", {}):
+                rhythm_token_range = (
+                    tokenizer.event_start[EventType.TIME_SHIFT],
+                    tokenizer.event_end[EventType.TIME_SHIFT],
+                )
+            sft_args = deepcopy(args)
+            if sft_lookback is not None:
+                sft_args.data.lookback = float(sft_lookback)
+            if sft_timing_jitter > 0:
+                sft_args.data.timing_random_offset = sft_timing_jitter
+            sft_dataset = build_dataset(
+                sft_args, tokenizer, windows_per_map=windows_per_map, audio_meta=needs_audio_meta
+            )
             print(
                 f"Starting SFT warm-up: steps={opts.sft_steps}, accum={opts.sft_accum}, "
-                f"target={opts.sft_target}, optim={opts.sft_optim}",
+                f"target={opts.sft_target}, optim={opts.sft_optim}, map_only={sft_map_only}, "
+                f"lookback={sft_args.data.lookback}, timing_jitter={sft_args.data.timing_random_offset}, "
+                f"rhythm_weight={sft_rhythm_weight}",
                 flush=True,
             )
             lora_params_to_restore = []
@@ -249,7 +282,14 @@ def run_training(
                 def run_sft_step():
                     nonlocal sft_completed
                     set_cosine_lrs(sft_optimizers, sft_base_lrs, sft_completed, opts.sft_steps)
-                    sft_metrics = sft_step(model, sft_optimizers, examples, tokenizer.pad_id)
+                    sft_metrics = sft_step(
+                        model,
+                        sft_optimizers,
+                        examples,
+                        tokenizer.pad_id,
+                        rhythm_weight=sft_rhythm_weight,
+                        rhythm_token_range=rhythm_token_range,
+                    )
                     examples.clear()
                     sft_completed += 1
                     pending_metrics.append({"type": "sft", "step": sft_completed, **sft_metrics.to_dict()})
@@ -261,14 +301,14 @@ def run_training(
 
                 while sft_completed < opts.sft_steps and not interrupted:
                     pass_usable = 0
-                    for batch in prefetch_batches(DataLoader(dataset, batch_size=1), maxsize=6):
+                    for batch in prefetch_batches(DataLoader(sft_dataset, batch_size=1), maxsize=6):
                         # Rest windows (breaks, intros, outros) teach the model where to leave the map empty.
                         rest_window = is_rest_window(batch, tokenizer, args.data)
                         if rest_window and not getattr(opts, "sft_rests", True):
                             continue
                         if not rest_window and map_window(batch, tokenizer, opts.tokens) is None:
                             continue
-                        sft_ex = sft_window(batch)
+                        sft_ex = sft_window(batch, tokenizer, map_only=sft_map_only)
                         if sft_ex is None:
                             continue
                         pass_usable += 1
@@ -328,7 +368,7 @@ def run_training(
         # Reset deterministic window order for GRPO after any SFT warm-up passes.
         if sft_completed > 0:
             setup_args(args)
-            dataset = build_dataset(args, tokenizer, windows_per_map=windows_per_map)
+            dataset = build_dataset(args, tokenizer, windows_per_map=windows_per_map, audio_meta=needs_audio_meta)
         try:
             for _, prefix, conditions, target, reference in usable_windows():
                 if seen_usable < skip_windows:

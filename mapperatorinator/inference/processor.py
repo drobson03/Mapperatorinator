@@ -157,6 +157,7 @@ class Processor(object):
             in_context: list[ContextType] = None,
             out_context: list[ContextType] = None,
             beatmap_path: Optional[str] = None,
+            audio_path: Optional[str] = None,
             extra_in_context: Optional[dict[ContextType, tuple[list[Event], list[int]] | tuple[list[Event], list[int], torch.Tensor] | list[TimingPoint]]] = None,
             enc_hidden_cache: Optional[dict[str, torch.Tensor]] = None,
             verbose: bool = True,
@@ -211,6 +212,8 @@ class Processor(object):
         )
         if not self.parallel and enc_hidden_cache is not None:
             inputs["enc_hidden_cache"] = enc_hidden_cache
+        if not self.parallel and audio_path is not None:
+            inputs["audio_path"] = audio_path
 
         generate_func = self.generate_parallel if self.parallel else self.generate_sequential
         self._reset_generation_stats()
@@ -272,6 +275,7 @@ class Processor(object):
             model_kwargs: dict[str, Any],
             req_special_tokens: list[str],
             enc_hidden_cache: Optional[dict[str, torch.Tensor]] = None,
+            audio_path: Optional[str] = None,
             verbose: bool = True,
     ):
         """Generate windows sequentially, reusing encoder outputs precomputed in a
@@ -303,12 +307,16 @@ class Processor(object):
                 precompute_kwargs = {"inputs": all_frames}
                 if diff_params is not None:
                     precompute_kwargs["diff_params"] = diff_params.expand(n_windows, *diff_params.shape[1:]).contiguous()
-                enc_hidden = self.model.precompute_encoder(precompute_kwargs)  # (N, L_enc, D)
+                if audio_path is not None:
+                    precompute_kwargs["frame_times_ms"] = frame_times
+                enc_hidden = self.model.precompute_encoder(precompute_kwargs, audio_path=audio_path)  # (N, L_enc, D)
             else:
                 with torch.no_grad():
                     enc_hidden = precompute_encoder_outputs(
                         self.model, all_frames, diff_params,
                         batch_size=self.max_batch_size,
+                        audio_path=audio_path,
+                        frame_times_ms=frame_times,
                     )
             if enc_hidden_cache is not None:
                 enc_hidden_cache["enc_hidden"] = enc_hidden

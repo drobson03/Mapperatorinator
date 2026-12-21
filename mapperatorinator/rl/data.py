@@ -106,8 +106,12 @@ def load_config(dataset, tracks, device, *, eval_start=0, eval_end=0, seed=None,
         args.seed = seed
     return args
 
-def replace_iterable(dataset, iterable_cls):
-    """Make MMRSDataset build its per-worker iterables from a BeatmapDatasetIterable subclass."""
+def replace_iterable(dataset, make_cls):
+    """Make MMRSDataset build its per-worker iterables from a composable BeatmapDatasetIterable subclass."""
+    base_cls = getattr(dataset, "_iterable_cls", BeatmapDatasetIterable)
+    iterable_cls = make_cls(base_cls) if isinstance(make_cls, type) is False else make_cls
+    dataset._iterable_cls = iterable_cls
+
     def factory(metadata):
         return iterable_cls(
             metadata,
@@ -123,11 +127,14 @@ def replace_iterable(dataset, iterable_cls):
     dataset._iterable_factory = factory
     return dataset
 
-def build_dataset(args, tokenizer, *, test=False, windows_per_map=0):
+def build_dataset(args, tokenizer, *, test=False, windows_per_map=0, audio_meta=False):
     dataset = get_dataset(args, test=test, parser=OsuParser(args), tokenizer=tokenizer)
     if not test:
         dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
-    return limit_windows_per_map(dataset, windows_per_map)
+    dataset = limit_windows_per_map(dataset, windows_per_map)
+    if audio_meta:
+        dataset = attach_audio_metadata(dataset)
+    return dataset
 
 def prefetch_batches(iterable, maxsize=6):
     """Overlap CPU audio decoding and beatmap parsing with GPU work, keeping the exact order."""
@@ -196,16 +203,19 @@ def limit_windows_per_map(dataset, max_windows_per_map: int):
     if not max_windows_per_map or max_windows_per_map <= 0:
         return dataset
 
-    class _BalancedBeatmapIterable(BeatmapDatasetIterable):
-        def _get_next_beatmap(self, audio_samples, i, beatmap_metadata, set_metadata, speed, flip=(False, False)):
-            seqs = list(super()._get_next_beatmap(audio_samples, i, beatmap_metadata, set_metadata, speed, flip))
-            if len(seqs) <= max_windows_per_map:
-                yield from seqs
-                return
-            for idx in sorted(random.sample(range(len(seqs)), max_windows_per_map)):
-                yield seqs[idx]
+    def _wrap(base_cls):
+        class _BalancedBeatmapIterable(base_cls):
+            def _get_next_beatmap(self, audio_samples, i, beatmap_metadata, set_metadata, speed, flip=(False, False)):
+                seqs = list(super()._get_next_beatmap(audio_samples, i, beatmap_metadata, set_metadata, speed, flip))
+                if len(seqs) <= max_windows_per_map:
+                    yield from seqs
+                    return
+                for idx in sorted(random.sample(range(len(seqs)), max_windows_per_map)):
+                    yield seqs[idx]
 
-    return replace_iterable(dataset, _BalancedBeatmapIterable)
+        return _BalancedBeatmapIterable
+
+    return replace_iterable(dataset, _wrap)
 
 def collect_eval_windows(
     dataset,
@@ -228,11 +238,18 @@ def collect_eval_windows(
         count += 1
         if precompute:
             if features is not None and features.names:
-                features(conditions["frames"].to(device))
+                feat_kwargs = {}
+                if "audio_path" in conditions:
+                    feat_kwargs["audio_paths"] = conditions["audio_path"]
+                if "window_start_ms" in conditions:
+                    feat_kwargs["window_starts_ms"] = conditions["window_start_ms"]
+                if "audio_speed" in conditions:
+                    feat_kwargs["audio_speeds"] = conditions["audio_speed"]
+                features(conditions["frames"].to(device), **feat_kwargs)
             print(f"Cached eval window {count}", flush=True)
             return
         target_sr = target_sr_of(conditions)
-        conditions = {k: v.to(device) for k, v in conditions.items()}
+        conditions = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in conditions.items()}
         if base_encoder is not None:
             conditions = encode_conditions(base_encoder, conditions, features)
         if target_sr is not None:
@@ -366,26 +383,29 @@ def collect_rest_probe(dataset, tokenizer, args, *, max_each):
 
 def attach_audio_metadata(dataset):
     """Wrap MMRSDataset's iterable factory so batches carry original audio path, offset, and song title."""
-    class _AudioMetaIterable(BeatmapDatasetIterable):
-        def _get_next_beatmap(self, audio_samples, i, beatmap_metadata, set_metadata, speed, flip=(False, False)):
-            track_path = self.path / "data" / beatmap_metadata["BeatmapSetFolder"]
-            self._cur_audio_path = str(track_path / beatmap_metadata["AudioFile"])
-            self._cur_audio_speed = float(speed)
-            beatmap_path = track_path / beatmap_metadata["BeatmapFile"]
-            try:
-                bm = Beatmap.from_path(beatmap_path)
-                self._cur_song_title = f"{bm.artist} - {bm.title} [{bm.version}]"
-            except Exception:
-                self._cur_song_title = ""
-            yield from super()._get_next_beatmap(audio_samples, i, beatmap_metadata, set_metadata, speed, flip)
+    def _wrap(base_cls):
+        class _AudioMetaIterable(base_cls):
+            def _get_next_beatmap(self, audio_samples, i, beatmap_metadata, set_metadata, speed, flip=(False, False)):
+                track_path = self.path / "data" / beatmap_metadata["BeatmapSetFolder"]
+                self._cur_audio_path = str(track_path / beatmap_metadata["AudioFile"])
+                self._cur_audio_speed = float(speed)
+                beatmap_path = track_path / beatmap_metadata["BeatmapFile"]
+                try:
+                    bm = Beatmap.from_path(beatmap_path)
+                    self._cur_song_title = f"{bm.artist} - {bm.title} [{bm.version}]"
+                except Exception:
+                    self._cur_song_title = ""
+                yield from super()._get_next_beatmap(audio_samples, i, beatmap_metadata, set_metadata, speed, flip)
 
-        def _create_sequences(self, frames, frame_times, out_context, in_context, extra_data=None):
-            seqs = super()._create_sequences(frames, frame_times, out_context, in_context, extra_data)
-            for seq in seqs:
-                seq["audio_path"] = getattr(self, "_cur_audio_path", "")
-                seq["audio_speed"] = torch.tensor(getattr(self, "_cur_audio_speed", 1.0), dtype=torch.float32)
-                seq["window_start_ms"] = torch.tensor(float(seq["special"]["time"]), dtype=torch.float32)
-                seq["song_title"] = getattr(self, "_cur_song_title", "")
-            return seqs
+            def _create_sequences(self, frames, frame_times, out_context, in_context, extra_data=None):
+                seqs = super()._create_sequences(frames, frame_times, out_context, in_context, extra_data)
+                for seq in seqs:
+                    seq["audio_path"] = getattr(self, "_cur_audio_path", "")
+                    seq["audio_speed"] = torch.tensor(getattr(self, "_cur_audio_speed", 1.0), dtype=torch.float32)
+                    seq["window_start_ms"] = torch.tensor(float(seq["special"]["time"]), dtype=torch.float32)
+                    seq["song_title"] = getattr(self, "_cur_song_title", "")
+                return seqs
 
-    return replace_iterable(dataset, _AudioMetaIterable)
+        return _AudioMetaIterable
+
+    return replace_iterable(dataset, _wrap)

@@ -26,6 +26,10 @@ def aux_names(aux):
             for n in ("parakeet", "muscriptor"):
                 if n not in resolved:
                     resolved.append(n)
+        elif token == "song_all":
+            for n in ("song_stems", "song_topline", "song_vocal"):
+                if n not in resolved:
+                    resolved.append(n)
         elif token == "all":
             for n in SOURCES:
                 if n not in resolved:
@@ -34,7 +38,7 @@ def aux_names(aux):
             if token not in resolved:
                 resolved.append(token)
         else:
-            valid = ", ".join([*SOURCES, "both", "all"])
+            valid = ", ".join([*SOURCES, "both", "song_all", "all"])
             raise ValueError(f"Unknown auxiliary encoder {token!r} (valid: {valid}, or comma-separated)")
     return resolved
 
@@ -92,6 +96,8 @@ def load_or_init_model(
         model = PeftModel.from_pretrained(base, resume, is_trainable=True)
         if resumed_aux is not None:
             load_fusion(model, resume, trainable=True)
+            if fusion_proj == "temporal":
+                model.audio_fusion.enable_temporal()
             for new_name in added_aux:
                 model.audio_fusion.add_source(new_name)
         elif names:

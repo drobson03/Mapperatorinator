@@ -259,6 +259,9 @@ class MapperatorinatorEncoder(nn.Module):
             self,
             frames: torch.FloatTensor,
             diff_params: Optional[torch.Tensor] = None,
+            audio_paths: Optional[list[str]] = None,
+            window_starts_ms: Optional[torch.Tensor] = None,
+            audio_speeds: Optional[torch.Tensor] = None,
             output_attentions: bool = False,
             output_hidden_states: bool = False,
             return_dict: bool = False,
@@ -274,7 +277,16 @@ class MapperatorinatorEncoder(nn.Module):
             return output
         hidden = output[0]
         if self.audio_fusion is not None:
-            hidden = self.audio_fusion(hidden, self.audio_features(frames))
+            if audio_paths is not None and window_starts_ms is not None:
+                aux = self.audio_features(
+                    frames,
+                    audio_paths=audio_paths,
+                    window_starts_ms=window_starts_ms,
+                    audio_speeds=audio_speeds,
+                )
+            else:
+                aux = self.audio_features(frames)
+            hidden = self.audio_fusion(hidden, aux)
         if self.diff_cond is not None and diff_params is not None:
             hidden = self.diff_cond(hidden, diff_params)
         if not return_dict:

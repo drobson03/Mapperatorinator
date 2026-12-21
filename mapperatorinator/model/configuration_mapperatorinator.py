@@ -103,7 +103,7 @@ class MapperatorinatorConfig(PretrainedConfig):
         self.rhythm_weight = rhythm_weight
         self.rhythm_token_start = rhythm_token_start
         self.rhythm_token_end = rhythm_token_end
-        self.label_smoothing = 0.0
+        self.label_smoothing = label_smoothing
         self.init_std = init_std
         self.disable_compile = True
 
