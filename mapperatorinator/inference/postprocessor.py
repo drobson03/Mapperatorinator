@@ -14,6 +14,7 @@ from slider import TimingPoint, Beatmap
 from mapperatorinator.inference.config import InferenceConfig
 from mapperatorinator.inference.slider_path import SliderPath
 from mapperatorinator.inference.timing_points_change import TimingPointsChange, sort_timing_points
+from mapperatorinator.inference.timing_merge import merge_redundant_redlines
 from mapperatorinator.beatmap.events import get_groups, Group, BEAT_TYPES, TIMED_EVENTS
 from mapperatorinator.tokenizer import Event, EventType
 
@@ -549,6 +550,19 @@ class Postprocessor(object):
         is_measure: bool
         is_redline: bool
         beats_from_last_marker: int = 1
+
+    def beat_marker_times(self, events: list[Event]) -> list[float]:
+        """Times (ms) of the beat/measure/red-line markers in generated timing events."""
+        step = 1 if self.types_first else -1
+        return sorted(
+            float(events[i + step].value)
+            for i, event in enumerate(events)
+            if event.type in BEAT_TYPES and 0 <= i + step < len(events) and events[i + step].type == EventType.TIME_SHIFT
+        )
+
+    @staticmethod
+    def merge_redundant_redlines(timing_points, marker_times, **kwargs):
+        return merge_redundant_redlines(timing_points, marker_times, **kwargs)
 
     @staticmethod
     def timing_point_at(time: timedelta, timing_points: list[TimingPoint]) -> TimingPoint:

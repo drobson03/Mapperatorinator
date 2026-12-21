@@ -1,5 +1,5 @@
 """`mapperatorinator rl`: LoRA fine-tuning of V32 on MAP continuations (SFT/GRPO), evaluation, ablations,
-and human preference tuning (A/B pairs, rater UI, DPO).
+and human preference tuning (A/B pairs, rater UI, SimPO/DPO).
 
     rl index    LAZER_ROOT                 refresh the osu!lazer library index (+ rosu-pp metrics)
     rl features DATASET --aux .. --cache   precompute auxiliary audio features without loading V32
@@ -7,8 +7,10 @@ and human preference tuning (A/B pairs, rater UI, DPO).
     rl ablate   DATASET OUTPUT             train and compare auxiliary-encoder variants on held-out tracks
     rl eval     DATASET [--resume ADAPTER] held-out evaluation of an adapter (or stock V32)
     rl pairs    DATASET OUTPUT             sample blind A/B pairs with synced audio clips
+    rl song-maps OUTPUT --model .. --song ..  full-song maps from two adapters for long-clip rating
+    rl pairs-from-maps MAPS OUTPUT         cut song-maps output into window-aligned A/B clips
     rl rate     PAIRS                      local A/B rater UI
-    rl dpo      PAIRS OUTPUT               DPO on rated pairs
+    rl dpo      PAIRS.. OUTPUT             SimPO (default) or DPO on one or more rated pair directories
 """
 import argparse
 from pathlib import Path
@@ -20,7 +22,7 @@ from mapperatorinator.atomic_io import write_json_atomic
 from mapperatorinator.conditioning.auxiliary import SOURCES, Features
 from mapperatorinator.conditioning.difficulty import has_diff_cond, load_diff_params_predictor, train_diff_params_predictor
 from mapperatorinator.model.loading import load_model_loaders
-from mapperatorinator.rl import rlhf
+from mapperatorinator.rl import rlhf, song_maps
 from mapperatorinator.rl.checkpoint import (
     ABLATION_VARIANTS,
     aux_names,
@@ -33,6 +35,7 @@ from mapperatorinator.rl.data import (
     apply_data_filters,
     build_dataset,
     collect_eval_windows,
+    collect_rest_probe,
     load_config,
     filter_eval_windows,
     iter_windows,
@@ -138,6 +141,13 @@ def add_training_args(p):
     p.add_argument("--sft-proj-lr", type=float, default=3e-4, help="Fusion projection learning rate during SFT")
     p.add_argument("--sft-gate-lr", type=float, default=1e-3, help="Fusion gate learning rate during SFT")
     p.add_argument("--sft-eval-every", type=int, default=0, help="Held-out eval every N SFT steps (0 = end only)")
+    p.add_argument(
+        "--sft-rests",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Train on rest windows (breaks, intros, outros: <2 human objects) at their natural rate "
+             "so the model learns where to leave the map empty",
+    )
     p.add_argument("--rate", action="store_true", help="Blend manual ratings with automatic rewards")
     p.add_argument("--skip-groups", type=int, default=None, help="Usable windows to skip before training")
     p.add_argument("--save-every", type=int, default=0, help="Save checkpoint every N groups (0 = end only)")
@@ -179,6 +189,12 @@ def build_parser():
     add_architecture_args(p)
     add_training_args(p)
     add_eval_args(p)
+    p.add_argument(
+        "--eval-rest-windows",
+        type=int,
+        default=24,
+        help="Held-out rest and mapped windows scored by the rest probe at every eval (0 = off)",
+    )
     p.set_defaults(func=cmd_train)
 
     p = sub.add_parser("ablate", help="Train and compare auxiliary-encoder variants on held-out tracks")
@@ -224,21 +240,47 @@ def build_parser():
     p.add_argument("--open", action="store_true", help="Open the rater URL in the default browser")
     p.set_defaults(func=lambda parser, opts: rlhf.serve_rater(opts))
 
-    p = sub.add_parser("dpo", help="DPO fine-tuning on rated A/B preferences")
-    p.add_argument("pairs_dir", type=Path, help="Rated pair directory containing pairs.jsonl and ratings.jsonl")
-    p.add_argument("output", type=Path, help="Output directory for the DPO-trained adapter")
-    p.add_argument("--resume", type=Path, help="Starting adapter (defaults to the pairs' manifest)")
+    p = sub.add_parser("song-maps", help="Generate full-song maps from two adapters for long-clip A/B rating")
+    p.add_argument("output", type=Path, help="Directory for <song>/<model>.osu files and manifest.json")
+    p.add_argument("--model", type=song_maps.parse_model, action="append", required=True,
+                   help="NAME=ADAPTER_DIR (exactly two; the first is the one later training resumes from)")
+    p.add_argument("--song", type=song_maps.parse_song, action="append", required=True, help="AUDIO|ARTIST|TITLE")
+    p.add_argument("--difficulty", type=float, default=5.5)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--cache", type=Path, help="Auxiliary feature cache directory")
+    p.set_defaults(func=song_maps.generate_song_maps)
+
+    p = sub.add_parser("pairs-from-maps", help="Cut `rl song-maps` output into long, window-aligned blind A/B clips")
+    p.add_argument("maps_dir", type=Path, help="Directory with manifest.json from `rl song-maps`")
+    p.add_argument("output", type=Path, help="Output pair directory (pairs.jsonl, audio/, tensors/)")
+    p.add_argument("--windows-per-clip", type=int, default=2, help="Consecutive ~16.4s model windows per clip")
+    p.add_argument("--min-objects", type=int, default=8, help="Minimum hit objects per side in a clip")
+    p.add_argument("--resume-model", help="Manifest model name that training should start from (default: first)")
+    p.add_argument("--device", choices=["cuda", "cpu"], default="cpu")
+    p.add_argument("--seed", type=int, default=42)
+    p.set_defaults(func=lambda parser, opts: rlhf.pairs_from_maps(opts))
+
+    p = sub.add_parser("dpo", help="SimPO/DPO fine-tuning on rated A/B preferences")
+    p.add_argument("pairs_dirs", type=Path, nargs="+",
+                   help="One or more rated pair directories (pairs.jsonl + ratings.jsonl) to train on together")
+    p.add_argument("output", type=Path, help="Output directory for the preference-tuned adapter")
+    p.add_argument("--resume", type=Path, help="Starting adapter (defaults to the first directory's manifest)")
     add_feature_args(p)
+    p.add_argument("--loss", choices=["simpo", "dpo"], default="simpo",
+                   help="simpo: reference-free length-normalized margin loss; dpo: cDPO against the starting policy")
+    p.add_argument("--gamma", type=float, default=0.3, help="SimPO target reward margin (applied after beta scaling)")
+    p.add_argument("--nll-weight", type=float, default=0.1,
+                   help="RPO-style anchor: weight of mean per-token NLL on the chosen map (0 disables)")
     p.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--grad-accum", type=int, default=4, help="Preference pairs per optimizer step")
-    p.add_argument("--beta", type=float, default=2.0, help="DPO KL scale (2.0 length-normalized, ~0.1 with --no-length-normalize)")
+    p.add_argument("--beta", type=float, default=2.0, help="Preference logit scale (2.0 length-normalized, ~0.1 for DPO with --no-length-normalize)")
     p.add_argument("--label-smoothing", type=float, default=0.05, help="cDPO label smoothing for noisy human votes")
     p.add_argument("--no-length-normalize", dest="length_normalize", action="store_false", default=True)
     p.add_argument("--lr", type=float, default=1e-5, help="V32 LoRA learning rate")
     p.add_argument("--proj-lr", type=float, default=3e-5, help="Fusion projection learning rate")
     p.add_argument("--gate-lr", type=float, default=3e-4, help="Fusion gate learning rate")
-    p.add_argument("--dataset", type=Path, help="Dataset for held-out eval before/after DPO")
+    p.add_argument("--dataset", type=Path, help="Dataset for held-out eval before/after preference tuning")
     p.add_argument("--lazer", action="store_true", help="Treat --dataset as an osu!lazer root")
     p.add_argument("--ranked-statuses", default=None, help="osu! statuses for held-out eval (default 1,2,3,4 with --lazer)")
     p.add_argument("--eval-tracks", type=int, default=0)
@@ -463,6 +505,16 @@ def cmd_train(parser, opts):
         features=features if aux else None,
         freeze_encoder=bool(aux) or opts.decoder_only or use_diff_cond,
     )
+    rest_probe_items = None
+    if eval_windows and opts.eval_rest_windows > 0:
+        rest_probe_items = collect_rest_probe(
+            build_dataset(args, tokenizer, test=True), tokenizer, args, max_each=opts.eval_rest_windows
+        )
+        n_rest = sum(1 for *_, rest_window in rest_probe_items if rest_window)
+        print(
+            f"Prepared rest probe: {n_rest} rest + {len(rest_probe_items) - n_rest} mapped held-out window(s)",
+            flush=True,
+        )
     run_training(
         base=base,
         tokenizer=tokenizer,
@@ -477,6 +529,7 @@ def cmd_train(parser, opts):
         ablate_eval=bool(aux) or use_diff_cond,
         use_diff_cond=opts.diff_cond,
         diff_params_predictor=diff_params_predictor,
+        rest_probe_items=rest_probe_items,
     )
 
 

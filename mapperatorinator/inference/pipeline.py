@@ -25,6 +25,7 @@ from mapperatorinator.inference import Preprocessor, Processor, Postprocessor, B
     generation_config_from_beatmap, beatmap_config_from_beatmap, background_line
 from mapperatorinator.inference.server import InferenceClient
 from mapperatorinator.inference.super_timing_generator import SuperTimingGenerator
+from mapperatorinator.beatmap.breaks import add_break_periods
 from mapperatorinator.model import Mapperatorinator
 from mapperatorinator.beatmap.metrics import compute_beatmap_metrics, format_beatmap_metrics
 from mapperatorinator.tokenizer import ContextType
@@ -460,6 +461,10 @@ def generate(
         super_timing_generator = SuperTimingGenerator(args, timing_model, timing_tokenizer)
         timing_events, timing_times = super_timing_generator.generate(audio, generation_config, verbose=verbose)
         timing = postprocessor.generate_timing(timing_events)
+        if args.merge_redundant_redlines:
+            timing = postprocessor.merge_redundant_redlines(
+                timing, postprocessor.beat_marker_times(timing_events),
+                end_ms=len(audio) / args.train.data.sample_rate * 1000.0)
         extra_in_context[ContextType.TIMING] = timing
         if ContextType.TIMING in output_type:
             output_type.remove(ContextType.TIMING)
@@ -476,6 +481,10 @@ def generate(
         )[0]
         timing_events, timing_times = events_of_type(timing_events, timing_times, TIMING_TYPES)
         timing = postprocessor.generate_timing(timing_events)
+        if args.merge_redundant_redlines:
+            timing = postprocessor.merge_redundant_redlines(
+                timing, postprocessor.beat_marker_times(timing_events),
+                end_ms=len(audio) / args.train.data.sample_rate * 1000.0)
         extra_in_context[ContextType.TIMING] = timing
         if ContextType.TIMING in output_type:
             output_type.remove(ContextType.TIMING)
@@ -591,6 +600,9 @@ def generate(
         result = postprocessor.add_to_beatmap(result, beatmap_path)
         if verbose:
             logger.info("Merged generated content with reference beatmap")
+
+    if args.add_breaks:
+        result = add_break_periods(result, min_gap_ms=args.break_min_gap_ms)
 
     if args.add_to_beatmap and args.overwrite_reference_beatmap:
         output_osu_path = Path(beatmap_path)

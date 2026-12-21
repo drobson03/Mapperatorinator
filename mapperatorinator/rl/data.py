@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 from mapperatorinator.dataset.mmrs_dataset import BeatmapDatasetIterable
 from mapperatorinator.beatmap.parser import OsuParser
 from mapperatorinator.resources import CONFIG_DIR
-from mapperatorinator.rl.grpo import encode_conditions, hits, map_window, target_sr_of
+from mapperatorinator.rl.grpo import encode_conditions, hits, is_rest_window, map_window, sft_window, target_sr_of
 from mapperatorinator.training.data import get_dataset
 
 DEFAULT_LAZER_RANKED_STATUSES = [1, 2, 3, 4]  # ranked, approved, qualified, loved
@@ -324,6 +324,44 @@ def print_lazer_index_summary(dataset):
             f"SS PP median={valid_pp['PP'].median():.1f}pp, "
             f"mean |rosu - realm|={sr_drift:.3f}★"
         )
+
+
+def collect_rest_probe(dataset, tokenizer, args, *, max_each):
+    """Held-out (decoder_input_ids, raw conditions, is_rest) windows for the rest probe.
+
+    Takes up to ``max_each`` rest windows (human map left empty) and as many normally mapped
+    windows, at most one mapped window per track so the comparison spans many songs.
+    """
+    items = []
+    n_rest = n_mapped = 0
+    orig_start, orig_end = dataset.start, dataset.end
+    try:
+        for track_idx in range(orig_start, orig_end):
+            dataset.start, dataset.end = track_idx, track_idx + 1
+            mapped_from_track = 0
+            for batch in DataLoader(dataset, batch_size=1):
+                rest_window = is_rest_window(batch, tokenizer, args.data)
+                if rest_window and n_rest >= max_each:
+                    continue
+                if not rest_window and (n_mapped >= max_each or mapped_from_track >= 1):
+                    continue
+                if not rest_window and map_window(batch, tokenizer, len(batch["labels"][0])) is None:
+                    continue
+                sft_ex = sft_window(batch)
+                if sft_ex is None:
+                    continue
+                ids, _, conditions = sft_ex
+                items.append((ids, conditions, rest_window))
+                if rest_window:
+                    n_rest += 1
+                else:
+                    n_mapped += 1
+                    mapped_from_track += 1
+                if n_rest >= max_each and n_mapped >= max_each:
+                    return items
+    finally:
+        dataset.start, dataset.end = orig_start, orig_end
+    return items
 
 
 def attach_audio_metadata(dataset):

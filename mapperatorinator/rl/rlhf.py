@@ -1,10 +1,12 @@
-"""Human-in-the-loop preference tuning: blind A/B pair generation, the local rater UI, and DPO training."""
+"""Human-in-the-loop preference tuning: blind A/B pair generation, the local rater UI, and SimPO/DPO training."""
 import json
+import os
 import random
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import mean
+from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
 import torch
@@ -12,6 +14,7 @@ from torch.utils.data import DataLoader
 
 from mapperatorinator.atomic_io import atomic_write, write_json_atomic
 from mapperatorinator.conditioning.difficulty import load_diff_params_predictor
+from mapperatorinator.model.loading import load_model_loaders
 from mapperatorinator.rl.audio_clips import extract_hq_audio_segment
 from mapperatorinator.rl.checkpoint import append_metrics, checkpoint_aux, load_or_init_model, load_v32, save_adapter
 from mapperatorinator.rl.data import (
@@ -23,13 +26,14 @@ from mapperatorinator.rl.data import (
     iter_windows,
     resolve_track_splits,
 )
-from mapperatorinator.rl.dpo import dpo_step, sample_candidates, sequence_logp
+from mapperatorinator.rl.dpo import dpo_step, sample_candidates, segments_logp, sequence_logp
 from mapperatorinator.rl.grpo import (
     build_optimizer,
     encode_conditions,
     evaluate_against_base,
     format_eval_table,
     hits,
+    map_window,
     reward_breakdown,
     set_cosine_lrs,
 )
@@ -263,6 +267,168 @@ def generate_pairs(opts):
         raise SystemExit("No usable A/B pairs generated")
     print(f"Saved {generated} pair(s) to {opts.output}", flush=True)
 
+def write_single_map_dataset(root, beatmap_path, audio_path, *, star_rating):
+    """Write a one-beatmap MMRS-style metadata.parquet pointing at absolute .osu/audio paths."""
+    import pandas as pd
+
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([dict(
+        BeatmapSetId=1,
+        Id=-1,
+        BeatmapSetFolder="",
+        BeatmapFile=str(Path(beatmap_path).resolve()),
+        AudioFile=str(Path(audio_path).resolve()),
+        ModeInt=0,
+        Ranked=1,
+        UserId=-1,
+        SubmittedDate=pd.Timestamp("2026-01-01"),
+        DifficultyRating=float(star_rating),
+        StarRating=[float(star_rating)] * 7,
+    )]).to_parquet(root / "metadata.parquet")
+    return root
+
+
+def map_windows_from_beatmap(dataset_root, tokenizer, device, seed):
+    """Tokenize a full beatmap through the training pipeline: {window_start_ms: window dict}."""
+    args = load_config(Path(dataset_root), 1, device, eval_start=0, eval_end=1, seed=seed)
+    args.data.dt_augment_prob = 0
+    setup_args(args)
+    dataset = attach_audio_metadata(build_dataset(args, tokenizer, test=True))
+    windows = {}
+    for batch in DataLoader(dataset, batch_size=1):
+        start_ms = int(round(float(batch["window_start_ms"][0].item())))
+        frames = batch["frames"]
+        length_ms = frames.shape[-1] * 1000.0 / args.model.spectrogram.sample_rate
+        window = map_window(batch, tokenizer, 10 ** 6)
+        if window is None:
+            windows[start_ms] = {"start_ms": start_ms, "length_ms": length_ms, "frames": frames[0]}
+            continue
+        prefix, raw_conditions, target = window
+        objects, _ = decode_playfield(target, tokenizer, args.data)
+        for obj in objects:
+            obj["ms"] += start_ms
+            obj["end_ms"] += start_ms
+        windows[start_ms] = {
+            "start_ms": start_ms,
+            "length_ms": length_ms,
+            "frames": frames[0],
+            "prefix": prefix.cpu(),
+            "conditions": {k: v.cpu() for k, v in raw_conditions.items()},
+            "actions": torch.tensor(target, dtype=torch.long),
+            "objects": objects,
+        }
+    return windows, args
+
+
+def pairs_from_maps(opts):
+    """Cut full-song maps from two models (`rl song-maps` output) into long, window-aligned blind A/B clips."""
+    manifest = json.loads((opts.maps_dir / "manifest.json").read_text(encoding="utf-8"))
+    model_names = list(manifest["models"])
+    if len(model_names) != 2:
+        raise SystemExit(f"Expected exactly 2 models in {opts.maps_dir / 'manifest.json'}, found {model_names}")
+    if opts.output.exists() and any(opts.output.iterdir()):
+        raise SystemExit(f"Output directory already exists and is non-empty: {opts.output}")
+    opts.output.mkdir(parents=True, exist_ok=True)
+    (opts.output / "audio").mkdir(exist_ok=True)
+    (opts.output / "tensors").mkdir(exist_ok=True)
+
+    probe_args = load_config(Path("."), 1, opts.device, seed=opts.seed)
+    setup_args(probe_args)
+    _, tokenizer_loader = load_model_loaders(
+        probe_args.pretrained_path, probe_args, device=torch.device(opts.device),
+        attn_implementation="sdpa", gamemode=0,
+    )
+    tokenizer = tokenizer_loader()
+    rng = random.Random(opts.seed)
+    difficulty = float(manifest.get("difficulty", 5.5))
+    name_a, name_b = model_names
+
+    write_json_atomic(opts.output / "manifest.json", {
+        "version": 2,
+        "kind": "song_maps",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "resume": manifest["models"][opts.resume_model or name_a],
+        "models": manifest["models"],
+        "maps_dir": str(opts.maps_dir.resolve()),
+        "windows_per_clip": opts.windows_per_clip,
+        "difficulty": difficulty,
+    })
+
+    def pack(windows):
+        return [
+            {"window": w["start_ms"], "prefix": w["prefix"], "conditions": w["conditions"], "actions": w["actions"]}
+            for w in windows
+        ]
+
+    count = 0
+    for song in manifest["songs"]:
+        per_model = {}
+        for name in (name_a, name_b):
+            ds_root = write_single_map_dataset(
+                opts.output / "_datasets" / f"{song['slug']}-{name}",
+                song["maps"][name], song["audio"], star_rating=difficulty,
+            )
+            per_model[name], data_args = map_windows_from_beatmap(ds_root, tokenizer, opts.device, opts.seed)
+        starts = sorted(set(per_model[name_a]) & set(per_model[name_b]))
+        made = 0
+        for i in range(0, len(starts), opts.windows_per_clip):
+            group = starts[i:i + opts.windows_per_clip]
+            wa = [per_model[name_a][s] for s in group]
+            wb = [per_model[name_b][s] for s in group]
+            seg_a = [w for w in wa if "actions" in w]
+            seg_b = [w for w in wb if "actions" in w]
+            objs_a = [o for w in seg_a for o in w["objects"]]
+            objs_b = [o for w in seg_b for o in w["objects"]]
+            if len(objs_a) < opts.min_objects or len(objs_b) < opts.min_objects:
+                continue
+            count += 1
+            made += 1
+            pair_id = f"{count:04d}"
+            clip_start = group[0]
+            clip_end = group[-1] + wa[-1]["length_ms"]
+            _, duration_ms = extract_hq_audio_segment(
+                opts.output / "audio" / f"{pair_id}.wav",
+                song["audio"],
+                start_ms=clip_start,
+                end_ms=clip_end,
+                fallback_wave=torch.cat([w["frames"] for w in wa]),
+                fallback_sample_rate=data_args.model.spectrogram.sample_rate,
+                fallback_start_ms=0,
+            )
+            tensor_path = opts.output / "tensors" / f"{pair_id}.pt"
+            with TemporaryDirectory(dir=tensor_path.parent) as tmp:
+                temp = Path(tmp) / tensor_path.name
+                torch.save({"segments_a": pack(seg_a), "segments_b": pack(seg_b)}, temp)
+                os.replace(temp, tensor_path)
+            _append_jsonl(opts.output / "pairs.jsonl", {
+                "id": pair_id,
+                "swapped": bool(rng.getrandbits(1)),
+                "difficulty": round(difficulty, 2),
+                "song_title": f"{song['artist']} - {song['title']}",
+                "audio_start_ms": float(clip_start),
+                "audio_duration_ms": round(duration_ms, 1),
+                "objects_a": objs_a,
+                "objects_b": objs_b,
+                "objects_ref": [],
+                "model_a": name_a,
+                "model_b": name_b,
+                "song": song["slug"],
+                "clip_ms": [clip_start, round(clip_end, 1)],
+                "len_a": int(sum(w["actions"].numel() for w in seg_a)),
+                "len_b": int(sum(w["actions"].numel() for w in seg_b)),
+            })
+            print(
+                f"Pair {pair_id}: {song['artist']} - {song['title']} "
+                f"[{clip_start / 1000:.1f}s-{clip_end / 1000:.1f}s] objs={len(objs_a)} vs {len(objs_b)}",
+                flush=True,
+            )
+        print(f"{song['slug']}: {made} clip pair(s)", flush=True)
+    if not count:
+        raise SystemExit("No usable clip pairs produced")
+    print(f"Saved {count} long-clip pair(s) to {opts.output}", flush=True)
+
+
 def make_rater_handler(pairs_dir):
     pairs_dir = Path(pairs_dir)
     pairs = _load_jsonl(pairs_dir / "pairs.jsonl")
@@ -412,8 +578,8 @@ def serve_rater(opts):
         server.server_close()
 
 def train_dpo(opts):
-    pairs_dir = opts.pairs_dir
-    manifest_path = pairs_dir / "manifest.json"
+    pairs_dirs = [Path(p) for p in opts.pairs_dirs]
+    manifest_path = pairs_dirs[0] / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
 
     resume = opts.resume
@@ -427,11 +593,20 @@ def train_dpo(opts):
     if opts.device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("No CUDA device available")
 
-    active, _ = load_active_ratings(pairs_dir)
-    usable_ratings = [r for r in active if r.get("winner") in ("a", "b")]
+    usable_ratings = []
+    for pairs_dir in pairs_dirs:
+        active, _ = load_active_ratings(pairs_dir)
+        rated = [(pairs_dir, r) for r in active if r.get("winner") in ("a", "b")]
+        print(f"Loaded {len(rated)} A/B preference pair(s) from {pairs_dir}", flush=True)
+        usable_ratings.extend(rated)
     if not usable_ratings:
-        raise SystemExit(f"No A/B preference ratings found in {pairs_dir / 'ratings.jsonl'}")
-    print(f"Loaded {len(usable_ratings)} A/B preference pair(s) from {pairs_dir}", flush=True)
+        raise SystemExit("No A/B preference ratings found in " + ", ".join(str(p / "ratings.jsonl") for p in pairs_dirs))
+    print(
+        f"Preference objective: {opts.loss} (beta={opts.beta}"
+        + (f", gamma={opts.gamma}" if opts.loss == "simpo" else "")
+        + f", label_smoothing={opts.label_smoothing}, nll_weight={opts.nll_weight})",
+        flush=True,
+    )
 
     names = checkpoint_aux(opts, resume)
 
@@ -472,31 +647,76 @@ def train_dpo(opts):
         resume=resume,
     )
 
-    # Pre-encode all rated pairs once through frozen V32 encoder + auxiliary features.
+    # Pre-encode all rated pairs once through frozen V32 encoder + auxiliary features, and score
+    # chosen/rejected under the starting policy so the DPO reference is always the model being
+    # tuned (pairs sampled by an older adapter stay valid; SimPO only uses these for drift stats).
+    def encode(raw_conditions):
+        cond_dev = {k: v.to(opts.device) for k, v in raw_conditions.items()}
+        return encode_conditions(base.get_encoder(), cond_dev, features if names else None)
+
     prepared = []
+    use_mean = opts.length_normalize or opts.loss == "simpo"
+    was_training = model.training
+    model.eval()
     with torch.no_grad():
-        for rating in usable_ratings:
+        for pairs_dir, rating in usable_ratings:
             pair_id = rating["id"]
             tensor_path = pairs_dir / "tensors" / f"{pair_id}.pt"
             if not tensor_path.is_file():
                 continue
             payload = torch.load(tensor_path, map_location="cpu", weights_only=False)
-            cond_dev = {k: v.to(opts.device) for k, v in payload["conditions"].items()}
-            model_cond = encode_conditions(base.get_encoder(), cond_dev, features if names else None)
-            winner, loser = ("a", "b") if rating["winner"] == "a" else ("b", "a")
-            logp = "ref_mean_logp" if opts.length_normalize else "ref_sum_logp"
-            prepared.append({
-                "id": pair_id,
-                "prefix": payload["prefix"].to(opts.device),
-                "conditions": model_cond,
-                "chosen": payload[f"actions_{winner}"].to(opts.device),
-                "rejected": payload[f"actions_{loser}"].to(opts.device),
-                "ref_chosen_logp": payload[f"{logp}_{winner}"],
-                "ref_rejected_logp": payload[f"{logp}_{loser}"],
-            })
+            winner = rating["winner"]
+            entry = {"id": f"{pairs_dir.name}/{pair_id}"}
+            if "segments_a" in payload:
+                # Long clip: several model windows per side, each map with its own prefix.
+                encoded_windows = {}
+
+                def to_segments(raw_segments):
+                    out = []
+                    for seg in raw_segments:
+                        dp = seg["conditions"].get("diff_params")
+                        key = (
+                            int(seg.get("window", len(encoded_windows))),
+                            tuple(round(float(x), 4) for x in dp.flatten().tolist()) if dp is not None else None,
+                        )
+                        if key not in encoded_windows:
+                            encoded_windows[key] = encode(seg["conditions"])
+                        out.append({
+                            "prefix": seg["prefix"].to(opts.device),
+                            "conditions": encoded_windows[key],
+                            "actions": seg["actions"].to(opts.device),
+                        })
+                    return out
+
+                seg_a = to_segments(payload["segments_a"])
+                seg_b = to_segments(payload["segments_b"])
+                chosen_segs, rejected_segs = (seg_a, seg_b) if winner == "a" else (seg_b, seg_a)
+                sum_w, mean_w = segments_logp(model, chosen_segs, tokenizer.pad_id)
+                sum_l, mean_l = segments_logp(model, rejected_segs, tokenizer.pad_id)
+                entry.update(chosen_segments=chosen_segs, rejected_segments=rejected_segs)
+            else:
+                model_cond = encode(payload["conditions"])
+                actions_a = payload["actions_a"].to(opts.device)
+                actions_b = payload["actions_b"].to(opts.device)
+                prefix_dev = payload["prefix"].to(opts.device)
+                chosen, rejected = (actions_a, actions_b) if winner == "a" else (actions_b, actions_a)
+                sum_w, mean_w = sequence_logp(model, prefix_dev, model_cond, chosen, tokenizer.pad_id)
+                sum_l, mean_l = sequence_logp(model, prefix_dev, model_cond, rejected, tokenizer.pad_id)
+                entry.update(prefix=prefix_dev, conditions=model_cond, chosen=chosen, rejected=rejected)
+            entry["ref_chosen_logp"] = float((mean_w if use_mean else sum_w).item())
+            entry["ref_rejected_logp"] = float((mean_l if use_mean else sum_l).item())
+            prepared.append(entry)
+    model.train(was_training)
 
     if not prepared:
         raise SystemExit("No tensor files found for rated pairs")
+    start_acc = mean(float(p["ref_chosen_logp"] > p["ref_rejected_logp"]) for p in prepared)
+    start_gap = mean(p["ref_chosen_logp"] - p["ref_rejected_logp"] for p in prepared)
+    print(
+        f"Starting policy already prefers the human-chosen map in {start_acc*100:.1f}% of {len(prepared)} pair(s) "
+        f"(mean {'per-token ' if use_mean else ''}logp gap {start_gap:+.4f})",
+        flush=True,
+    )
 
     eval_windows = None
     if eval_end > eval_start:
@@ -554,6 +774,9 @@ def train_dpo(opts):
                 beta=opts.beta,
                 label_smoothing=opts.label_smoothing,
                 length_normalize=opts.length_normalize,
+                loss_type=opts.loss,
+                gamma=opts.gamma,
+                nll_weight=opts.nll_weight,
             )
             step += 1
             epoch_losses.append(metrics.loss)
@@ -563,6 +786,7 @@ def train_dpo(opts):
             print(" ".join([
                 f"dpo epoch={epoch}/{opts.epochs} step={step}/{total_steps}",
                 f"loss={metrics.loss:.4f} acc={metrics.accuracy*100:.0f}% margin={metrics.margin:+.4f}",
+                f"nll_w={metrics.nll_chosen:.4f} drift={metrics.kl_chosen:.4f}/{metrics.kl_rejected:.4f}",
                 format_grads(metrics),
                 *format_gates(metrics),
             ]), flush=True)
@@ -578,4 +802,4 @@ def train_dpo(opts):
     predictor = load_diff_params_predictor(resume, device="cpu") if resume is not None else None
     save_adapter(opts.output, model, args, names=names, diff_params_predictor=predictor)
     append_metrics(opts.output, pending_metrics)
-    print(f"Saved DPO-trained adapter from {len(prepared)} preference pair(s) to {opts.output}", flush=True)
+    print(f"Saved {opts.loss.upper()}-trained adapter from {len(prepared)} preference pair(s) to {opts.output}", flush=True)

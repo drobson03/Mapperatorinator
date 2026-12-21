@@ -22,7 +22,10 @@ from mapperatorinator.rl.grpo import (
     evaluate_against_base,
     format_eval_table,
     hits,
+    is_rest_window,
+    map_window,
     parameter_groups,
+    rest_probe,
     reward_breakdown,
     sample,
     set_cosine_lrs,
@@ -73,6 +76,16 @@ def format_sft_log(step, total_steps, metrics, has_fusion):
     ]
     return " ".join(parts + format_gates(metrics))
 
+def format_rest_probe(probe):
+    def fmt(v):
+        return "n/a" if v is None else f"{v:.3f}"
+    b, q = probe["base"], probe["policy"]
+    return (
+        f"Rest probe (P[empty map], {q['rest_windows']} rest / {q['normal_windows']} mapped held-out windows): "
+        f"rest_p base={fmt(b['rest_p'])} policy={fmt(q['rest_p'])} | "
+        f"false_rest_p base={fmt(b['false_rest_p'])} policy={fmt(q['false_rest_p'])}"
+    )
+
 def run_training(
     *,
     base,
@@ -88,6 +101,7 @@ def run_training(
     ablate_eval=False,
     use_diff_cond=False,
     diff_params_predictor=None,
+    rest_probe_items=None,
 ):
     model, names, state = load_or_init_model(
         base,
@@ -145,6 +159,21 @@ def run_training(
 
     pending_metrics = []
     checkpoint_written = output.exists()
+    prepared_rest_items = None
+
+    def run_rest_probe():
+        nonlocal prepared_rest_items
+        if not rest_probe_items:
+            return None
+        if prepared_rest_items is None:
+            prepared_rest_items = [
+                (ids.to(opts.device), prepare_conditions(cond), rest_window)
+                for ids, cond, rest_window in rest_probe_items
+            ]
+        return {
+            "base": rest_probe(model, prepared_rest_items, tokenizer, disable_adapter=True),
+            "policy": rest_probe(model, prepared_rest_items, tokenizer),
+        }
 
     def run_eval(step_label, *, phase="grpo"):
         if not eval_windows:
@@ -159,6 +188,10 @@ def run_training(
             ablate=ablate_eval and has_extra_cond,
         )
         print(f"\nHeld-out eval @ {phase}={step_label}:\n{format_eval_table(results)}\n", flush=True)
+        probe = run_rest_probe()
+        if probe is not None:
+            results["rest_probe"] = probe
+            print(format_rest_probe(probe) + "\n", flush=True)
         pending_metrics.append({"type": "eval", "phase": phase, "group": step_label, "results": results})
         if checkpoint_written:
             append_metrics(output, pending_metrics)
@@ -210,6 +243,8 @@ def run_training(
                     gate_lr=opts.sft_gate_lr,
                 )
                 examples = []
+                sft_windows_seen = 0
+                sft_rest_windows = 0
 
                 def run_sft_step():
                     nonlocal sft_completed
@@ -218,15 +253,27 @@ def run_training(
                     examples.clear()
                     sft_completed += 1
                     pending_metrics.append({"type": "sft", "step": sft_completed, **sft_metrics.to_dict()})
-                    print(format_sft_log(sft_completed, opts.sft_steps, sft_metrics, has_extra_cond), flush=True)
+                    print(
+                        format_sft_log(sft_completed, opts.sft_steps, sft_metrics, has_extra_cond)
+                        + f" | rests={sft_rest_windows}/{sft_windows_seen}",
+                        flush=True,
+                    )
 
                 while sft_completed < opts.sft_steps and not interrupted:
                     pass_usable = 0
-                    for batch, *_ in usable_windows():
+                    for batch in prefetch_batches(DataLoader(dataset, batch_size=1), maxsize=6):
+                        # Rest windows (breaks, intros, outros) teach the model where to leave the map empty.
+                        rest_window = is_rest_window(batch, tokenizer, args.data)
+                        if rest_window and not getattr(opts, "sft_rests", True):
+                            continue
+                        if not rest_window and map_window(batch, tokenizer, opts.tokens) is None:
+                            continue
                         sft_ex = sft_window(batch)
                         if sft_ex is None:
                             continue
                         pass_usable += 1
+                        sft_windows_seen += 1
+                        sft_rest_windows += int(rest_window)
                         dec_in, labels, conditions = sft_ex
                         examples.append((
                             dec_in.to(opts.device, non_blocking=True),
