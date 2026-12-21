@@ -1,70 +1,82 @@
 """Optimizer and learning-rate schedule construction for pre-training / fine-tuning."""
-from torch.optim import Optimizer
+import torch
+from torch.optim import AdamW, Muon, Optimizer
 from torch.optim.lr_scheduler import ConstantLR, CosineAnnealingLR, LinearLR, LRScheduler, SequentialLR
 
 from mapperatorinator.config import TrainConfig
 from mapperatorinator.model.modeling_mapperatorinator import Mapperatorinator
 
 
-def get_optimizer(model: Mapperatorinator, args: TrainConfig) -> Optimizer:
-    no_decay = ["bias", "LayerNorm", "layernorm", "layer_norm", "ln"]
+class MuonWithAdamW(Optimizer):
+    """``torch.optim.Muon`` for hidden weight matrices plus ``torch.optim.AdamW`` for the rest, stepped as one.
 
-    optimizer_grouped_parameters = [
-        {
-            "params": [
-                p
-                for n, p in model.named_parameters()
-                if not any(nd in n for nd in no_decay)
-            ],
-            "weight_decay": args.optim.weight_decay,
-        },
-        {
-            "params": [
-                p
-                for n, p in model.named_parameters()
-                if any(nd in n for nd in no_decay)
-            ],
-            "weight_decay": 0.0,
-        },
-    ]
+    Muon only accepts 2-D parameters, and is not meant for embeddings or the output head, so those, norms,
+    biases and conv kernels go to AdamW. ``param_groups`` are the inner optimizers' own group dicts (Muon's
+    first), so LR schedulers and logging see and adjust both learning rates.
+    """
+
+    def __init__(self, muon: Muon, adamw: AdamW):
+        self.muon = muon
+        self.adamw = adamw
+        super().__init__([*muon.param_groups, *adamw.param_groups], defaults={})
+
+    def _sync_groups(self) -> None:
+        self.param_groups = [*self.muon.param_groups, *self.adamw.param_groups]
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        self.muon.step()
+        self.adamw.step()
+        return loss
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        self.muon.zero_grad(set_to_none)
+        self.adamw.zero_grad(set_to_none)
+
+    def state_dict(self) -> dict:
+        return {"muon": self.muon.state_dict(), "adamw": self.adamw.state_dict()}
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        self.muon.load_state_dict(state_dict["muon"])
+        self.adamw.load_state_dict(state_dict["adamw"])
+        # Loading replaces the inner group dicts; point at the new ones so schedulers keep driving them.
+        self._sync_groups()
+
+
+def _use_muon(name: str, param: torch.Tensor) -> bool:
+    return param.ndim == 2 and param.size(0) < 10000 and not any(kw in name.lower() for kw in ("embed", "proj_out"))
+
+
+def get_optimizer(model: Mapperatorinator, args: TrainConfig) -> Optimizer:
+    params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
 
     if args.optim.name == 'adamw':
-        from torch.optim import AdamW
-        optimizer = AdamW(
-            optimizer_grouped_parameters,
+        no_decay = ["bias", "LayerNorm", "layernorm", "layer_norm", "ln"]
+        return AdamW(
+            [
+                {"params": [p for n, p in params if not any(nd in n for nd in no_decay)],
+                 "weight_decay": args.optim.weight_decay},
+                {"params": [p for n, p in params if any(nd in n for nd in no_decay)],
+                 "weight_decay": 0.0},
+            ],
             lr=args.optim.base_lr,
         )
-    elif args.optim.name == 'muon':
-        from mapperatorinator.training.muon import Muon
-        """
-        Muon is intended to optimize only the internal ≥2D parameters of a network. 
-        Embeddings, classifier heads, and scalar or vector parameters should be optimized using AdamW.
-        """
-        adamw_params = [
-            param for name, param in model.named_parameters()
-            if (any(kw in name.lower() for kw in {'embed', 'proj_out'}) or param.ndim <= 1)
-        ]
-        
-        adamw_param_set = set(adamw_params)
-        muon_params = [
-            param for _, param in model.named_parameters()
-            if param not in adamw_param_set
-        ]
+
+    if args.optim.name == 'muon':
+        muon_params = [p for n, p in params if _use_muon(n, p)]
+        adamw_params = [p for n, p in params if not _use_muon(n, p)]
         print(f"Number of parameters for Muon: {len(muon_params)}")
         print(f"Number of parameters for AdamW: {len(adamw_params)}")
-
-        optimizer = Muon(
-            muon_params=muon_params,
-            lr=args.optim.base_lr,
-            adamw_lr=args.optim.base_lr_2,
-            adamw_params=adamw_params,
-            adamw_betas=(0.90, 0.95),
-            adamw_wd=args.optim.weight_decay,
+        return MuonWithAdamW(
+            Muon(muon_params, lr=args.optim.base_lr, weight_decay=0.0, momentum=0.95, nesterov=True, ns_steps=6),
+            AdamW(adamw_params, lr=args.optim.base_lr_2, betas=(0.9, 0.95), weight_decay=args.optim.weight_decay),
         )
-    else:
-        raise NotImplementedError(f"Unknown optimizer {args.optim.name!r} (expected muon/adamw)")
 
-    return optimizer
+    raise NotImplementedError(f"Unknown optimizer {args.optim.name!r} (expected muon/adamw)")
 
 
 def get_scheduler(optimizer: Optimizer, args: TrainConfig, accelerator) -> LRScheduler:
