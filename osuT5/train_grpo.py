@@ -47,7 +47,7 @@ from osuT5.utils.model_utils import get_dataset, load_model_loaders, save_lora_c
 from osuT5.dataset.mmrs_dataset import BeatmapDatasetIterable
 from osuT5.dataset.osu_parser import OsuParser
 
-ABLATION_VARIANTS = ("decoder_only", "parakeet", "muscriptor", "both")
+ABLATION_VARIANTS = ("decoder_only", "parakeet", "muscriptor", "stems", "both", "all")
 DEFAULT_LAZER_RANKED_STATUSES = [1, 2, 3, 4]  # ranked, approved, qualified, loved
 _STATUS_ALIASES = {
     "graveyard": [-2],
@@ -126,9 +126,29 @@ def rate(notes):
 
 
 def aux_names(aux):
-    if aux == "both":
-        return list(SOURCES)
-    return [aux] if aux else []
+    if not aux:
+        return []
+    if isinstance(aux, (list, tuple)):
+        tokens = [str(item).strip().lower() for item in aux if str(item).strip()]
+    else:
+        tokens = [part.strip().lower() for part in str(aux).split(",") if part.strip()]
+    resolved = []
+    for token in tokens:
+        if token == "both":
+            for n in ("parakeet", "muscriptor"):
+                if n not in resolved:
+                    resolved.append(n)
+        elif token == "all":
+            for n in SOURCES:
+                if n not in resolved:
+                    resolved.append(n)
+        elif token in SOURCES:
+            if token not in resolved:
+                resolved.append(token)
+        else:
+            valid = ", ".join([*SOURCES, "both", "all"])
+            raise ValueError(f"Unknown auxiliary encoder {token!r} (valid: {valid}, or comma-separated)")
+    return resolved
 
 
 def variant_spec(variant):
@@ -190,15 +210,22 @@ def load_or_init_model(
     if resume is not None:
         resume = Path(resume)
         resumed_aux = read_fusion_sources(resume)
+        added_aux = []
         if resumed_aux is not None:
-            if names and set(names) != set(resumed_aux):
-                raise ValueError(
-                    f"Checkpoint fusion encoders {resumed_aux} do not match requested --aux {names}"
-                )
-            names = resumed_aux
+            if names:
+                if not set(resumed_aux).issubset(set(names)):
+                    raise ValueError(
+                        f"Checkpoint fusion encoders {resumed_aux} do not match requested --aux {names}"
+                    )
+                added_aux = [n for n in names if n not in resumed_aux]
+                names = list(resumed_aux) + added_aux
+            else:
+                names = list(resumed_aux)
         model = PeftModel.from_pretrained(base, resume, is_trainable=True)
         if resumed_aux is not None:
             load_fusion(model, resume, trainable=True)
+            for new_name in added_aux:
+                model.audio_fusion.add_source(new_name)
         elif names:
             if any(".encoder." in n for n, p in model.named_parameters() if p.requires_grad):
                 raise ValueError(
@@ -864,7 +891,11 @@ def build_parser():
     )
     parser.add_argument("--index-only", action="store_true", help="Refresh the lazer index without models")
     parser.add_argument("output", type=Path, nargs="?", help="Output directory for adapter or ablation suite")
-    parser.add_argument("--aux", choices=[*SOURCES, "both"], help="Frozen auxiliary audio features")
+    parser.add_argument(
+        "--aux",
+        default=None,
+        help="Frozen auxiliary audio features (parakeet, muscriptor, stems, both, all, or comma-separated)",
+    )
     parser.add_argument(
         "--fusion-mlp",
         action="store_true",
@@ -1068,11 +1099,17 @@ def main():
             parser.error("Cannot combine --resume with --precompute")
 
     resumed_aux = read_fusion_sources(opts.resume) if opts.resume is not None else None
-    requested_names = aux_names(opts.aux)
+    try:
+        requested_names = aux_names(opts.aux)
+    except ValueError as error:
+        parser.error(str(error))
     if resumed_aux is not None:
-        if requested_names and set(requested_names) != set(resumed_aux):
-            parser.error(f"--aux {opts.aux} conflicts with checkpoint fusion encoders {resumed_aux}")
-        names = resumed_aux
+        if requested_names:
+            if not set(resumed_aux).issubset(set(requested_names)):
+                parser.error(f"--aux {opts.aux} conflicts with checkpoint fusion encoders {resumed_aux}")
+            names = list(resumed_aux) + [n for n in requested_names if n not in resumed_aux]
+        else:
+            names = list(resumed_aux)
     else:
         names = requested_names
 

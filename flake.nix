@@ -147,7 +147,7 @@
         app = QApplication([])
         page = QWebEnginePage()
         PY
-        (cd osuT5 && PYTHONPATH=${muscriptor} HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m unittest test_auxiliary test_grpo test_dpo test_difficulty_params test_rosu_metrics)
+        (cd osuT5 && PYTHONPATH=${muscriptor} HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m unittest test_auxiliary test_grpo test_dpo test_difficulty_params test_rosu_metrics test_bs_roformer)
         touch "$out"
       '';
     };

@@ -87,12 +87,12 @@ class AuxiliaryTests(unittest.TestCase):
 
             # Active-subset ablation and branch RMS diagnostics.
             torch.testing.assert_close(fusion(hidden, inputs, active=()), hidden)
-            only_p = fusion(hidden, inputs, active=("parakeet",))
-            only_m = fusion(hidden, inputs, active=("muscriptor",))
+            singles = [fusion(hidden, inputs, active=(name,)) for name in SOURCES]
             both = fusion(hidden, inputs)
-            self.assertFalse(torch.equal(only_p, hidden))
-            self.assertFalse(torch.equal(only_m, hidden))
-            torch.testing.assert_close(both, hidden + (only_p - hidden) + (only_m - hidden))
+            for single in singles:
+                self.assertFalse(torch.equal(single, hidden))
+            expected = hidden + sum(single - hidden for single in singles)
+            torch.testing.assert_close(both, expected)
             with self.assertRaises(KeyError):
                 fusion(hidden, inputs, active=("unknown",))
             stats = fusion.stats(hidden, inputs)

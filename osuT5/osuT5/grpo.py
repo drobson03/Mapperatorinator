@@ -751,6 +751,8 @@ def evaluate_ablation(model, windows, tokenizer, data_args, *, samples_per_windo
             modes.append(("lora+diff_cond", (), True))
         for name in names:
             modes.append((f"lora+{name}", (name,), False))
+        if "parakeet" in names and "muscriptor" in names and len(names) > 2:
+            modes.append(("lora+para+musc", ("parakeet", "muscriptor"), False))
         if len(names) > 1 and diff_cond is not None:
             modes.append(("lora+aux", tuple(names), False))
         if (len(names) > 1) or (len(names) >= 1 and diff_cond is not None):
