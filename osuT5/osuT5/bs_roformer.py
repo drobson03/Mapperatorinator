@@ -20,6 +20,8 @@ from torch.nn import functional as F
 BS_ROFORMER_REPO = "lumabeat/bs-roformer-sw"
 BS_ROFORMER_REVISION = "24f22b26c5adbbef20883f38854e8cefeee0f790"
 STEM_NAMES = ("bass", "drums", "other", "vocals", "guitar", "piano")
+TOPLINE_STEM_INDICES = (2, 3, 4, 5)  # other (sax/synths/leads), vocals, guitar, piano (strips bass & drums)
+VOCAL_STEM_INDEX = 3
 STEM_MEL_BINS = 38
 STEM_DYN_DIMS = 4
 MIX_DYN_DIMS = 4
@@ -446,3 +448,60 @@ def extract_stem_features(
     out = torch.cat([per_stem_flat, mix_feats], dim=-1)
     expected_t = max(1, (mix.numel() + hop_length - 1) // hop_length)
     return out[:min(t_frames, expected_t)].float().contiguous()
+
+
+@torch.no_grad()
+def separate_16k_stems(separator: BSRoformer, wave_16k: torch.Tensor) -> torch.Tensor:
+    """Separate a mono 16 kHz waveform `(L,)` into 6 mono 16 kHz stems `(6, L)`."""
+    import torchaudio
+
+    device = separator.final_norm.gamma.device
+    wav16 = wave_16k.to(device=device, dtype=torch.float32).reshape(-1)
+    wav44 = torchaudio.functional.resample(wav16, 16000, separator.sample_rate)
+    stereo44 = torch.stack((wav44, wav44), dim=0)
+    sep44 = separator.separate(stereo44)  # (6, 2, L_44k)
+    sep16 = torchaudio.functional.resample(sep44.mean(dim=1), separator.sample_rate, 16000)
+    target_len = wav16.numel()
+    if sep16.shape[-1] > target_len:
+        sep16 = sep16[:, :target_len]
+    elif sep16.shape[-1] < target_len:
+        sep16 = F.pad(sep16, (0, target_len - sep16.shape[-1]))
+    return sep16.float().contiguous()
+
+
+def frame_rms_envelope(wave_16k: torch.Tensor, n_frames: int, *, win_samples: int = 800) -> torch.Tensor:
+    """Compute a smooth, unnormalized per-frame RMS envelope of shape `(n_frames,)`."""
+    wav = wave_16k.detach().float().reshape(-1)
+    if wav.numel() == 0 or n_frames <= 0:
+        return torch.zeros(max(0, n_frames), device=wav.device, dtype=torch.float32)
+    win = min(max(1, win_samples), wav.numel())
+    hop = max(1, win // 4)
+    padded = F.pad(wav, (win // 2, win // 2))
+    frames = padded.unfold(0, win, hop)
+    rms = frames.pow(2).mean(dim=-1).clamp_min(1e-12).sqrt()
+    env = F.interpolate(rms.view(1, 1, -1), size=n_frames, mode="linear", align_corners=False)
+    return env.view(n_frames)
+
+
+def modulate_topline_states(states: torch.Tensor, topline_wave_16k: torch.Tensor) -> torch.Tensor:
+    """Layer-norm MuScriptor topline states, then restore true unnormalized verse-vs-chorus loudness."""
+    normed = F.layer_norm(states.float(), (states.size(-1),))
+    rms = frame_rms_envelope(topline_wave_16k.to(states.device), states.size(0))
+    # Quiet verse (~0.01-0.03 RMS) -> ~0.35-0.50; loud chorus / sax solo (~0.15-0.30 RMS) -> ~1.0-1.3.
+    loudness_scale = 0.25 + 0.75 * (torch.log1p(rms * 50.0) / 3.0).clamp(0.0, 1.5)
+    return (normed * loudness_scale.unsqueeze(-1)).contiguous()
+
+
+def gate_vocal_states(
+    states: torch.Tensor,
+    vocal_wave_16k: torch.Tensor,
+    *,
+    silence_rms: float = 0.005,
+    full_rms: float = 0.05,
+) -> torch.Tensor:
+    """Layer-norm Parakeet vocal states, then smoothly zero out instrumental / silent frames."""
+    normed = F.layer_norm(states.float(), (states.size(-1),))
+    rms = frame_rms_envelope(vocal_wave_16k.to(states.device), states.size(0))
+    span = max(1e-5, full_rms - silence_rms)
+    activity = ((rms - silence_rms) / span).clamp(0.0, 1.0)
+    return (normed * activity.unsqueeze(-1)).contiguous()
