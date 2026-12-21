@@ -6,15 +6,16 @@ from pathlib import Path
 import torch
 from transformers.utils import cached_file
 
+from mapperatorinator.dataset.vocab import build_tokenizer
 from mapperatorinator.config import TrainConfig
 from mapperatorinator.event import EventType
 from mapperatorinator.model.configuration_mapperatorinator import MapperatorinatorConfig
 from mapperatorinator.model.modeling_mapperatorinator import Mapperatorinator
 from mapperatorinator.tokenizer import Tokenizer
 
+
 LORA_METADATA_FILENAME = "mapperatorinator_lora_metadata.json"
 _GAMEMODE_SUBFOLDER_PATTERN = re.compile(r"^gamemode=(\d+)$")
-
 
 
 def _get_model_config(
@@ -315,7 +316,7 @@ def load_model_loaders(
 
     def tokenizer_loader():
         if not ckpt_path:
-            tokenizer = get_tokenizer(train_args)
+            tokenizer = build_tokenizer(train_args)
         elif not _is_local_custom_checkpoint(ckpt_path):
             tokenizer = Tokenizer.from_pretrained(
                 ckpt_path.as_posix() if isinstance(ckpt_path, Path) else ckpt_path,
@@ -376,9 +377,3 @@ def load_model_loaders(
         return model
 
     return model_loader, tokenizer_loader
-
-
-def get_tokenizer(args: TrainConfig) -> Tokenizer:
-    return Tokenizer(args)
-
-

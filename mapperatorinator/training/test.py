@@ -12,7 +12,7 @@ from torch import nn
 from tqdm import tqdm
 
 from mapperatorinator.config import TrainConfig
-from mapperatorinator.dataset.data_utils import STEPS_PER_MILLISECOND, LABEL_IGNORE_ID
+from mapperatorinator.event import STEPS_PER_MILLISECOND, LABEL_IGNORE_ID
 from mapperatorinator.tokenizer import ContextType
 from mapperatorinator.tokenizer import EventType
 from mapperatorinator.resources import config_dir

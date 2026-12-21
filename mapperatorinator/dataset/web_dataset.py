@@ -11,19 +11,13 @@ from slider import Beatmap
 from torch.utils.data import IterableDataset
 
 from mapperatorinator.config import DataConfig
-from mapperatorinator.dataset.osu_parser import OsuParser
+from mapperatorinator.beatmap.parser import OsuParser
 from mapperatorinator.tokenizer import Tokenizer, ContextType
-from mapperatorinator.dataset.data_utils import (
-    SequenceDatasetMixin,
-    load_web_audio,
-    filter_web_beatmaps,
-    get_hitsounded_status,
-    get_song_length,
-    get_web_submitted_date,
-    get_speed_augment,
-    get_flip_augment,
-    calculate_difficulty,
-)
+from mapperatorinator.dataset.sequences import SequenceDatasetMixin, get_speed_augment, get_flip_augment
+from mapperatorinator.audio import load_web_audio, get_song_length
+from mapperatorinator.dataset.metadata import filter_web_beatmaps, get_web_submitted_date
+from mapperatorinator.beatmap.events import get_hitsounded_status
+from mapperatorinator.beatmap.metrics import calculate_difficulty
 
 
 class WebDataset(SequenceDatasetMixin, IterableDataset):

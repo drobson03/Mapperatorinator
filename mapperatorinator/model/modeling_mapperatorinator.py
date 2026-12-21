@@ -10,8 +10,8 @@ from transformers.modeling_outputs import Seq2SeqLMOutput, BaseModelOutput
 from mapperatorinator.model.configuration_mapperatorinator import MapperatorinatorConfig
 from mapperatorinator.model.custom_transformers import VarWhisperConfig, VarWhisperForConditionalGeneration
 from mapperatorinator.model.spectrogram import MelSpectrogram
+from mapperatorinator.event import LABEL_IGNORE_ID
 
-LABEL_IGNORE_ID = -100
 
 # Layout switches older (pre-V32) checkpoints stored in config.json, with the only value V32 supports.
 _V32_LAYOUT = {

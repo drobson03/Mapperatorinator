@@ -5,10 +5,11 @@ from scipy.signal import find_peaks
 from tqdm import tqdm
 
 from mapperatorinator.inference.config import InferenceConfig
-from mapperatorinator.dataset.data_utils import get_groups, BEAT_TYPES
+from mapperatorinator.beatmap.events import get_groups, BEAT_TYPES
 from mapperatorinator.tokenizer import ContextType, EventType, Event
 from mapperatorinator.inference.preprocessor import Preprocessor
-from mapperatorinator.inference.processor import Processor, GenerationConfig, MILISECONDS_PER_SECOND
+from mapperatorinator.inference.processor import Processor, GenerationConfig
+from mapperatorinator.event import MILISECONDS_PER_SECOND
 from mapperatorinator.tokenizer import MILISECONDS_PER_STEP
 
 

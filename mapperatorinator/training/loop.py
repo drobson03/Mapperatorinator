@@ -17,7 +17,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.data import DataLoader
 
 from mapperatorinator.config import TrainConfig
-from mapperatorinator.dataset.data_utils import LABEL_IGNORE_ID
+from mapperatorinator.event import LABEL_IGNORE_ID
 from mapperatorinator.model import Mapperatorinator
 from mapperatorinator.model.loading import save_lora_checkpoint_metadata
 from mapperatorinator.tokenizer import ContextType, EventType, Tokenizer

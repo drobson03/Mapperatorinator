@@ -7,6 +7,8 @@ import torch
 from torch import nn
 
 from mapperatorinator.atomic_io import load_weights, read_manifest, save_module
+from mapperatorinator.beatmap.metrics import DEFAULT_DIFF_PARAMS
+
 
 VERSION = 1
 
@@ -27,8 +29,6 @@ PARAM_SPECS = {
     "slider_multiplier": (0.6, 3.6, 0.05, 1.6, 0.5),
 }
 
-# Used when a beatmap or the user leaves a parameter unset.
-DEFAULT_DIFF_PARAMS = (4.0, 9.0, 8.0, 5.0, 1.4)
 
 ACOUSTIC_DIM = 11
 FEATURE_DIM = 5 + ACOUSTIC_DIM  # [sr, sr^2, log1p(sr), log1p(dur_s), log1p(bpm/120)] + 11 acoustic features
@@ -356,7 +356,7 @@ def train_diff_params_predictor(
     """Train DifficultyParamsPredictor directly on MMRS/lazer beatmap metadata + audio stats."""
     import pandas as pd
     from slider import Beatmap
-    from mapperatorinator.dataset.data_utils import load_audio_file
+    from mapperatorinator.audio import load_audio_file
 
     meta = pd.read_parquet(Path(dataset_path) / "metadata.parquet")
     if "ModeInt" in meta.columns:

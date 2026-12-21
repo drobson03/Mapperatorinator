@@ -14,11 +14,10 @@ from slider import TimingPoint, Beatmap
 from mapperatorinator.inference.config import InferenceConfig
 from mapperatorinator.inference.slider_path import SliderPath
 from mapperatorinator.inference.timing_points_change import TimingPointsChange, sort_timing_points
-from mapperatorinator.dataset.data_utils import get_groups, Group, BEAT_TYPES, TIMED_EVENTS
+from mapperatorinator.beatmap.events import get_groups, Group, BEAT_TYPES, TIMED_EVENTS
 from mapperatorinator.tokenizer import Event, EventType
 
 OSU_TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "template.osu")
-STEPS_PER_MILLISECOND = 0.1
 
 
 @dataclasses.dataclass

@@ -8,14 +8,13 @@ import numpy.typing as npt
 from slider import Beatmap, Circle, Slider, Spinner, TimingPoint
 from slider.curve import Linear, Catmull, Perfect, MultiBezier
 
-from mapperatorinator.tokenizer import Tokenizer
 from mapperatorinator.event import Event, EventType
-from mapperatorinator.dataset.data_utils import speed_events
+from mapperatorinator.beatmap.events import speed_events
 from mapperatorinator.config import TrainConfig
 
 
 class OsuParser:
-    def __init__(self, args: TrainConfig, tokenizer: Tokenizer) -> None:
+    def __init__(self, args: TrainConfig) -> None:
         self.position_precision = args.data.position_precision
         # Split X/Y position tokens. Only used with position_precision=1 to re-parse a reference beatmap losslessly.
         self.position_split_axes = False
@@ -71,7 +70,6 @@ class OsuParser:
             result = speed_events(result, speed)
 
         return result
-
 
     def parse_timing(self, beatmap: Beatmap | list[TimingPoint], speed: float = 1.0, song_length: Optional[float] = None) -> tuple[list[Event], list[int]]:
         """Extract all timing information from a beatmap."""
@@ -226,7 +224,6 @@ class OsuParser:
                 event_times.append(time_ms)
 
         return pos
-
 
     def _flip_pos(self, pos: npt.NDArray, flip: tuple[bool, bool]) -> npt.NDArray:
         horizontal, vertical = flip

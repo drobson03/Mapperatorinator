@@ -9,7 +9,7 @@ from slider import Beatmap
 from torch.utils.data import DataLoader
 
 from mapperatorinator.dataset.mmrs_dataset import BeatmapDatasetIterable
-from mapperatorinator.dataset.osu_parser import OsuParser
+from mapperatorinator.beatmap.parser import OsuParser
 from mapperatorinator.resources import CONFIG_DIR
 from mapperatorinator.rl.grpo import encode_conditions, hits, map_window, target_sr_of
 from mapperatorinator.training.data import get_dataset
@@ -122,7 +122,7 @@ def replace_iterable(dataset, iterable_cls):
     return dataset
 
 def build_dataset(args, tokenizer, *, test=False, windows_per_map=0):
-    dataset = get_dataset(args, test=test, parser=OsuParser(args, tokenizer), tokenizer=tokenizer)
+    dataset = get_dataset(args, test=test, parser=OsuParser(args), tokenizer=tokenizer)
     if not test:
         dataset.end = min(dataset.end, dataset.metadata.index.get_level_values(0).nunique())
     return limit_windows_per_map(dataset, windows_per_map)

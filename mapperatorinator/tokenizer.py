@@ -1,18 +1,24 @@
+import dataclasses
 import json
 import os
 from pathlib import Path
 from typing import Union, Optional
 
 import numpy as np
-from pandas import DataFrame
 from transformers.utils import PushToHubMixin, cached_file
 
-from mapperatorinator.dataset.data_utils import load_mmrs_metadata, filter_mmrs_metadata
-from mapperatorinator.event import Event, EventType, EventRange, ContextType
+from mapperatorinator.event import Event, EventType, EventRange, ContextType, MILISECONDS_PER_SECOND, MILISECONDS_PER_STEP
 from mapperatorinator.config import TrainConfig
 
-MILISECONDS_PER_SECOND = 1000
-MILISECONDS_PER_STEP = 10
+
+@dataclasses.dataclass
+class StyleIndex:
+    """Mapper and descriptor tables of a from-scratch tokenizer (built by dataset.vocab.build_tokenizer)."""
+    beatmap_mapper: dict[int, int] = dataclasses.field(default_factory=dict)  # beatmap_id -> mapper_id
+    mapper_idx: dict[int, int] = dataclasses.field(default_factory=dict)  # mapper_id -> mapper_idx
+    beatmap_descriptors: dict[int, list[int]] = dataclasses.field(default_factory=dict)  # beatmap_id -> [descriptor_idx]
+    descriptor_idx: dict[str, int] = dataclasses.field(default_factory=dict)  # descriptor_name -> descriptor_idx
+    num_descriptor_classes: int = 0
 
 
 class Tokenizer(PushToHubMixin):
@@ -38,11 +44,10 @@ class Tokenizer(PushToHubMixin):
         "descriptor_idx",
         "num_descriptor_classes",
         "num_cs_classes",
-        "metadata",
     ]
 
-    def __init__(self, args: TrainConfig = None):
-        """Fixed vocabulary tokenizer."""
+    def __init__(self, args: TrainConfig = None, style: Optional[StyleIndex] = None):
+        """Fixed vocabulary tokenizer. Without `args` it is empty and filled by load_state_dict/from_pretrained."""
         self.offset = 3
         self.beatmap_idx: dict[int, int] = {}  # beatmap_id -> beatmap_idx
         self.context_sos: dict[ContextType, int] = {}
@@ -65,6 +70,9 @@ class Tokenizer(PushToHubMixin):
         self.num_cs_classes = 0
 
         if args is not None:
+            if style is None:
+                raise ValueError("Build from-scratch tokenizers with mapperatorinator.dataset.vocab.build_tokenizer")
+
             def add_context_type(cts):
                 ct = ContextType(cts)
                 if ct not in self.context_sos:
@@ -86,9 +94,6 @@ class Tokenizer(PushToHubMixin):
                                         MILISECONDS_PER_SECOND / args.model.spectrogram.sample_rate)
             max_time_shift = int(miliseconds_per_sequence / MILISECONDS_PER_STEP)
 
-            if args.data.dataset_type == "mmrs":
-                self.metadata = self._get_metadata(args)
-
             self.event_ranges = [
                 EventRange(EventType.TIME_SHIFT, 0, max_time_shift),
                 EventRange(EventType.SNAPPING, 0, 16),
@@ -101,7 +106,9 @@ class Tokenizer(PushToHubMixin):
             self.max_difficulty = args.data.max_diff
             self.input_event_ranges.append(EventRange(EventType.DIFFICULTY, 0, self.num_diff_classes))
 
-            self._init_mapper_idx(args)
+            self.beatmap_mapper = style.beatmap_mapper
+            self.mapper_idx = style.mapper_idx
+            self.num_mapper_classes = len(style.mapper_idx)
             self.input_event_ranges.append(EventRange(EventType.MAPPER, 0, self.num_mapper_classes))
 
             self.num_cs_classes = args.data.num_cs_classes
@@ -117,7 +124,9 @@ class Tokenizer(PushToHubMixin):
             # Percentage of the song position, resolution is 1% per token
             self.input_event_ranges.append(EventRange(EventType.SONG_POSITION, -1, 101))
 
-            self._init_descriptor_idx(args)
+            self.beatmap_descriptors = style.beatmap_descriptors
+            self.descriptor_idx = style.descriptor_idx
+            self.num_descriptor_classes = style.num_descriptor_classes
             self.input_event_ranges.append(EventRange(EventType.DESCRIPTOR, 0, self.num_descriptor_classes))
 
             p = args.data.position_precision
@@ -251,7 +260,6 @@ class Tokenizer(PushToHubMixin):
 
         return offset + event.value - er.min_value
 
-
     def encode_gamemode(self, gamemode: int) -> int:
         """Converts gamemode into token id."""
         return self.encode(Event(type=EventType.GAMEMODE, value=gamemode))
@@ -269,7 +277,6 @@ class Tokenizer(PushToHubMixin):
     def diff_unk(self) -> int:
         """Gets the unknown difficulty value token id."""
         return self.encode(Event(type=EventType.DIFFICULTY, value=self.num_diff_classes))
-
 
     def encode_mapper_event(self, beatmap_id: int) -> Event:
         """Converts beatmap id into mapper event."""
@@ -399,121 +406,6 @@ class Tokenizer(PushToHubMixin):
     def encode_global_sv(self, global_sv: float) -> int:
         """Converts global sv into token id."""
         return self.encode(Event(type=EventType.GLOBAL_SV, value=round(np.clip(global_sv, 0.4, 3.6) * 100)))
-
-
-    def _get_metadata(self, args: TrainConfig) -> DataFrame:
-        return filter_mmrs_metadata(
-            load_mmrs_metadata(args.data.train_dataset_path),
-            start=args.data.train_dataset_start,
-            end=args.data.train_dataset_end,
-            ranked_statuses=args.data.ranked_statuses,
-            min_year=args.data.min_year,
-            max_year=args.data.max_year,
-            min_difficulty=args.data.min_difficulty,
-            max_difficulty=args.data.max_difficulty,
-        )
-
-    def _init_mapper_idx(self, args):
-        """Indexes beatmap mappers and mapper idx."""
-        if args.data.dataset_type == "web":
-            self._init_mapper_idx_web(args)
-        elif args.data.dataset_type == "mmrs":
-            self._init_mapper_idx_mmrs(args)
-
-    def _init_mapper_idx_web(self, args):
-        if args is None or not getattr(args.data, "mappers_path", None):
-            raise ValueError("mappers_path not found in args")
-
-        path = Path(args.data.mappers_path)
-
-        if not path.exists():
-            raise ValueError(f"mappers_path {path} not found")
-
-        # Load JSON data from file
-        with open(path, 'r') as file:
-            data = json.load(file)
-
-        # Populate beatmap_mapper
-        for beatmap_id in data:
-            self.beatmap_mapper[int(beatmap_id)] = data[beatmap_id]
-
-        # Get unique user_ids from beatmap_mapper values
-        unique_user_ids = list(set(self.beatmap_mapper.values()))
-
-        # Create mapper_idx
-        self.mapper_idx = {user_id: idx for idx, user_id in enumerate(unique_user_ids)}
-        self.num_mapper_classes = len(unique_user_ids)
-
-    def _init_mapper_idx_mmrs(self, args):
-        self.beatmap_mapper = self.metadata.reset_index().set_index(["Id"])["UserId"].to_dict()
-
-        # Get unique user_ids from beatmap_mapper values
-        unique_user_ids = self.metadata["UserId"].unique().tolist()
-
-        # Create mapper_idx
-        self.mapper_idx = {user_id: idx for idx, user_id in enumerate(unique_user_ids)}
-        self.num_mapper_classes = len(unique_user_ids)
-
-    def _init_descriptor_idx(self, args):
-        """"Indexes beatmap descriptors and descriptor idx."""
-        if args.data.descriptor_source == "web":
-            self._init_descriptor_idx_web(args)
-        elif args.data.dataset_type == "mmrs":
-            self._init_descriptor_idx_mmrs(args)
-
-    def _init_descriptor_idx_mmrs(self, args):
-        if args.data.descriptor_source == "user_tags":
-            def filter_tags(row):
-                # Zip the two lists together and keep pairs where count >= 2
-                filtered_pairs = [(t, c) for t, c in zip(row['TopTagIds'], row['TopTagCounts']) if c >= args.data.min_top_tag_count]
-
-                # If no tags remain, return None (to make dropping rows easy)
-                if not filtered_pairs:
-                    return None
-
-                # Unzip the pairs back into two separate lists
-                # noinspection PyArgumentList
-                ids, _ = zip(*filtered_pairs)
-                return list(ids)
-
-            self._init_user_tag_idx(args)
-            self.beatmap_descriptors = (self.metadata.reset_index().set_index(["Id"])[["TopTagIds", "TopTagCounts"]]
-                                        .apply(filter_tags, axis=1).dropna().to_dict())
-        else:
-            raise ValueError(f"descriptor_source {args.data.descriptor_source} not supported")
-
-    def _init_descriptor_idx_web(self, args):
-        from datasets import load_dataset
-        self._init_user_tag_idx(args)
-
-        tags_ds = load_dataset(args.data.descriptors_path, split="train")
-        df = tags_ds.to_pandas()
-        id_col = df.columns[0]
-        df_long = df.melt(id_vars=[id_col], var_name='tag', value_name='votes')
-        df_filtered = df_long[df_long['votes'] >= args.data.min_top_tag_count].copy()
-        df_filtered.sort_values(by=[id_col, 'votes'], ascending=[True, False], inplace=True)
-        df_filtered["tag"] = (
-            df_filtered["tag"]
-            .map(self.descriptor_idx)  # tag name -> id
-            .fillna(self.num_descriptor_classes)  # unknown tag fallback
-            .astype(int)
-        )
-        tags_series = df_filtered.groupby(id_col)['tag'].apply(list)
-        self.beatmap_descriptors = tags_series.to_dict()
-
-    def _init_user_tag_idx(self, args):
-        path = Path(args.data.tags_metadata_path)
-
-        if not path.exists():
-            raise ValueError(f"tags_metadata_path {path} not found")
-
-        # The tags metadata file is a JSON file with the following format:
-        #  { "tags": [ { "id": tag_idx, "name": tag_name }, ... ] }
-        with open(path, 'r', encoding="utf-8") as file:
-            data = json.load(file)
-        tags = data["tags"]
-        self.descriptor_idx = {tag["name"]: tag["id"] for tag in tags}
-        self.num_descriptor_classes = max(self.descriptor_idx.values()) + 1
 
     def save_pretrained(self, save_directory: str, **kwargs):
         """Save the tokenizer to the given directory as a JSON file."""

@@ -31,7 +31,7 @@ from mapperatorinator.rl.grpo import (
     target_sr_of,
     update,
 )
-from mapperatorinator.rosu_metrics import compute_window_metrics
+from mapperatorinator.beatmap.metrics import compute_window_metrics
 from mapperatorinator.training.setup import setup_args
 
 def rate(notes):

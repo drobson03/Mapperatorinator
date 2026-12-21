@@ -12,18 +12,16 @@ from pandas import Series, DataFrame
 from slider import Beatmap
 from torch.utils.data import IterableDataset
 
-from mapperatorinator.dataset.data_utils import load_audio_file, get_hitsounded_status, \
-    get_song_length, load_mmrs_metadata, filter_mmrs_metadata, SequenceDatasetMixin, \
-    get_speed_augment, get_flip_augment
-from mapperatorinator.dataset.osu_parser import OsuParser
+from mapperatorinator.audio import load_audio_file, get_song_length
+from mapperatorinator.beatmap.events import get_hitsounded_status
+from mapperatorinator.dataset.metadata import load_mmrs_metadata, filter_mmrs_metadata
+from mapperatorinator.dataset.sequences import SequenceDatasetMixin, get_speed_augment, get_flip_augment
+from mapperatorinator.beatmap.parser import OsuParser
 from mapperatorinator.tokenizer import Tokenizer, ContextType
 from mapperatorinator.config import DataConfig
 
 OSZ_FILE_EXTENSION = ".osz"
 AUDIO_FILE_NAME = "audio.mp3"
-MILISECONDS_PER_SECOND = 1000
-STEPS_PER_MILLISECOND = 0.1
-LABEL_IGNORE_ID = -100
 
 
 class MmrsDataset(IterableDataset):
@@ -217,7 +215,6 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
         star_ratings = beatmap_metadata["StarRating"]
         speed_ratios = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
         return np.interp(speed, speed_ratios, star_ratings)  # type: ignore
-
 
     def _get_next_tracks(self) -> Generator[dict, None, None]:
         for beatmapset_id in self.metadata.index.get_level_values(0).unique():

@@ -1,11 +1,9 @@
 import torch
 from transformers import LogitsProcessor
 
-from mapperatorinator.event import EventType, Event
+from mapperatorinator.event import EventType, Event, MILISECONDS_PER_STEP
 from mapperatorinator.tokenizer import Tokenizer
 
-MILISECONDS_PER_SECOND = 1000
-MILISECONDS_PER_STEP = 10
 
 
 class TimeshiftBias(LogitsProcessor):

@@ -5,7 +5,8 @@ import numpy as np
 import numpy.typing as npt
 
 from mapperatorinator.inference.config import InferenceConfig
-from mapperatorinator.dataset.data_utils import load_audio_file, MILISECONDS_PER_SECOND
+from mapperatorinator.audio import load_audio_file
+from mapperatorinator.event import MILISECONDS_PER_SECOND
 
 
 class Preprocessor(object):

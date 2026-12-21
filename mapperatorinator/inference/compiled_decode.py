@@ -24,7 +24,7 @@ from transformers.modeling_outputs import BaseModelOutput
 from transformers import LogitsProcessorList
 
 from mapperatorinator.inference.cache_utils import get_cache
-from mapperatorinator.inference.server import get_eos_token_id, _build_generation_stats, build_logits_processors, model_generate
+from mapperatorinator.inference.generation import get_eos_token_id, _build_generation_stats, build_logits_processors, model_generate
 from mapperatorinator.event import ContextType, EventType
 from mapperatorinator.inference.logit_processors import MonotonicTimeShiftLogitsProcessor
 
@@ -252,7 +252,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     """Custom decode loop with CUDA-graph-captured forward.
 
     Expects precomputed encoder hidden states as model_kwargs['encoder_outputs']
-    (a (B, L_enc, D) tensor, see server.precompute_encoder_outputs). If graph
+    (a (B, L_enc, D) tensor, see generation.precompute_encoder_outputs). If graph
     capture fails on this system, falls back to the stock generate permanently
     for this process.
     """

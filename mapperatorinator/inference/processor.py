@@ -12,15 +12,15 @@ from tqdm import tqdm
 
 from mapperatorinator.inference.config import InferenceConfig
 from mapperatorinator.inference.compiled_decode import model_generate_compiled
-from mapperatorinator.inference.server import InferenceClient, model_generate, model_forward, precompute_encoder_outputs
-from mapperatorinator.dataset.osu_parser import OsuParser
-from mapperatorinator.dataset.data_utils import (update_event_times, get_hitsounded_status,
-                                                 calculate_difficulty)
+from mapperatorinator.inference.generation import model_generate, model_forward, precompute_encoder_outputs
+from mapperatorinator.inference.server import InferenceClient
+from mapperatorinator.beatmap.parser import OsuParser
+from mapperatorinator.beatmap.events import update_event_times, get_hitsounded_status
+from mapperatorinator.beatmap.metrics import calculate_difficulty
 from mapperatorinator.model import Mapperatorinator
 from mapperatorinator.tokenizer import Event, EventType, Tokenizer, ContextType
+from mapperatorinator.event import MILISECONDS_PER_SECOND, MILISECONDS_PER_STEP
 
-MILISECONDS_PER_SECOND = 1000
-MILISECONDS_PER_STEP = 10
 
 
 @dataclass
@@ -79,7 +79,7 @@ class Processor(object):
         self.lookahead_time = args.lookahead * self.miliseconds_per_sequence
         self.lookahead_time_range = range(tokenizer.encode(Event(EventType.TIME_SHIFT, int(self.lookahead_max_time / MILISECONDS_PER_STEP))), tokenizer.event_end[EventType.TIME_SHIFT])
         self.eos_time = (1 - args.train.data.lookahead) * self.miliseconds_per_sequence
-        self.parser = OsuParser(args.train, self.tokenizer)
+        self.parser = OsuParser(args.train)
         self.context_types: list[dict[str, list[ContextType]]] = \
             [{k: [ContextType(t) for t in v] for k, v in ct.items()} for ct in args.train.data.context_types]
         self.add_to_beatmap = args.add_to_beatmap
@@ -236,7 +236,7 @@ class Processor(object):
 
         # If we are adding to beatmap, add back the events of the reference beatmap
         if self.add_to_beatmap and (self.start_time is not None or self.end_time is not None):
-            parser = OsuParser(self.args.train, self.tokenizer)
+            parser = OsuParser(self.args.train)
             parser.position_precision = 1
             parser.position_split_axes = True
             for context in out_context_data:
@@ -969,7 +969,7 @@ class Processor(object):
             if event.type == EventType.TIME_SHIFT:
                 # Half-step (+5ms) de-biasing. Time shifts are encoded to the 10ms
                 # token grid by truncation (int((ms - start) * STEPS_PER_MILLISECOND)
-                # in data_utils / _encode), so a decoded step represents the floor
+                # in dataset/sequences.py / _encode), so a decoded step represents the floor
                 # of the true time. Multiplying straight back biases every event
                 # ~5ms early (measured mean -4.82ms, median -5.0ms over 50k time
                 # shifts from ranked maps). Adding half a step recenters the

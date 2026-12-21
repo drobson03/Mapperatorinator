@@ -10,7 +10,7 @@ import tempfile
 import pandas as pd
 
 from mapperatorinator.atomic_io import atomic_write
-from mapperatorinator.rosu_metrics import compute_beatmap_metrics
+from mapperatorinator.beatmap.metrics import compute_beatmap_metrics
 
 
 def _enrich_row_with_rosu(beatmap_path: str, realm_stars: float, *, use_rosu: bool = True) -> dict:

@@ -21,13 +21,13 @@ from packaging.version import Version
 from mapperatorinator import routed_pickle
 from mapperatorinator.inference.config import InferenceConfig
 from mapperatorinator.config import TrainConfig
-from mapperatorinator.dataset.data_utils import events_of_type, TIMING_TYPES, merge_events
+from mapperatorinator.beatmap.events import events_of_type, TIMING_TYPES, merge_events
 from mapperatorinator.inference import Preprocessor, Processor, Postprocessor, BeatmapConfig, GenerationConfig, \
     generation_config_from_beatmap, beatmap_config_from_beatmap, background_line
 from mapperatorinator.inference.server import InferenceClient
 from mapperatorinator.inference.super_timing_generator import SuperTimingGenerator
 from mapperatorinator.model import Mapperatorinator
-from mapperatorinator.rosu_metrics import compute_beatmap_metrics, format_beatmap_metrics
+from mapperatorinator.beatmap.metrics import compute_beatmap_metrics, format_beatmap_metrics
 from mapperatorinator.tokenizer import ContextType
 from mapperatorinator.model.loading import load_model_loaders, resolve_compatible_lora_path, resolve_model_checkpoint_path, get_model_checkpoint_subfolder
 from mapperatorinator.resources import CONFIG_DIR, config_dir

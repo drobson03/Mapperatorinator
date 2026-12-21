@@ -4,6 +4,12 @@ import dataclasses
 from enum import Enum
 
 
+MILISECONDS_PER_SECOND = 1000
+MILISECONDS_PER_STEP = 10  # Resolution of TIME_SHIFT tokens
+STEPS_PER_MILLISECOND = 1 / MILISECONDS_PER_STEP
+LABEL_IGNORE_ID = -100  # Label positions excluded from the loss
+
+
 class EventType(Enum):
     TIME_SHIFT = "t"
     SNAPPING = "snap"

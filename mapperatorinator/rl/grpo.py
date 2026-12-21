@@ -12,7 +12,7 @@ from transformers.modeling_outputs import BaseModelOutput
 from mapperatorinator.atomic_io import atomic_write
 from mapperatorinator.event import ContextType, EventType as E
 from mapperatorinator.rl.playfield import PositionDecoder, map_events
-from mapperatorinator.rosu_metrics import compute_window_metrics, sr_pp_reward
+from mapperatorinator.beatmap.metrics import compute_window_metrics, sr_pp_reward
 
 STATE_FILENAME = "grpo_state.pt"
 STATE_VERSION = 1

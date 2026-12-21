@@ -4,7 +4,11 @@ import math
 from pathlib import Path
 from typing import Iterable
 
-from mapperatorinator.conditioning.difficulty import DEFAULT_DIFF_PARAMS
+from typing import Optional
+
+
+# (CS, AR, OD, HP, SV) used when a beatmap or the user leaves a parameter unset.
+DEFAULT_DIFF_PARAMS = (4.0, 9.0, 8.0, 5.0, 1.4)
 
 SPEED_RATIOS = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
 
@@ -247,3 +251,42 @@ def format_beatmap_metrics(metrics: BeatmapMetrics, *, target_sr: float | None =
         f"SS {metrics.pp:.1f}pp (aim {metrics.pp_aim:.1f} / spd {metrics.pp_speed:.1f} / acc {metrics.pp_accuracy:.1f}) | "
         f"peak strain aim={metrics.max_aim_strain:.1f} spd={metrics.max_speed_strain:.1f}"
     )
+
+
+def calculate_difficulty(
+        content: Optional[str] = None,
+        path: Optional[str] = None,
+        speed: float = 1.0,
+) -> Optional[float]:
+    """Calculate the star rating of a beatmap using rosu_pp_py.
+
+    Provide either `content` (the .osu file content as a string) or `path`
+    (path to the .osu file). Mirrors the rosu.Beatmap(content=..., path=...) API.
+
+    Args:
+        content: The .osu file content as a string.
+        path: Path to the .osu file.
+        speed: Speed multiplier (clock rate).
+
+    Returns:
+        Star rating, or None if calculation fails.
+    """
+    try:
+        import rosu_pp_py as rosu
+
+        if content is not None:
+            rosu_map = rosu.Beatmap(content=content)
+        elif path is not None:
+            rosu_map = rosu.Beatmap(path=str(path))
+        else:
+            raise ValueError("Either 'content' or 'path' must be provided")
+
+        rosu_diff = rosu.Difficulty()
+        if speed != 1.0:
+            rosu_diff.set_clock_rate(clock_rate=float(speed))
+        attrs = rosu_diff.calculate(rosu_map)
+        return round(attrs.stars, 2)
+    except Exception as e:
+        source = path if path is not None else "<content>"
+        print(f"Failed to calculate difficulty for beatmap {source}: {e}")
+        return None

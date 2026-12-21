@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import DataLoader, IterableDataset, default_collate
 
 from mapperatorinator.config import TrainConfig
-from mapperatorinator.dataset.osu_parser import OsuParser
+from mapperatorinator.beatmap.parser import OsuParser
 from mapperatorinator.tokenizer import Tokenizer
 
 
@@ -39,7 +39,7 @@ def get_dataset(args: TrainConfig, **kwargs) -> IterableDataset:
 
 
 def get_dataloaders(tokenizer: Tokenizer, args: TrainConfig, shared: Namespace) -> tuple[DataLoader, DataLoader]:
-    parser = OsuParser(args, tokenizer)
+    parser = OsuParser(args)
     datasets = {
         "train": get_dataset(
             args=args,
