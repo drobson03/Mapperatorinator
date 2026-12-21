@@ -78,6 +78,7 @@ class InferenceConfig:
     snap_near_perfect_overlaps: bool = True  # Snap nearly overlapping positions to each other
     fast_decoder_loop: bool = False  # Replace HF generate with a CUDA-graph decode loop; ~2-6x faster decode (fp16/bf16 > fp32), quality-equivalent. Requires CUDA; falls back to the stock loop where unsupported.
     super_timing_fast_loop: bool = False  # Use the fast decoder loop for super timing instead of the batched-parallel path. Separate from fast_decoder_loop because super timing's parallel path may be faster on some GPUs; benchmark before enabling.
+    sr_candidates: int = 1  # Generate N map candidates (reusing timing) and pick the one closest to target rosu-pp Star Rating
 
     # Metadata settings
     bpm: Optional[int] = None  # Beats per minute of input audio

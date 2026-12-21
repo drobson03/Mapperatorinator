@@ -30,6 +30,7 @@ from osuT5.osuT5.inference import Preprocessor, Processor, Postprocessor, Beatma
 from osuT5.osuT5.inference.server import InferenceClient
 from osuT5.osuT5.inference.super_timing_generator import SuperTimingGenerator
 from osuT5.osuT5.model import Mapperatorinator
+from osuT5.osuT5.rosu_metrics import compute_beatmap_metrics, format_beatmap_metrics
 from osuT5.osuT5.tokenizer import ContextType
 from osuT5.osuT5.utils import load_model_loaders, resolve_compatible_lora_path, resolve_model_checkpoint_path, get_model_checkpoint_subfolder
 from osu_diffusion import DiT_models
@@ -554,44 +555,95 @@ def generate(
             summary = ", ".join(f"{k}={v}" for k, v in applied.items())
             print(f"Predicted difficulty params: {summary}")
 
-    # Generate beatmap
-    if len(output_type) > 0:
-        result = processor.generate(
-            sequences=sequences,
-            generation_config=generation_config,
-            in_context=args.in_context,
-            out_context=output_type,
-            beatmap_path=beatmap_path,
-            extra_in_context=extra_in_context,
-            verbose=verbose,
-        )
-
-        events, _ = reduce(merge_events, result)
-
-        if timing is None and (ContextType.TIMING in args.output_type or args.train.data.add_timing):
-            timing = postprocessor.generate_timing(events)
-
-        # Resnap timing events
-        if args.resnap_events and timing is not None:
-            events = postprocessor.resnap_events(events, timing)
-    else:
-        events = timing_events
-
-    # Generate positions with diffusion
-    if args.generate_positions and args.gamemode in [0, 2] and ContextType.MAP in output_type:
-        diffusion_pipeline = DiffisionPipeline(args, diff_model, diff_tokenizer, refine_model)
-        events = diffusion_pipeline.generate(
-            events=events,
-            generation_config=generation_config,
-            timing=timing,
-            verbose=verbose,
-        )
-
-    result = postprocessor.generate(
-        events=events,
-        beatmap_config=beatmap_config,
-        timing=timing,
+    # Generate beatmap (optionally evaluating multiple seeds to pick the best rosu-pp SR calibration)
+    sr_candidates = max(1, int(getattr(args, "sr_candidates", 1) or 1))
+    use_sr_calibration = (
+        sr_candidates > 1
+        and len(output_type) > 0
+        and generation_config.gamemode == 0
+        and generation_config.difficulty is not None
     )
+    num_attempts = sr_candidates if use_sr_calibration else 1
+    best_result = None
+    best_metrics = None
+    best_score = float("inf")
+
+    for attempt in range(num_attempts):
+        if attempt > 0 and args.seed is not None:
+            setup_inference_environment(int(args.seed) + attempt)
+
+        if len(output_type) > 0:
+            raw_result = processor.generate(
+                sequences=sequences,
+                generation_config=generation_config,
+                in_context=args.in_context,
+                out_context=output_type,
+                beatmap_path=beatmap_path,
+                extra_in_context=extra_in_context,
+                verbose=verbose,
+            )
+
+            events, _ = reduce(merge_events, raw_result)
+
+            cand_timing = timing
+            if cand_timing is None and (ContextType.TIMING in args.output_type or args.train.data.add_timing):
+                cand_timing = postprocessor.generate_timing(events)
+
+            # Resnap timing events
+            if args.resnap_events and cand_timing is not None:
+                events = postprocessor.resnap_events(events, cand_timing)
+        else:
+            events = timing_events
+            cand_timing = timing
+
+        # Generate positions with diffusion
+        if args.generate_positions and args.gamemode in [0, 2] and ContextType.MAP in output_type:
+            diffusion_pipeline = DiffisionPipeline(args, diff_model, diff_tokenizer, refine_model)
+            events = diffusion_pipeline.generate(
+                events=events,
+                generation_config=generation_config,
+                timing=cand_timing,
+                verbose=verbose,
+            )
+
+        cand_result = postprocessor.generate(
+            events=events,
+            beatmap_config=beatmap_config,
+            timing=cand_timing,
+        )
+
+        cand_metrics = (
+            compute_beatmap_metrics(content=cand_result, lazer=True)
+            if generation_config.gamemode == 0
+            else None
+        )
+        if use_sr_calibration:
+            if cand_metrics is not None:
+                sr_err = abs(cand_metrics.stars - float(generation_config.difficulty))
+                mean_strain = max(cand_metrics.mean_aim_strain, cand_metrics.mean_speed_strain, 1.0)
+                peak_strain = max(cand_metrics.max_aim_strain, cand_metrics.max_speed_strain)
+                spike_penalty = 0.15 * max(0.0, (peak_strain / mean_strain) - 2.5)
+                score = sr_err + spike_penalty
+            else:
+                score = float("inf")
+            if verbose:
+                summary = (
+                    format_beatmap_metrics(cand_metrics, target_sr=generation_config.difficulty)
+                    if cand_metrics is not None
+                    else "rosu-pp: unavailable"
+                )
+                print(f"Candidate {attempt + 1}/{num_attempts}: {summary}")
+            if best_result is None or score < best_score:
+                best_score = score
+                best_result = cand_result
+                best_metrics = cand_metrics
+        else:
+            best_result = cand_result
+            best_metrics = cand_metrics
+
+    result = best_result
+    if verbose and best_metrics is not None:
+        print(format_beatmap_metrics(best_metrics, target_sr=generation_config.difficulty))
 
     if args.add_to_beatmap:
         result = postprocessor.add_to_beatmap(result, beatmap_path)

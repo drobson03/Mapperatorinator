@@ -22,6 +22,7 @@ from osuT5.difficulty_params import (
     train_diff_params_predictor,
 )
 from osuT5.grpo import (
+    RefPolicySnapshot,
     build_optimizer,
     build_sft_optimizers,
     evaluate_ablation,
@@ -40,6 +41,7 @@ from osuT5.grpo import (
     sft_window,
     update,
 )
+from osuT5.rosu_metrics import compute_window_metrics
 from osuT5.utils import setup_args
 from osuT5.utils.model_utils import get_dataset, load_model_loaders, save_lora_checkpoint_metadata
 from osuT5.dataset.mmrs_dataset import BeatmapDatasetIterable
@@ -331,6 +333,11 @@ def collect_eval_windows(
             print(f"Cached eval window {count}", flush=True)
             return True
         prefix = prefix.to(device)
+        target_sr = (
+            float(conditions["difficulty"].reshape(-1)[0].item())
+            if "difficulty" in conditions
+            else None
+        )
         conditions = {k: v.to(device) for k, v in conditions.items()}
         if base_encoder is not None:
             auxiliary = features(conditions["frames"]) if (features is not None and features.names) else None
@@ -343,8 +350,12 @@ def collect_eval_windows(
                 cond["aux_features"] = auxiliary
             if diff_params is not None:
                 cond["diff_params"] = diff_params
+            if target_sr is not None:
+                cond["target_sr"] = target_sr
         else:
             cond = conditions
+            if target_sr is not None:
+                cond["target_sr"] = target_sr
         windows.append((prefix, cond, target, reference))
         count += 1
         return True
@@ -386,10 +397,14 @@ def filter_eval_windows(windows, names):
             }
             if "diff_params" in conditions:
                 cond["diff_params"] = conditions["diff_params"]
+            if "target_sr" in conditions:
+                cond["target_sr"] = conditions["target_sr"]
         elif "encoder_outputs" in conditions:
             cond = {"encoder_outputs": conditions["encoder_outputs"]}
             if "diff_params" in conditions:
                 cond["diff_params"] = conditions["diff_params"]
+            if "target_sr" in conditions:
+                cond["target_sr"] = conditions["target_sr"]
         else:
             cond = conditions
         filtered.append((prefix, cond, target, reference))
@@ -681,6 +696,17 @@ def run_training(
     total_updates = start_updates
 
     if opts.steps > 0 and not interrupted:
+        kl_anchor_mode = getattr(opts, "kl_anchor", "auto")
+        use_sft_anchor = (
+            kl_anchor_mode == "sft"
+            or (kl_anchor_mode == "auto" and (sft_completed > 0 or resume is not None))
+        )
+        ref_snapshot = RefPolicySnapshot(model) if use_sft_anchor else None
+        print(
+            f"Starting GRPO: steps={opts.steps}, beta={opts.beta}, "
+            f"kl_anchor={'sft_snapshot' if ref_snapshot is not None else 'base_v32'}",
+            flush=True,
+        )
         # Reset deterministic window order for GRPO after any SFT warm-up passes.
         if sft_completed > 0:
             setup_args(args)
@@ -701,24 +727,38 @@ def run_training(
                     continue
                 seen_usable += 1
                 prefix = prefix.to(opts.device)
+                target_sr = (
+                    float(conditions["difficulty"].reshape(-1)[0].item())
+                    if "difficulty" in conditions
+                    else None
+                )
+                diff_params = conditions.get("diff_params")
                 conditions = {k: v.to(opts.device) for k, v in conditions.items()}
                 if has_extra_cond or decoder_only:
                     auxiliary = features(conditions["frames"]) if names else None
-                    diff_params = conditions.get("diff_params")
+                    diff_params_dev = conditions.get("diff_params")
                     enc_inputs = {k: v for k, v in conditions.items() if k != "diff_params"}
                     with torch.no_grad():
                         encoded = base.get_encoder()(**enc_inputs, return_dict=True)
                     conditions = {"encoder_outputs": encoded}
                     if auxiliary is not None:
                         conditions["aux_features"] = auxiliary
-                    if diff_params is not None:
-                        conditions["diff_params"] = diff_params
+                    if diff_params_dev is not None:
+                        conditions["diff_params"] = diff_params_dev
+                ref_metrics = compute_window_metrics(reference, diff_params=diff_params)
                 group = sample(model, prefix, conditions, tokenizer, opts.group, len(target), generator)
                 scores = []
                 breakdowns = []
                 for actions in group:
                     notes, errors = hits(actions.tolist(), tokenizer, args.data)
-                    breakdown = reward_breakdown(notes, errors, reference)
+                    breakdown = reward_breakdown(
+                        notes,
+                        errors,
+                        reference,
+                        diff_params=diff_params,
+                        target_sr=target_sr,
+                        ref_metrics=ref_metrics,
+                    )
                     score = breakdown["total"]
                     if opts.rate:
                         score = .5 * (score + rate(notes))
@@ -727,6 +767,7 @@ def run_training(
                 metrics = update(
                     model, optimizer, prefix, conditions, group, scores,
                     tokenizer.pad_id, opts.beta, opts.epochs,
+                    ref_snapshot=ref_snapshot,
                 )
                 run_groups += 1
                 total_groups = start_groups + run_groups
@@ -744,6 +785,11 @@ def run_training(
                     "density": mean(b["density"] for b in breakdowns),
                     "flow": mean(b["flow"] for b in breakdowns),
                     "variety": mean(b["variety"] for b in breakdowns),
+                    "sr": mean(b["sr"] for b in breakdowns),
+                    "pp": mean(b["pp"] for b in breakdowns),
+                    "sr_err": mean(b["sr_err"] for b in breakdowns),
+                    "sr_abs_err": mean(b["sr_abs_err"] for b in breakdowns),
+                    "pp_err": mean(b["pp_err"] for b in breakdowns),
                     "penalty": mean(b["penalty"] for b in breakdowns),
                     "valid_rate": mean(b["valid"] for b in breakdowns),
                     **metrics.to_dict(),
@@ -858,6 +904,18 @@ def build_parser():
     parser.add_argument("--proj-lr", type=float, default=1e-4, help="Fusion projection learning rate")
     parser.add_argument("--gate-lr", type=float, default=1e-3, help="Fusion gate learning rate")
     parser.add_argument("--beta", type=float, default=.04, help="KL penalty")
+    parser.add_argument(
+        "--kl-anchor",
+        choices=["auto", "sft", "base"],
+        default="auto",
+        help="GRPO KL reference policy (auto: SFT/resumed snapshot when available, else base V32)",
+    )
+    parser.add_argument(
+        "--dt-augment",
+        type=float,
+        default=None,
+        help="Override speed augmentation probability (0.0 keeps 1.0x auxiliary feature cache hits)",
+    )
     parser.add_argument("--sft-steps", type=int, default=0, help="Supervised warm-up optimizer steps before GRPO")
     parser.add_argument("--sft-accum", type=int, default=4, help="Usable windows accumulated per SFT optimizer step")
     parser.add_argument(
@@ -943,12 +1001,31 @@ def main():
         print(f"Lazer metadata: {opts.dataset}")
         if opts.index_only:
             import pandas as pd
-            maps = pd.read_parquet(opts.dataset / "metadata.parquet", columns=["BeatmapSetId", "Ranked"])
+            cols = ["BeatmapSetId", "Ranked", "DifficultyRating"]
+            full_cols = pd.read_parquet(opts.dataset / "metadata.parquet").columns
+            for extra in ("PP", "RealmDifficultyRating"):
+                if extra in full_cols:
+                    cols.append(extra)
+            maps = pd.read_parquet(opts.dataset / "metadata.parquet", columns=cols)
             rql = maps[maps["Ranked"].isin(DEFAULT_LAZER_RANKED_STATUSES)]
             print(
                 f"{len(maps)} osu!standard map(s) across {maps.BeatmapSetId.nunique()} audio group(s) "
                 f"({len(rql)} map(s) across {rql.BeatmapSetId.nunique()} group(s) ranked/approved/qualified/loved)"
             )
+            if "PP" in rql.columns and len(rql):
+                valid_pp = rql[rql["PP"] > 0]
+                if len(valid_pp):
+                    sr_drift = (
+                        (valid_pp["DifficultyRating"] - valid_pp["RealmDifficultyRating"]).abs().mean()
+                        if "RealmDifficultyRating" in valid_pp.columns
+                        else 0.0
+                    )
+                    print(
+                        f"rosu-pp (lazer) computed on {len(valid_pp)}/{len(rql)} R/Q/L map(s): "
+                        f"SR median={valid_pp['DifficultyRating'].median():.2f}★, "
+                        f"SS PP median={valid_pp['PP'].median():.1f}pp, "
+                        f"mean |rosu - realm|={sr_drift:.3f}★"
+                    )
             return
 
     training_ablation = opts.ablate and not opts.eval_only
@@ -1046,8 +1123,10 @@ def main():
         seed=opts.seed,
         cycle_length=opts.cycle_length,
     )
-    if opts.lazer:
-        # Lazer stores a single normal-speed star rating.
+    if opts.dt_augment is not None:
+        args.data.dt_augment_prob = float(opts.dt_augment)
+    elif opts.lazer:
+        # Keep 1.0x speed by default so auxiliary feature caches stay warm; pass --dt-augment to enable.
         args.data.dt_augment_prob = 0
     try:
         ranked_statuses = resolve_ranked_statuses(opts.ranked_statuses, is_lazer=opts.lazer)

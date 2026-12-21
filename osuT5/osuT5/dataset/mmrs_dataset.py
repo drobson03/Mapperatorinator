@@ -236,6 +236,16 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
         speed_ratios = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
         return np.interp(speed, speed_ratios, star_ratings)  # type: ignore
 
+    def _get_pp(self, beatmap_metadata: Series, speed: float = 1.0) -> float:
+        if "PPRating" in beatmap_metadata and beatmap_metadata["PPRating"] is not None:
+            pp_ratings = beatmap_metadata["PPRating"]
+            if len(pp_ratings) == 7:
+                speed_ratios = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+                return float(np.interp(speed, speed_ratios, pp_ratings))
+        if "PP" in beatmap_metadata and beatmap_metadata["PP"] is not None:
+            return float(beatmap_metadata["PP"])
+        return 0.0
+
     def _get_next_tracks(self) -> Generator[dict, None, None]:
         for beatmapset_id in self.metadata.index.get_level_values(0).unique():
             metadata = self.metadata.loc[beatmapset_id]
@@ -342,6 +352,7 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
             "mapper_idx": torch.tensor(self.tokenizer.get_mapper_idx(beatmap_metadata["UserId"])
                                        if self.test or random.random() >= self.args.mapper_dropout_prob else self.tokenizer.num_mapper_classes, dtype=torch.long),
             "difficulty": torch.tensor(self._get_difficulty(beatmap_metadata, speed), dtype=torch.float32),
+            "pp": torch.tensor(self._get_pp(beatmap_metadata, speed), dtype=torch.float32),
             "diff_params": torch.tensor(
                 [
                     float(osu_beatmap.circle_size),

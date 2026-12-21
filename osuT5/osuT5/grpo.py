@@ -1,5 +1,5 @@
 """Group-relative policy updates for V32 osu!standard MAP continuations."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from math import cos, dist, pi, sqrt
 import os
@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from transformers.modeling_outputs import BaseModelOutput
 
 from .event import ContextType, EventType as E
+from .rosu_metrics import compute_window_metrics, sr_pp_reward
 
 STATE_FILENAME = "grpo_state.pt"
 STATE_VERSION = 1
@@ -99,8 +100,17 @@ def movement(notes):
             for a, b in zip(notes, notes[1:])]
 
 
-def reward_breakdown(notes, errors, target):
-    """Bounded proxies, relative to the same human-authored token window."""
+def reward_breakdown(
+    notes,
+    errors,
+    target,
+    *,
+    diff_params=None,
+    target_sr=None,
+    ref_metrics=None,
+    use_rosu=True,
+):
+    """Bounded proxies + exact rosu_pp_py SR/PP/strain calibration relative to the reference window."""
     if not notes or not target:
         return {
             "total": -1.0,
@@ -108,6 +118,11 @@ def reward_breakdown(notes, errors, target):
             "density": 0.0,
             "flow": 0.0,
             "variety": 0.0,
+            "sr": 0.0,
+            "pp": 0.0,
+            "sr_err": 0.0,
+            "sr_abs_err": 0.0,
+            "pp_err": 0.0,
             "penalty": 1.0,
             "valid": 0.0,
         }
@@ -130,21 +145,56 @@ def reward_breakdown(notes, errors, target):
     errors += sum(not (0 <= h.x <= 512 and 0 <= h.y <= 384) for h in notes)
     errors += sum(b.ms <= a.ms for a, b in zip(notes, notes[1:]))
     penalty = min(1.0, errors / len(notes))
-    total = .45 * timing + .2 * density + .2 * flow + .15 * variety - penalty
+
+    sr_score = 0.0
+    pp_score = 0.0
+    sr_err = 0.0
+    sr_abs_err = 0.0
+    pp_err = 0.0
+    rosu_active = False
+    if use_rosu and len(notes) >= 2 and len(target) >= 2:
+        ref_m = ref_metrics if ref_metrics is not None else compute_window_metrics(target, diff_params=diff_params)
+        cand_m = compute_window_metrics(notes, diff_params=diff_params) if ref_m is not None else None
+        if ref_m is not None and cand_m is not None:
+            rosu_scores = sr_pp_reward(cand_m, ref_m, target_sr=target_sr)
+            sr_score = rosu_scores["sr_score"]
+            pp_score = rosu_scores["pp_score"]
+            sr_err = rosu_scores["sr_err"]
+            sr_abs_err = rosu_scores["sr_abs_err"]
+            pp_err = rosu_scores["pp_err"]
+            rosu_active = True
+
+    if rosu_active:
+        total = (
+            .30 * timing
+            + .15 * density
+            + .15 * flow
+            + .10 * variety
+            + .18 * sr_score
+            + .12 * pp_score
+            - penalty
+        )
+    else:
+        total = .45 * timing + .2 * density + .2 * flow + .15 * variety - penalty
     return {
         "total": total,
         "timing": timing,
         "density": density,
         "flow": flow,
         "variety": variety,
+        "sr": sr_score,
+        "pp": pp_score,
+        "sr_err": sr_err,
+        "sr_abs_err": sr_abs_err,
+        "pp_err": pp_err,
         "penalty": penalty,
         "valid": 1.0,
     }
 
 
-def reward(notes, errors, target):
-    """Bounded proxies, relative to the same human-authored token window."""
-    return reward_breakdown(notes, errors, target)["total"]
+def reward(notes, errors, target, **kwargs):
+    """Bounded proxies + exact rosu_pp_py SR/PP calibration relative to the same window."""
+    return reward_breakdown(notes, errors, target, **kwargs)["total"]
 
 
 def map_window(batch, tokenizer, limit):
@@ -400,12 +450,35 @@ def forward(model, ids, conditions, pad):
     else:
         model_cond = {
             k: v for k, v in conditions.items()
-            if k not in ("aux_features", "active_aux", "active_diff_cond")
+            if k not in ("aux_features", "active_aux", "active_diff_cond", "target_sr")
         }
         if not conditions.get("active_diff_cond", True) or not hasattr(model, "diff_cond"):
             model_cond.pop("diff_params", None)
     return model(**model_cond, decoder_input_ids=ids, decoder_attention_mask=ids.ne(pad),
                  use_cache=False)
+
+
+class RefPolicySnapshot:
+    """Lightweight CPU snapshot of trainable adapter/fusion weights for SFT-anchored GRPO KL."""
+
+    def __init__(self, model):
+        lora_p, proj_p, gate_p = parameter_groups(model)
+        params = lora_p + proj_p + gate_p
+        self._entries = [(p, p.detach().cpu().clone()) for p in params]
+
+    @contextmanager
+    def active(self):
+        saved = []
+        with torch.no_grad():
+            for param, ref_cpu in self._entries:
+                saved.append(param.detach().clone())
+                param.copy_(ref_cpu.to(device=param.device, dtype=param.dtype))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for (param, _), cur in zip(self._entries, saved):
+                    param.copy_(cur)
 
 
 @torch.no_grad()
@@ -435,8 +508,8 @@ def log_probs(model, prefix, conditions, actions, pad):
     return logits.float().log_softmax(-1)
 
 
-def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epochs):
-    """Clipped GRPO with exact per-state KL to the frozen, adapter-disabled base."""
+def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epochs, *, ref_snapshot=None):
+    """Clipped GRPO with exact per-state KL to either a frozen SFT snapshot or stock V32."""
     scores = torch.tensor(rewards, device=prefix.device, dtype=torch.float32)
     advantages = (scores - scores.mean()) / scores.std(unbiased=False).clamp_min(1e-6)
     if not advantages.any():
@@ -445,8 +518,15 @@ def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epoc
     old = []
     reference = {
         k: v for k, v in conditions.items()
-        if k not in ("aux_features", "active_aux", "diff_params", "active_diff_cond")
+        if k not in ("aux_features", "active_aux", "diff_params", "active_diff_cond", "target_sr")
     }
+    # Compute reference log-probs once per group (frozen across GRPO epochs).
+    if ref_snapshot is not None:
+        with torch.no_grad(), ref_snapshot.active():
+            ref_lps = [log_probs(model, prefix, conditions, actions, pad).detach() for actions in group]
+    else:
+        with torch.no_grad(), model.disable_adapter():
+            ref_lps = [log_probs(model, prefix, reference, actions, pad).detach() for actions in group]
     lora_params, proj_params, gate_params = parameter_groups(model)
     losses = []
     kls = []
@@ -461,8 +541,7 @@ def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epoc
         epoch_loss = 0.0
         epoch_kl = 0.0
         for i, actions in enumerate(group):
-            with torch.no_grad(), model.disable_adapter():
-                ref = log_probs(model, prefix, reference, actions, pad)
+            ref = ref_lps[i]
             policy = log_probs(model, prefix, conditions, actions, pad)
             selected = policy.gather(1, actions[:, None]).squeeze(1)
             if not epoch:
@@ -549,7 +628,12 @@ def evaluate_windows(
     """Evaluate teacher-forced NLL, KL, and sampled rewards on fixed held-out windows."""
     if not windows:
         raise ValueError("No evaluation windows provided")
-    totals = {k: [] for k in ("total", "timing", "density", "flow", "variety", "penalty", "valid")}
+    totals = {
+        k: [] for k in (
+            "total", "timing", "density", "flow", "variety",
+            "sr", "pp", "sr_err", "sr_abs_err", "pp_err", "penalty", "valid",
+        )
+    }
     nlls = []
     kls = []
     rel_rms = {}
@@ -561,8 +645,13 @@ def evaluate_windows(
         target_ids = torch.tensor(target, device=device, dtype=torch.long)
         base_cond = {
             k: v for k, v in conditions.items()
-            if k not in ("aux_features", "active_aux", "diff_params", "active_diff_cond")
+            if k not in ("aux_features", "active_aux", "diff_params", "active_diff_cond", "target_sr")
         }
+        diff_params = conditions.get("diff_params")
+        target_sr = conditions.get("target_sr")
+        if target_sr is None and "difficulty" in conditions:
+            target_sr = float(conditions["difficulty"].detach().cpu().reshape(-1)[0].item())
+        ref_metrics = compute_window_metrics(reference, diff_params=diff_params)
         if disable_adapter:
             eval_cond = base_cond
             with adapter_ctx():
@@ -606,7 +695,14 @@ def evaluate_windows(
         kls.append(kl)
         for actions in draws:
             notes, errors = hits(actions.tolist(), tokenizer, data_args)
-            breakdown = reward_breakdown(notes, errors, reference)
+            breakdown = reward_breakdown(
+                notes,
+                errors,
+                reference,
+                diff_params=diff_params,
+                target_sr=target_sr,
+                ref_metrics=ref_metrics,
+            )
             for key, value in breakdown.items():
                 totals[key].append(value)
     return {
@@ -617,6 +713,11 @@ def evaluate_windows(
         "density": mean(totals["density"]),
         "flow": mean(totals["flow"]),
         "variety": mean(totals["variety"]),
+        "sr": mean(totals["sr"]),
+        "pp": mean(totals["pp"]),
+        "sr_err": mean(totals["sr_err"]),
+        "sr_abs_err": mean(totals["sr_abs_err"]),
+        "pp_err": mean(totals["pp_err"]),
         "penalty": mean(totals["penalty"]),
         "valid_rate": mean(totals["valid"]),
         "nll": mean(nlls),
@@ -690,7 +791,7 @@ def format_eval_table(results):
     """Render evaluation / ablation metrics as a compact fixed-width table."""
     header = (
         f"{'mode':<20} {'reward':>8} {'d_rew':>8} {'timing':>7} {'dens':>6} "
-        f"{'flow':>6} {'var':>6} {'valid':>6} {'nll':>7} {'d_nll':>8} {'kl':>8}"
+        f"{'flow':>6} {'sr':>6} {'pp':>6} {'|dSR|':>6} {'valid':>6} {'nll':>7} {'d_nll':>8} {'kl':>8}"
     )
     lines = [header, "-" * len(header)]
     for label, entry in results.items():
@@ -698,7 +799,8 @@ def format_eval_table(results):
         d_nll = entry.get("nll_delta", 0.0)
         lines.append(
             f"{label:<20} {entry['reward']:>8.4f} {d_rew:>+8.4f} {entry['timing']:>7.4f} "
-            f"{entry['density']:>6.4f} {entry['flow']:>6.4f} {entry['variety']:>6.4f} "
+            f"{entry['density']:>6.4f} {entry['flow']:>6.4f} {entry.get('sr', 0.0):>6.4f} "
+            f"{entry.get('pp', 0.0):>6.4f} {entry.get('sr_abs_err', 0.0):>6.3f} "
             f"{entry['valid_rate'] * 100:>5.1f}% {entry['nll']:>7.4f} {d_nll:>+8.4f} {entry['kl']:>8.5f}"
         )
     return "\n".join(lines)
