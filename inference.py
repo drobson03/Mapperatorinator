@@ -504,6 +504,10 @@ def generate(
         super_timing_generator = SuperTimingGenerator(args, timing_model, timing_tokenizer)
         timing_events, timing_times = super_timing_generator.generate(audio, generation_config, verbose=verbose)
         timing = postprocessor.generate_timing(timing_events)
+        if args.merge_redundant_redlines:
+            timing = postprocessor.merge_redundant_redlines(
+                timing, postprocessor.beat_marker_times(timing_events),
+                end_ms=len(audio) / args.train.data.sample_rate * 1000.0)
         extra_in_context[ContextType.TIMING] = timing
         if ContextType.TIMING in output_type:
             output_type.remove(ContextType.TIMING)
@@ -520,6 +524,10 @@ def generate(
         )[0]
         timing_events, timing_times = events_of_type(timing_events, timing_times, TIMING_TYPES)
         timing = postprocessor.generate_timing(timing_events)
+        if args.merge_redundant_redlines:
+            timing = postprocessor.merge_redundant_redlines(
+                timing, postprocessor.beat_marker_times(timing_events),
+                end_ms=len(audio) / args.train.data.sample_rate * 1000.0)
         extra_in_context[ContextType.TIMING] = timing
         if ContextType.TIMING in output_type:
             output_type.remove(ContextType.TIMING)

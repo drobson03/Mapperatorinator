@@ -67,7 +67,8 @@ class InferenceConfig:
     parallel: bool = False  # Use parallel sampling
     do_sample: bool = True  # Use sampling
     num_beams: int = 1  # Number of beams for beam search
-    super_timing: bool = False  # Use super timing generator (slow but accurate timing)
+    super_timing: bool = True  # Use super timing generator (slow but accurate timing)
+    merge_redundant_redlines: bool = True  # Drop generated red lines that don't move any beat (same/double/half BPM on the same grid)
     timer_num_beams: int = 2  # Number of beams for beam search
     timer_bpm_threshold: float = 0.7  # Threshold requirement for BPM change in timer, higher values will result in less BPM changes
     timer_cfg_scale: float = 1.0  # Scale of classifier-free guidance for timer
