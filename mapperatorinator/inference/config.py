@@ -72,7 +72,7 @@ class InferenceConfig:
     resnap_events: bool = True  # Resnap notes to the timing after generation
     snap_near_perfect_overlaps: bool = True  # Snap nearly overlapping positions to each other
     fast_decoder_loop: bool = False  # Replace HF generate with a CUDA-graph decode loop; ~2-6x faster decode (fp16/bf16 > fp32), quality-equivalent. Requires CUDA; falls back to the stock loop where unsupported.
-    super_timing_fast_loop: bool = False  # Use the fast decoder loop for super timing instead of the batched-parallel path. Separate from fast_decoder_loop because super timing's parallel path may be faster on some GPUs; benchmark before enabling.
+    super_timing_fast_loop: bool = False  # Generate super timing one overlapping window at a time instead of batching all iterations; slower but uses less VRAM.
     sr_candidates: int = 1  # Generate N map candidates (reusing timing) and pick the one closest to target rosu-pp Star Rating
 
     # Metadata settings

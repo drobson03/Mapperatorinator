@@ -23,17 +23,12 @@ class SuperTimingGenerator:
     ):
         self.args = args
         self.model = model
-        # The fast decoder loop is a single-window, batch-1 CUDA-graph loop: it
-        # cannot do beam search and does not use the batched-parallel path. When
-        # enabled we force greedy + num_beams=1 + the sequential path.
+        # By default the windows of all iterations are decoded together in large batches. Each window is generated
+        # without lookback context, so they are independent of each other. With the CUDA-graph decoder
+        # (fast_decoder_loop) the batches use it too, unless beam search or CFG is requested.
         #
-        # This is gated by its OWN flag (super_timing_fast_loop), NOT
-        # fast_decoder_loop: super timing's default is the batched-parallel path,
-        # which better utilises GPUs with spare compute/VRAM and can be faster
-        # there than the batch-1 fast loop. On the flip side, the fast loop uses
-        # far less VRAM (no window batching). Benchmark on the target GPU before
-        # enabling; keeping it separate avoids silently regressing super timing
-        # when fast_decoder_loop is turned on for map generation.
+        # super_timing_fast_loop instead decodes overlapping windows one by one, each continuing from the previous
+        # one. That takes far more decoding steps but less VRAM, and forces greedy decoding with num_beams=1.
         if fast_loop is None:
             fast_loop = getattr(args, "super_timing_fast_loop", False)
         self.fast_loop = fast_loop
@@ -53,11 +48,55 @@ class SuperTimingGenerator:
         self.bpm_change_threshold = args.timer_bpm_threshold
         self.iterations = args.timer_iterations
 
+        # Audio windows held in memory at once when batching (~1 MB each)
+        self.max_buffered_windows = 640
+
         self.frame_seq_len = args.train.data.src_seq_len - 1
         self.frame_size = args.train.model.spectrogram.hop_length
         self.sample_rate = args.train.model.spectrogram.sample_rate
         self.samples_per_sequence = self.frame_seq_len * self.frame_size
         self.miliseconds_per_sequence = self.samples_per_sequence * MILISECONDS_PER_SECOND / self.sample_rate
+
+    def _segment(self, audio, audio_offset):
+        begin_pad = max(0, audio_offset * self.sample_rate // MILISECONDS_PER_SECOND)
+        begin_remove = max(0, -audio_offset * self.sample_rate // MILISECONDS_PER_SECOND)
+        return self.preprocessor.segment(audio[begin_remove:], begin_pad, 0)
+
+    def _generate_iterations(self, audio, generation_config: GenerationConfig, verbose: bool):
+        """Yield (audio offset, timing events) for each iteration, every one with its own random audio offset."""
+        half_window = self.miliseconds_per_sequence // 2
+        offsets = [np.random.randint(-half_window, half_window) for _ in range(self.iterations)]
+        contexts = dict(
+            generation_config=generation_config,
+            in_context=[ContextType.NONE],
+            out_context=[ContextType.TIMING],
+        )
+
+        if self.fast_loop:
+            tokens_per_second_meter = self.processor._create_tokens_per_second_meter()
+            iterator = tqdm(offsets, smoothing=0.1, dynamic_ncols=True) if verbose else offsets
+            for audio_offset in iterator:
+                events, _ = self.processor.generate(
+                    sequences=self._segment(audio, audio_offset), verbose=False, **contexts)[0]
+                if verbose:
+                    self.processor._update_tokens_per_second_meter(iterator, tokens_per_second_meter, self.processor.last_generation_stats)
+                yield audio_offset, events
+            return
+
+        windows_per_iteration = int(len(audio) // self.samples_per_sequence) + 2
+        group_size = max(1, self.max_buffered_windows // windows_per_iteration)
+        progress_bar = tqdm(total=0, unit="window", smoothing=0.1, dynamic_ncols=True) if verbose else None
+        for start in range(0, len(offsets), group_size):
+            group = offsets[start:start + group_size]
+            sequences = [self._segment(audio, audio_offset) for audio_offset in group]
+            if progress_bar is not None:
+                progress_bar.total += sum(len(frames) for frames, _, _ in sequences)
+                progress_bar.refresh()
+            results = self.processor.generate_batched(sequences=sequences, progress_bar=progress_bar, **contexts)
+            for audio_offset, result in zip(group, results):
+                yield audio_offset, result[0][0]
+        if progress_bar is not None:
+            progress_bar.close()
 
     def generate(
             self,
@@ -77,22 +116,7 @@ class SuperTimingGenerator:
             print("Generating timing")
 
         iterations = self.iterations
-        tokens_per_second_meter = self.processor._create_tokens_per_second_meter()
-        iterator = tqdm(list(range(iterations)), smoothing=0.1, dynamic_ncols=True) if verbose else range(iterations)
-        for _ in iterator:
-            audio_offset = np.random.randint(-(self.miliseconds_per_sequence // 2), self.miliseconds_per_sequence // 2)
-            begin_pad = max(0, audio_offset * self.sample_rate // MILISECONDS_PER_SECOND)
-            begin_remove = max(0, -audio_offset * self.sample_rate // MILISECONDS_PER_SECOND)
-            sequences = self.preprocessor.segment(audio[begin_remove:], begin_pad, 0)
-            events, _ = self.processor.generate(
-                sequences=sequences,
-                generation_config=generation_config,
-                in_context=[ContextType.NONE],
-                out_context=[ContextType.TIMING],
-                verbose=False,
-            )[0]
-            if verbose:
-                self.processor._update_tokens_per_second_meter(iterator, tokens_per_second_meter, self.processor.last_generation_stats)
+        for audio_offset, events in self._generate_iterations(audio, generation_config, verbose):
             groups, _ = get_groups(events)
             last_beat_time = None
             last_group_type = None

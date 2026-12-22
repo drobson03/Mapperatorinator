@@ -12,7 +12,7 @@ from slider import Beatmap, TimingPoint
 from tqdm import tqdm
 
 from mapperatorinator.inference.config import InferenceConfig
-from mapperatorinator.inference.compiled_decode import model_generate_compiled
+from mapperatorinator.inference.compiled_decode import clear_decoder_cache, model_generate_compiled
 from mapperatorinator.inference.generation import model_generate, model_forward, precompute_encoder_outputs
 from mapperatorinator.inference.server import InferenceClient
 from mapperatorinator.beatmap.parser import OsuParser
@@ -112,8 +112,8 @@ class Processor(object):
         self.fast_decoder_loop = args.fast_decoder_loop
         self.last_generation_stats: dict[str, float | int] | None = None
 
-    def model_generate(self, model_kwargs, **generate_kwargs: Any) -> Any:
-        generate_kwargs2 = generate_kwargs | dict(
+    def _generate_kwargs(self, **generate_kwargs: Any) -> dict[str, Any]:
+        return generate_kwargs | dict(
             precision=self.precision,
             do_sample=self.do_sample,
             num_beams=self.num_beams,
@@ -124,6 +124,9 @@ class Processor(object):
             timeshift_bias=self.timeshift_bias,
             temperature=self.temperature,
         )
+
+    def model_generate(self, model_kwargs, **generate_kwargs: Any) -> Any:
+        generate_kwargs2 = self._generate_kwargs(**generate_kwargs)
 
         if isinstance(self.model, InferenceClient):
             response = self.model.generate(model_kwargs, generate_kwargs2)
@@ -178,6 +181,172 @@ class Processor(object):
             events: List of Event object lists.
             event_times: Corresponding event times of Event object lists in miliseconds.
         """
+        inputs = self._prepare_generation(
+            sequences=sequences,
+            generation_config=generation_config,
+            in_context=in_context,
+            out_context=out_context,
+            beatmap_path=beatmap_path,
+            extra_in_context=extra_in_context,
+            verbose=verbose,
+        )
+        if not self.parallel and enc_hidden_cache is not None:
+            inputs["enc_hidden_cache"] = enc_hidden_cache
+        if not self.parallel and audio_path is not None:
+            inputs["audio_path"] = audio_path
+
+        generate_func = self.generate_parallel if self.parallel else self.generate_sequential
+        self._reset_generation_stats()
+        if isinstance(self.model, InferenceClient):
+            with self.model:
+                generate_func(**inputs)
+        else:
+            generate_func(**inputs)
+
+        return self._finish_generation(
+            inputs["out_context"], out_context, sequences[2], beatmap_path=beatmap_path, extra_in_context=extra_in_context)
+
+    def generate_batched(
+            self,
+            *,
+            sequences: list[tuple[torch.Tensor, torch.Tensor, float]],
+            generation_config: GenerationConfig,
+            in_context: list[ContextType],
+            out_context: list[ContextType],
+            progress_bar=None,
+    ) -> list[list[tuple[list[Event], list[int]]]]:
+        """Generate the same contexts for several independent songs, sharing batches between them.
+
+        Windows are independent of each other, as in `generate_parallel`, so every batch can be filled with windows of
+        any song. Returns what `generate` would for each entry of `sequences`.
+        """
+        jobs = [
+            self._prepare_generation(sequences=seq, generation_config=generation_config, in_context=in_context,
+                                     out_context=out_context, verbose=False)
+            for seq in sequences
+        ]
+        windows = []
+        for job in jobs:
+            frames, frame_times, song_length = job["sequences"]
+            cond_prompts, uncond_prompts, model_kwargses = self._prepare_parallel_inputs(
+                frame_times=frame_times,
+                song_length=song_length,
+                in_context=job["in_context"],
+                out_context=job["out_context"][:1],
+                model_kwargs=job["model_kwargs"],
+                req_special_tokens=job["req_special_tokens"],
+            )
+            windows += zip([job] * len(frames), self.prepare_frames(frames), frame_times.tolist(),
+                           cond_prompts, uncond_prompts, model_kwargses)
+
+        self._reset_generation_stats()
+        if isinstance(self.model, InferenceClient):
+            with self.model:
+                rows = self._generate_window_rows(windows, jobs[0]["out_context"][-1]["context_type"], progress_bar)
+        else:
+            rows = self._generate_window_rows(windows, jobs[0]["out_context"][-1]["context_type"], progress_bar)
+
+        for (job, _, frame_time, *_), row in zip(windows, rows):
+            self._add_parallel_row(job["out_context"], row, frame_time)
+        return [self._finish_generation(job["out_context"], out_context, job["sequences"][2]) for job in jobs]
+
+    def _generate_window_rows(self, windows, stop_context: ContextType, progress_bar=None) -> list[torch.Tensor]:
+        """Generate every window in batches, halving the batch size whenever the GPU runs out of memory."""
+        is_client = isinstance(self.model, InferenceClient)
+        batch_size = max(1, self.max_batch_size // self.num_beams // (2 if self.cfg_scale > 1 else 1))
+        batch_size = min(batch_size, len(windows))
+        meter = self._create_tokens_per_second_meter()
+        # A batch runs until its longest row ends, so group windows from the same part of the song: they are
+        # similarly dense.
+        order = sorted(range(len(windows)), key=lambda i: windows[i][2])
+        rows: list[torch.Tensor | None] = [None] * len(windows)
+        start = 0
+        try:
+            while start < len(order):
+                chunk = order[start:start + batch_size]
+                try:
+                    result, stats = self._generate_window_batch([windows[i] for i in chunk], batch_size, stop_context)
+                except torch.OutOfMemoryError:
+                    if batch_size == 1:
+                        raise
+                    result = None
+                if result is None:
+                    # Outside the except block, so the failed attempt's tensors are no longer referenced.
+                    batch_size = (batch_size + 1) // 2
+                    clear_decoder_cache(self.model, min_batch_size=2)
+                    torch.cuda.empty_cache()
+                    print(f"Out of GPU memory; retrying with batches of {batch_size} windows.")
+                    continue
+                for i, row in zip(chunk, result):
+                    rows[i] = row
+                start += len(chunk)
+                self._record_generation_stats(stats)
+                if progress_bar is not None:
+                    self._update_tokens_per_second_meter(progress_bar, meter, stats)
+                    progress_bar.update(len(chunk))
+        finally:
+            if not is_client:
+                clear_decoder_cache(self.model, min_batch_size=2)  # batched caches are large
+            torch.cuda.empty_cache()
+        return rows
+
+    def _generate_window_batch(self, batch, batch_size: int, stop_context: ContextType):
+        """Generate one batch of (job, frames, time, prompt, negative prompt, model kwargs) windows."""
+        _, frames, _, cond_prompts, uncond_prompts, model_kwargses = zip(*batch)
+        n = len(batch)
+        frames = torch.stack(frames)
+        prompt, uncond_prompt, _ = self.stack_prompts(list(cond_prompts), list(uncond_prompts))
+        pad_id = self.tokenizer.pad_id
+        model_kwargs = {k: torch.cat([kwargs[k] for kwargs in model_kwargses]) for k in model_kwargses[0]}
+
+        if (self.fast_decoder_loop and not isinstance(self.model, InferenceClient) and batch_size > 1
+                and self.num_beams == 1 and self.cfg_scale <= 1 and not prompt.eq(pad_id).any()):
+            enc_hidden = precompute_encoder_outputs(
+                self.model, frames, model_kwargs.pop("diff_params", None), batch_size=batch_size)
+            # The graph is captured for a fixed batch size, so fill up the last batch with copies of a row.
+            fill = torch.arange(batch_size) % n
+            fill[n:] = 0
+            result, stats = model_generate_compiled(
+                self.model,
+                self.tokenizer,
+                {k: v[fill] for k, v in model_kwargs.items()} | dict(
+                    encoder_outputs=enc_hidden[fill],
+                    decoder_input_ids=prompt[fill],
+                    decoder_attention_mask=torch.ones_like(prompt[fill], dtype=torch.bool),
+                ),
+                self._generate_kwargs(context_type=stop_context.value),
+            )
+            tokens = sum(stats["generated_tokens_per_sample"][:n])
+            elapsed = stats["elapsed_seconds"]
+            return result[:n], {
+                "generated_tokens": tokens,
+                "elapsed_seconds": elapsed,
+                "tokens_per_second": tokens / elapsed if elapsed > 0 else 0.0,
+            }
+
+        return self.model_generate(
+            model_kwargs | dict(
+                inputs=frames,
+                decoder_input_ids=prompt,
+                decoder_attention_mask=prompt.ne(pad_id),
+                negative_prompt=uncond_prompt,
+                negative_prompt_attention_mask=uncond_prompt.ne(pad_id) if uncond_prompt is not None else None,
+            ),
+            context_type=stop_context.value,
+        )
+
+    def _prepare_generation(
+            self,
+            *,
+            sequences: tuple[torch.Tensor, torch.Tensor, float],
+            generation_config: GenerationConfig,
+            in_context: Optional[list[ContextType]],
+            out_context: Optional[list[ContextType]],
+            beatmap_path: Optional[str] = None,
+            extra_in_context=None,
+            verbose: bool = True,
+    ) -> dict[str, Any]:
+        """Build the arguments shared by `generate_sequential` and `generate_parallel`."""
         gen_in_context, gen_out_context, req_special_tokens = self._get_viable_template(
             in_context=in_context,
             out_context=out_context,
@@ -202,8 +371,7 @@ class Processor(object):
             verbose=verbose,
         )
 
-        # Start generation
-        inputs = dict(
+        return dict(
             sequences=sequences,
             in_context=in_context_data,
             out_context=out_context_data,
@@ -211,20 +379,17 @@ class Processor(object):
             req_special_tokens=req_special_tokens,
             verbose=verbose,
         )
-        if not self.parallel and enc_hidden_cache is not None:
-            inputs["enc_hidden_cache"] = enc_hidden_cache
-        if not self.parallel and audio_path is not None:
-            inputs["audio_path"] = audio_path
 
-        generate_func = self.generate_parallel if self.parallel else self.generate_sequential
-        self._reset_generation_stats()
-        if isinstance(self.model, InferenceClient):
-            with self.model:
-                generate_func(**inputs)
-        else:
-            generate_func(**inputs)
-
-        # Post-process events
+    def _finish_generation(
+            self,
+            out_context_data: list[dict[str, Any]],
+            out_context: list[ContextType],
+            song_length: float,
+            *,
+            beatmap_path: Optional[str] = None,
+            extra_in_context=None,
+    ) -> list[tuple[list[Event], list[int]]]:
+        """Post-process the generated events of each requested context."""
         for context in out_context_data:
             # Regenerate event times
             context["event_times"] = []
@@ -403,18 +568,20 @@ class Processor(object):
         sequence_index = 0
         for batch, _ in result:
             for sequence in batch:
-                frame_time = frame_times[sequence_index].item()
-                for context in out_context:
-                    # Find the tokens in predicted_tokens[i] between context sos and eos
-                    start, end = self._get_token_context(
-                        sequence,
-                        self.tokenizer.context_sos[context["context_type"]],
-                        self.tokenizer.context_eos[context["context_type"]],
-                        strict=True,
-                    )
-                    self.add_predicted_tokens_to_context(context, sequence[start:end], frame_time)
+                self._add_parallel_row(out_context, sequence, frame_times[sequence_index].item())
                 sequence_index += 1
 
+    def _add_parallel_row(self, out_context: list[dict[str, Any]], sequence: torch.Tensor, frame_time: float):
+        """Add the events of one independently generated window to each output context."""
+        for context in out_context:
+            # Find the tokens between context sos and eos
+            start, end = self._get_token_context(
+                sequence,
+                self.tokenizer.context_sos[context["context_type"]],
+                self.tokenizer.context_eos[context["context_type"]],
+                strict=True,
+            )
+            self.add_predicted_tokens_to_context(context, sequence[start:end], frame_time)
 
     def _get_viable_template(
             self,

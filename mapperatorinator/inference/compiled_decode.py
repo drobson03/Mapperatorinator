@@ -183,10 +183,10 @@ class CUDAGraphDecoder:
 _decoder_cache = {}
 
 
-def clear_decoder_cache(model):
-    """Release captured graphs and their model references when a server stops."""
+def clear_decoder_cache(model, *, min_batch_size=1):
+    """Release captured graphs (and their caches) of `model` for batches of at least `min_batch_size` rows."""
     for key in list(_decoder_cache):
-        if key[0] == id(model):
+        if key[0] == id(model) and key[1] >= min_batch_size:
             del _decoder_cache[key]
 
 # Decoder self-attention cache-length buckets. A static cache attends over its
@@ -259,6 +259,10 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     (a (B, L_enc, D) tensor, see generation.precompute_encoder_outputs). If graph
     capture fails on this system, falls back to the stock generate permanently
     for this process.
+
+    Batches decode until every row has emitted EOS; finished rows are filled with
+    padding, like the stock generate. The captured graph has no attention mask, so
+    batched prompts must have equal lengths (no padding), and CFG needs batch 1.
     """
     global _capture_unsupported
     if _capture_unsupported:
@@ -319,6 +323,8 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
 
     prompt_len = decoder_input_ids.shape[1]
     b0 = decoder_input_ids.shape[0]
+    if b0 > 1 and (cfg_scale > 1 or decoder_input_ids.eq(pad_token_id).any()):
+        raise ValueError("Batched compiled decoding needs prompts without padding and no CFG")
     model_max = model.config.max_target_positions
     enc_hidden = encoder_outputs.last_hidden_state  # (B, L_enc, D)
     eos_set = set(eos_token_ids)
@@ -384,6 +390,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
 
         cur_len = prompt_len
         truncated = True
+        done = torch.zeros(b0, dtype=torch.bool, device=device)  # only used for b0 > 1
         cur_ts = prompt_init_ts if use_scalar_mono else 0
         cur_mono_active = prompt_init_active if use_scalar_mono else False
         lb_end = lookback_warper.lookback_end if lookback_warper is not None else -1
@@ -409,6 +416,8 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
                 if not (use_scalar_mono and cur_mono_active and cur_ts >= lb_end):
                     proc_logits = lookback_warper(id_buffer[:, :cur_len], proc_logits)
             next_token = _sample(proc_logits, do_sample, top_p, top_k, 1.0)
+            if b0 > 1:
+                next_token = next_token.masked_fill(done.unsqueeze(1), pad_token_id)
 
             id_buffer[:, cur_len] = next_token.reshape(b0)
             cur_len += 1
@@ -427,7 +436,8 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             else:
                 if mono_mask is not None:
                     mono_mask.update(next_token)
-                if eos_mask[next_token].any().item():
+                done |= eos_mask[next_token.reshape(b0)]
+                if done.all().item():
                     truncated = False
                     break
             last_logits = decoder.replay(next_token, step_pos)
@@ -448,6 +458,8 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             cache_len = _bucket_ceil(hard_cap, model_max)
             result_gpu, truncated = _run_window(cache_len)
     except CaptureError as e:
+        if b0 > 1 and isinstance(e.__cause__, torch.OutOfMemoryError):
+            raise e.__cause__  # the batch is too large, which says nothing about graph support
         _capture_unsupported = True
         print(f"CUDA graph capture is not supported on this system; "
               f"falling back to the stock generate loop. ({e})")
