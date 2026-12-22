@@ -486,9 +486,11 @@ def separate_stereo_44k_to_16k(
     if stereo.ndim != 2 or stereo.shape[0] != 2:
         raise ValueError(f"Expected stereo audio shape (2, L), got {tuple(stereo.shape)}")
     sep44 = separator.separate(stereo)  # (6, 2, L_44k) on separator device
-    sep_mono44 = sep44.mean(dim=1).cpu()
-    sep16 = torchaudio.functional.resample(sep_mono44, separator.sample_rate, target_sample_rate)
-    mix16 = torchaudio.functional.resample(stereo.mean(dim=0).cpu(), separator.sample_rate, target_sample_rate)
+    dev = sep44.device
+    sep_mono44 = sep44.mean(dim=1)
+    mix44 = stereo.mean(dim=0).to(dev)
+    sep16 = torchaudio.functional.resample(sep_mono44, separator.sample_rate, target_sample_rate).cpu()
+    mix16 = torchaudio.functional.resample(mix44, separator.sample_rate, target_sample_rate).cpu()
     n = min(sep16.shape[-1], mix16.numel())
     return sep16[:, :n].float().contiguous(), mix16[:n].float().contiguous()
 

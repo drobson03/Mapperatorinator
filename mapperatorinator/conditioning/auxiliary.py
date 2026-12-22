@@ -80,22 +80,34 @@ def parakeet(device):
     return extract
 
 
-def music_states(transcriber, wave):
-    """Use contextual audio-prefix states before MuScriptor discards the prefix."""
+def music_states(transcriber, wave, *, batch_size: int = 16):
+    """Use contextual audio-prefix states before MuScriptor discards the prefix (batched across 5s chunks)."""
     model = transcriber._model
     provider = model.condition_provider
-    chunks = []
-    for chunk in wave.split(80000):
-        padded = F.pad(chunk, (0, 80000 - len(chunk)))
-        conditions = transcriber._build_conditions(padded[None])
-        tensors = provider(provider.tokenize(conditions))
-        # LMModel.forward prepends each conditioner in turn, audio last.
-        prefix = torch.cat([x for x, _ in reversed(list(tensors.values()))], dim=1)
-        states = model.transformer(prefix, prepend_length=prefix.size(1))
-        if model.out_norm is not None:
-            states = model.out_norm(states)
-        chunks.append(states[0, :(len(chunk) + 159) // 160])
-    return torch.cat(chunks)
+    raw_chunks = list(wave.split(80000))
+    if not raw_chunks:
+        return torch.zeros(0, model.transformer.dim, dtype=torch.float32, device=wave.device)
+    lens = [len(c) for c in raw_chunks]
+    padded = [F.pad(c, (0, 80000 - len(c))) for c in raw_chunks]
+    bsz = max(1, int(batch_size))
+    use_bf16 = wave.device.type == "cuda" and torch.cuda.is_bf16_supported()
+    out_chunks = []
+    for start in range(0, len(padded), bsz):
+        batch_padded = padded[start:start + bsz]
+        batch_lens = lens[start:start + bsz]
+        conds = [transcriber._build_conditions(c[None])[0] for c in batch_padded]
+        tokenized = provider.tokenize(conds)
+        with torch.autocast(device_type=wave.device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            tensors = provider(tokenized)
+            # LMModel.forward prepends each conditioner in turn, audio last.
+            prefix = torch.cat([x for x, _ in reversed(list(tensors.values()))], dim=1)
+            states = model.transformer(prefix, prepend_length=prefix.size(1))
+            if model.out_norm is not None:
+                states = model.out_norm(states)
+        states = states.float()
+        for bi, orig_len in enumerate(batch_lens):
+            out_chunks.append(states[bi, :(orig_len + 159) // 160])
+    return torch.cat(out_chunks)
 
 
 def muscriptor(device):
@@ -203,17 +215,40 @@ def _extract_song_stems_and_mix(device, shared, audio_path: str, speed: float):
 
 def _extract_song_feature_track(name: str, device, shared, audio_path: str, speed: float) -> tuple[torch.Tensor, float]:
     """Extract a full-song feature tensor `(T_song, D)` and its duration in ms."""
+    if name in ("muscriptor", "parakeet"):
+        # Reuse cached mix16 from BS-RoFormer if already separated for this song; else load 16k mono directly.
+        key = (str(Path(audio_path).resolve()), round(float(speed), 5))
+        cached = shared.get("last_song_stems")
+        if cached is not None and cached[0] == key:
+            mix16 = cached[1][1]
+        else:
+            from mapperatorinator.audio import load_audio_file
+            mix16 = torch.from_numpy(load_audio_file(audio_path, sample_rate=16000, speed=float(speed), normalize=True))
+        duration_ms = float(mix16.numel()) * 1000.0 / 16000.0
+        if name == "muscriptor":
+            if "muscriptor_fn" not in shared:
+                shared["muscriptor_fn"] = muscriptor(device)
+            feats = shared["muscriptor_fn"](mix16).cpu()
+        else:
+            if "parakeet_fn" not in shared:
+                shared["parakeet_fn"] = parakeet(device)
+            chunks = [shared["parakeet_fn"](c).cpu() for c in mix16.split(30 * 16000)]
+            feats = torch.cat(chunks, dim=0)
+        return feats.float().contiguous(), duration_ms
+
     sep16, mix16 = _extract_song_stems_and_mix(device, shared, audio_path, speed)
     duration_ms = float(mix16.numel()) * 1000.0 / 16000.0
     if name == "song_stems":
         feats = extract_song_stem_features(sep16.to(device), mix16.to(device)).cpu()
-    elif name == "song_topline":
+    elif name == "stems":
+        feats = extract_stem_features(sep16.to(device), mix16.to(device)).cpu()
+    elif name in ("song_topline", "topline"):
         if "muscriptor_fn" not in shared:
             shared["muscriptor_fn"] = muscriptor(device)
         topline_wav = sep16[list(TOPLINE_STEM_INDICES)].sum(dim=0)
         states = shared["muscriptor_fn"](topline_wav)
         feats = modulate_topline_states(states, topline_wav.to(states.device)).cpu()
-    elif name == "song_vocal":
+    elif name in ("song_vocal", "vocal_speech"):
         if "parakeet_fn" not in shared:
             shared["parakeet_fn"] = parakeet(device)
         feats = _extract_vocal_states(shared["parakeet_fn"], sep16[VOCAL_STEM_INDEX]).cpu()
@@ -300,7 +335,7 @@ class Features:
             if digest is None:
                 digest = _file_digest(resolved, speed_f)
                 self._file_digests[d_key] = digest
-            path = self.directory / f"v{VERSION}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
+            path = self.directory / f"v{VERSION}-song-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors" if name not in SONG_SOURCES else self.directory / f"v{VERSION}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
 
         if path and path.is_file():
             loaded = load_file(path)
@@ -334,7 +369,7 @@ class Features:
         path = None
         if self.directory:
             digest = hashlib.sha256(wave.numpy().tobytes()).hexdigest()
-            path = self.directory / f"v{VERSION}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
+            path = self.directory / f"v{VERSION}-song-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors" if name not in SONG_SOURCES else self.directory / f"v{VERSION}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
         if path and path.is_file():
             value = load_file(path)["features"].float()
         else:
@@ -391,13 +426,17 @@ class Features:
         else:
             speeds = [1.0] * n_batch
 
-        # Iterate wave-first so stem-derived providers reuse one separation per song/wave.
+        # Process stem-backed sources before mix-only sources so mix16 from BS-RoFormer is reused when both are active.
+        stem_first = sorted(
+            self.names,
+            key=lambda n: 0 if n in ("stems", "topline", "vocal_speech", "song_stems", "song_topline", "song_vocal") else 1,
+        )
         per_name = {name: [] for name in self.names}
         for idx, wave in enumerate(waves):
             apath = audio_paths[idx] if (audio_paths is not None and idx < len(audio_paths)) else None
             has_song_file = bool(apath) and Path(apath).is_file() and starts is not None and idx < len(starts)
-            for name in self.names:
-                if name in SONG_SOURCES and has_song_file and name not in self.providers:
+            for name in stem_first:
+                if has_song_file and name not in self.providers:
                     track, song_dur_ms = self._get_song_track(name, apath, speeds[idx], frames.device)
                     per_name[name].append(
                         slice_song_track(track, song_dur_ms, starts[idx], wave.numel(), sample_rate=sample_rate)

@@ -26,7 +26,11 @@ from transformers import LogitsProcessorList
 from mapperatorinator.inference.cache_utils import get_cache
 from mapperatorinator.inference.generation import get_eos_token_id, _build_generation_stats, build_logits_processors, model_generate
 from mapperatorinator.event import ContextType, EventType
-from mapperatorinator.inference.logit_processors import MonotonicTimeShiftLogitsProcessor
+from mapperatorinator.inference.logit_processors import (
+    LookbackBiasLogitsWarper,
+    MonotonicTimeShiftLogitsProcessor,
+)
+from transformers import TemperatureLogitsWarper
 
 
 class CaptureError(RuntimeError):
@@ -293,32 +297,58 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     eos_token_ids = get_eos_token_id(tokenizer, lookback_time=lookback_time,
                                      lookahead_time=lookahead_time, context_type=context_type)
     logits_processor_list = build_logits_processors(tokenizer, cfg_scale, timeshift_bias, temperature, lookback_time)
-    # Hoist MonotonicTimeShift out of the per-step list into an O(1) incremental
-    # masker. Only safe without CFG (CFG merges the 2-stream logits before the
-    # monotonic mask and the merged-batch state bookkeeping differs); with CFG we
-    # keep the stock O(T^2) processor.
+    # Hoist MonotonicTimeShift, Temperature, and LookbackBias out of the generic
+    # per-step LogitsProcessorList when CFG is off so the hot decode loop avoids
+    # redundant clones, double logsumexp, and processor dispatch overhead.
     mono_mask = None
+    lookback_warper = None
+    inline_temperature = 1.0
     if cfg_scale <= 1:
-        rest = LogitsProcessorList([p for p in logits_processor_list
-                                    if not isinstance(p, MonotonicTimeShiftLogitsProcessor)])
-        if len(rest) != len(logits_processor_list):  # one was actually removed
-            mono_mask = _IncrementalMonotonicMask(tokenizer, device)
-            logits_processor_list = rest
+        rest = []
+        for p in logits_processor_list:
+            if isinstance(p, MonotonicTimeShiftLogitsProcessor):
+                mono_mask = _IncrementalMonotonicMask(tokenizer, device)
+            elif isinstance(p, TemperatureLogitsWarper):
+                inline_temperature = float(p.temperature)
+            elif isinstance(p, LookbackBiasLogitsWarper):
+                lookback_warper = p
+            else:
+                rest.append(p)
+        logits_processor_list = LogitsProcessorList(rest)
+    has_extra_processors = len(logits_processor_list) > 0
 
     prompt_len = decoder_input_ids.shape[1]
     b0 = decoder_input_ids.shape[0]
     model_max = model.config.max_target_positions
     enc_hidden = encoder_outputs.last_hidden_state  # (B, L_enc, D)
-    eos_t = torch.tensor(eos_token_ids, device=device, dtype=torch.long)
+    eos_set = set(eos_token_ids)
+    eos_mask = None if b0 == 1 else torch.zeros(model.config.vocab_size, dtype=torch.bool, device=device)
+    if eos_mask is not None:
+        eos_mask[torch.tensor(eos_token_ids, device=device, dtype=torch.long)] = True
     # The true generation limit, matching the non-compiled path (which caps at
     # max_length and its full-size cache). We must never stop a window short of
     # this just because a bucket was too small.
     hard_cap = min(max_length, model_max)
 
+    # Scalar CPU-side monotonic state for the common b0 == 1 path (avoids ~9 tiny GPU kernels/token).
+    use_scalar_mono = mono_mask is not None and b0 == 1
+    if use_scalar_mono:
+        ts_start = mono_mask.ts_start
+        ts_end = mono_mask.ts_end
+        sos_set = set(mono_mask.sos_ids.tolist())
+        prompt_init_ts = 0
+        prompt_init_active = False
+        for tok_val in decoder_input_ids[0].tolist():
+            if tok_val in sos_set:
+                prompt_init_active = False
+            elif ts_start <= tok_val < ts_end:
+                prompt_init_ts = tok_val
+                prompt_init_active = True
+
     def _run_window(cache_len):
         """Prefill + captured decode with a given static-cache length.
 
-        Returns (generated_tokens, truncated) where ``truncated`` means the loop
+        Returns (full_id_tensor, truncated) where ``truncated`` means the loop
         stopped because it filled the cache (``win_max``) rather than emitting EOS.
         A static cache attends over its full length every step, so a right-sized
         cache is cheaper; we start small and only grow on truncation (below).
@@ -328,7 +358,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
                                       model.dtype, cache_len)
         _reset_cache(cache)                    # fresh generation for this window
         decoder.set_encoder_hidden(enc_hidden)  # write this window's encoder state
-        if mono_mask is not None:
+        if mono_mask is not None and not use_scalar_mono:
             mono_mask.init_from_prompt(decoder_input_ids)  # reset per (re)attempt
 
         # 1. PREFILL (eager) — process the whole prompt, fill the cache. Must use
@@ -347,45 +377,68 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         prefill_out = model(**prefill_inputs)
         last_logits = prefill_out.logits[:, -1, :].float()  # (B, vocab)
 
-        # Preallocated id buffer: O(1) append + O(1) view of the sequence so far,
-        # replacing the per-step growing torch.cat (O(T^2)/window).
+        # Preallocated id buffer + scalar step position (zero per-token allocations/H2D copies).
         id_buffer = torch.empty((b0, win_max), dtype=torch.long, device=device)
         id_buffer[:, :prompt_len] = decoder_input_ids
+        step_pos = torch.tensor([prompt_len], device=device, dtype=torch.long)
 
-        generated = []
         cur_len = prompt_len
         truncated = True
+        cur_ts = prompt_init_ts if use_scalar_mono else 0
+        cur_mono_active = prompt_init_active if use_scalar_mono else False
+        lb_end = lookback_warper.lookback_end if lookback_warper is not None else -1
         # 2. DECODE LOOP — `last_logits` holds the logits for the current position
         # (prefill output on entry, else the previous replay). Sample, check EOS,
         # then replay for the next position. The EOS token is kept (appended) so
         # downstream trimming matches HF.
         while cur_len < win_max:
-            if mono_mask is not None:
-                last_logits = mono_mask.apply(last_logits)
-            proc_logits = logits_processor_list(id_buffer[:, :cur_len], last_logits)
-            # Temperature is already applied by logits_processor_list, so _sample
-            # must NOT re-apply it — pass 1.0. It still handles top-p / top-k, which
-            # the processor list omits (matching model.generate's sampling step).
+            if inline_temperature != 1.0:
+                proc_logits = last_logits / inline_temperature
+            else:
+                proc_logits = last_logits.clone() if use_scalar_mono else last_logits
+            if use_scalar_mono:
+                if cur_mono_active and cur_ts > ts_start:
+                    proc_logits[:, ts_start:cur_ts] = -float('inf')
+            elif mono_mask is not None:
+                proc_logits = mono_mask.apply(proc_logits)
+            if has_extra_processors:
+                proc_logits = logits_processor_list(id_buffer[:, :cur_len], proc_logits)
+            if lookback_warper is not None:
+                # Once monotonic time has passed lookback_end, all lookback tokens are
+                # already -inf, making LookbackBiasLogitsWarper an exact mathematical no-op.
+                if not (use_scalar_mono and cur_mono_active and cur_ts >= lb_end):
+                    proc_logits = lookback_warper(id_buffer[:, :cur_len], proc_logits)
             next_token = _sample(proc_logits, do_sample, top_p, top_k, 1.0)
 
             id_buffer[:, cur_len] = next_token.reshape(b0)
-            generated.append(next_token)
-            if mono_mask is not None:
-                mono_mask.update(next_token)
             cur_len += 1
 
-            if torch.isin(next_token, eos_t).any().item():
-                truncated = False
-                break
-            cache_position = torch.tensor([cur_len - 1], device=device, dtype=torch.long)
-            last_logits = decoder.replay(next_token, cache_position)
-        return generated, truncated
+            if b0 == 1:
+                tok_id = int(next_token.item())
+                if use_scalar_mono:
+                    if ts_start <= tok_id < ts_end:
+                        cur_ts = tok_id
+                        cur_mono_active = True
+                    elif tok_id in sos_set:
+                        cur_mono_active = False
+                if tok_id in eos_set:
+                    truncated = False
+                    break
+            else:
+                if mono_mask is not None:
+                    mono_mask.update(next_token)
+                if eos_mask[next_token].any().item():
+                    truncated = False
+                    break
+            last_logits = decoder.replay(next_token, step_pos)
+            step_pos.add_(1)
+        return id_buffer[:, :cur_len], truncated
 
     start_time = time.perf_counter()
     try:
         # Start with a small bucket sized for the common short-generation case.
         cache_len = _pick_bucket(prompt_len, model_max)
-        generated, truncated = _run_window(cache_len)
+        result_gpu, truncated = _run_window(cache_len)
         # If the window filled its bucket without hitting EOS while the model was still
         # allowed to generate (bucket < hard_cap), the bucket was too small and we'd
         # otherwise emit a truncated sequence (seen with small lookahead, where windows
@@ -393,7 +446,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         # enough for the full budget so compiled output matches the non-compiled path.
         if truncated and cache_len < hard_cap:
             cache_len = _bucket_ceil(hard_cap, model_max)
-            generated, truncated = _run_window(cache_len)
+            result_gpu, truncated = _run_window(cache_len)
     except CaptureError as e:
         _capture_unsupported = True
         print(f"CUDA graph capture is not supported on this system; "
@@ -401,34 +454,37 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         return model_generate(model, tokenizer, *fallback_args)
     elapsed = time.perf_counter() - start_time
 
-    gen_tensor = torch.cat(generated, dim=1) if generated else torch.empty(
-        (decoder_input_ids.shape[0], 0), dtype=torch.long, device=device)
-    result = torch.cat([decoder_input_ids, gen_tensor], dim=1).cpu()
+    result = result_gpu.cpu()
     stats = _build_generation_stats(result, model_kwargs, pad_token_id, elapsed)
     return result, stats
 
 
 def _sample(logits, do_sample, top_p, top_k, temperature):
-    """Top-p (nucleus) sampling. Returns (B, 1) token tensor."""
+    """Single-softmax top-p / top-k sampling without full-vocab scatter. Returns (B, 1) token tensor."""
     if not do_sample:
         return logits.argmax(dim=-1, keepdim=True)
     if temperature != 1.0:
         logits = logits / temperature
     if top_k > 0:
-        top_k = min(top_k, logits.size(-1))
-        vals, _ = torch.topk(logits, top_k)
-        thresh = vals[..., -1, None]
-        logits = torch.where(logits < thresh, torch.full_like(logits, -float('inf')), logits)
+        k = min(top_k, logits.size(-1))
+        top_logits, top_idx = torch.topk(logits, k, dim=-1)
+        probs = F.softmax(top_logits, dim=-1)
+        if 0 < top_p < 1.0:
+            remove = probs.cumsum(dim=-1) > top_p
+            remove[..., 1:] = remove[..., :-1].clone()
+            remove[..., 0] = False
+            probs = probs.masked_fill(remove, 0.0)
+        sampled = torch.multinomial(probs.view(-1, probs.size(-1)), num_samples=1)
+        return top_idx.gather(-1, sampled.view(probs.size(0), -1))
     if 0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
-        cum_probs = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
-        remove = cum_probs > top_p
+        sorted_probs = F.softmax(sorted_logits, dim=-1)
+        remove = sorted_probs.cumsum(dim=-1) > top_p
         remove[..., 1:] = remove[..., :-1].clone()
         remove[..., 0] = False
-        sorted_logits = sorted_logits.masked_fill(remove, -float('inf'))
-        logits = torch.full_like(logits, -float('inf'))
-        logits.scatter_(-1, sorted_idx, sorted_logits)
+        sorted_probs = sorted_probs.masked_fill(remove, 0.0)
+        sampled = torch.multinomial(sorted_probs.view(-1, sorted_probs.size(-1)), num_samples=1)
+        return sorted_idx.gather(-1, sampled.view(sorted_probs.size(0), -1))
     probs = F.softmax(logits, dim=-1)
-    flat = probs.view(-1, probs.size(-1))
-    sampled = torch.multinomial(flat, num_samples=1)
+    sampled = torch.multinomial(probs.view(-1, probs.size(-1)), num_samples=1)
     return sampled.view(probs.size(0), -1)
