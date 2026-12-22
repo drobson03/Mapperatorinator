@@ -350,6 +350,15 @@ def train_placement_dit(args: argparse.Namespace) -> Path:
         tag_dim=TAG_DIM if args.use_style_cond else 0,
     )
     raw_model = PlacementDiT(cfg).to(device)
+    if args.init_ckpt:
+        init_ck = torch.load(str(args.init_ckpt), map_location="cpu", weights_only=False)
+        init_state = init_ck.get("ema") or init_ck["model"]
+        missing, unexpected = raw_model.load_state_dict(init_state, strict=False)
+        print(
+            f"Initialized weights from {args.init_ckpt} "
+            f"(missing={len(missing)}, unexpected={len(unexpected)})",
+            flush=True,
+        )
     ema_model = copy.deepcopy(raw_model).eval()
     for p in ema_model.parameters():
         p.requires_grad_(False)
@@ -529,6 +538,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train Stage 2 Full-Song Bidirectional 2D Placement DiT v2")
     p.add_argument("--lazer", required=True, help="Path to osu!lazer dir or pre-indexed MMRS cache dir")
     p.add_argument("--output-dir", required=True, help="Directory for checkpoints and training logs")
+    p.add_argument("--init-ckpt", default=None, help="Optional pretrained checkpoint to fine-tune from (allows adding song_stems)")
     p.add_argument("--feature-dir", default=None, help="Optional cached song_stems feature directory")
     p.add_argument("--use-song-stems", action="store_true", help="Condition Placement DiT on cached BS-RoFormer song_stems")
     p.add_argument("--coord-freq-dim", type=int, default=64, help="Sinusoidal Fourier dims per coord channel (0=linear)")

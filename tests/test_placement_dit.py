@@ -320,6 +320,36 @@ class PlacementDiTTests(unittest.TestCase):
             gnorm = sum(p.grad.abs().sum().item() for p in model.parameters() if p.grad is not None)
             self.assertGreater(gnorm, 0.0)
 
+    def test_web_beatmap_entry_parser(self):
+        from mapperatorinator.placement.web_pretrain import _parse_web_beatmap_entry
+
+        meta = {
+            "beatmap_id": 999,
+            "beatmapset_id": 888,
+            "mode": 0,
+            "approved": 1,
+            "creator_id": 4452992,
+            "approved_date": "2021-06-15 12:00:00",
+            "difficultyrating": 3.5,
+            "content": SYNTHETIC_OSU,
+        }
+        rec = _parse_web_beatmap_entry(
+            meta,
+            ranked_statuses={1, 2, 3, 4},
+            min_year=2014,
+            max_year=2026,
+            min_sr=0.1,
+            max_sr=12.0,
+            min_objects=4,
+            use_rosu=True,
+            tag_vec=np.zeros((TAG_DIM,), dtype=np.float32),
+        )
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["beatmap_id"], 999)
+        self.assertEqual(len(rec["obj_type"]), 8)
+        self.assertGreater(rec["target_sr"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -271,7 +271,9 @@ def sample_placement_batch(
     x = torch.randn((k, n, TARGET_DIM), generator=gen, device=dev, dtype=torch.float32)
 
     amp_enabled = bool(use_bf16 and dev.type == "cuda" and torch.cuda.is_bf16_supported())
-    ts = torch.linspace(0.0, 1.0, num_steps + 1, device=dev, dtype=torch.float32)
+    # Power-shifted ODE schedule concentrates more steps near t -> 1 for crisp 2-15 px stack & stream refinement
+    u_lin = torch.linspace(0.0, 1.0, num_steps + 1, device=dev, dtype=torch.float32)
+    ts = 1.0 - (1.0 - u_lin).pow(1.4)
 
     def _velocity(x_in: torch.Tensor, t_val: float) -> torch.Tensor:
         t_vec = torch.full((k,), t_val, device=dev, dtype=torch.float32)

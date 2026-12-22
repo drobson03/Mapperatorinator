@@ -18,20 +18,34 @@ from mapperatorinator.placement.schema import (
 class PlacementLossWeights:
     slider_vel: float = 1.25
     jump_vec: float = 0.25
+    short_dt_jump_mult: float = 2.0  # Extra precision weight on fast <=145ms streams/bursts/stacks
     bounds: float = 0.25
     curve_len: float = 0.15
     stream_flow: float = 0.15      # 2nd-order stream curvature (cos, sin) gated by t^4 (clean-end refinement only)
     stream_space: float = 0.10     # Note-to-note spacing uniformity within streams, gated by t^4
     direct_stack: float = 0.10     # Sharp L1 attraction on true direct stacks (<= 6 px in GT), gated by t^4
     vel_huber_beta: float = 0.5    # Matches v1 velocity scale so flow matching dominates over aux terms
+    fine_tail_prob: float = 0.20   # Fraction of samples drawn from U(0.85, 0.999) for 2-15 px stack/stream crispness
     cfg_drop_prob: float = 0.15
     style_drop_prob: float = 0.25  # Independent mapper/tag dropout so style CFG works independently of SR
 
 
-def sample_logit_normal_t(batch_size: int, device: torch.device, *, mean: float = 0.0, std: float = 1.0) -> torch.Tensor:
-    """SD3 / Flux logit-normal timestep distribution concentrating supervision in mid-noise."""
+def sample_logit_normal_t(
+    batch_size: int,
+    device: torch.device,
+    *,
+    mean: float = 0.0,
+    std: float = 1.0,
+    fine_tail_prob: float = 0.20,
+) -> torch.Tensor:
+    """SD3/Flux logit-normal mixed with a fine-detail tail U(0.85, 0.999) for razor-sharp stacks & streams."""
     u = torch.randn(batch_size, device=device) * std + mean
-    return torch.sigmoid(u).clamp(1e-4, 1.0 - 1e-4)
+    t = torch.sigmoid(u).clamp(1e-4, 1.0 - 1e-4)
+    if fine_tail_prob > 0.0:
+        tail = torch.empty(batch_size, device=device).uniform_(0.85, 0.999)
+        use_tail = torch.rand(batch_size, device=device) < float(fine_tail_prob)
+        t = torch.where(use_tail, tail, t)
+    return t
 
 
 def compute_placement_loss(
@@ -59,7 +73,11 @@ def compute_placement_loss(
     block_mask = batch.get("block_mask")
 
     n_songs = int(batch["global_cond"].shape[0]) if doc_id is not None else bsz
-    t = deterministic_t if deterministic_t is not None else sample_logit_normal_t(n_songs, device)
+    t = (
+        deterministic_t
+        if deterministic_t is not None
+        else sample_logit_normal_t(n_songs, device, fine_tail_prob=weights.fine_tail_prob)
+    )
     x0 = noise if noise is not None else torch.randn_like(x1)
     t_tok = t[doc_id] if doc_id is not None else t[:, None].expand(bsz, x1.shape[1])  # (B, N)
     t_b = t_tok.unsqueeze(-1)  # (B, N, 1)
@@ -130,7 +148,13 @@ def compute_placement_loss(
 
         if weights.jump_vec > 0.0:
             jump_err = F.smooth_l1_loss(step_hat_px / 256.0, step_gt_px / 256.0, reduction="none", beta=0.25).mean(dim=-1)
-            loss_jump = (jump_err * pair_valid * cw_pair).sum() / pair_valid.sum().clamp(min=1.0)
+            short_boost = torch.where(
+                dt_prev_tail[:, 1:] <= 145.0,
+                jump_err.new_tensor(float(weights.short_dt_jump_mult)),
+                jump_err.new_tensor(1.0),
+            )
+            w_pair = pair_valid * short_boost
+            loss_jump = (jump_err * w_pair * cw_pair).sum() / w_pair.sum().clamp(min=1.0)
 
         # 3. Direct stack sharpness loss (pulls true GT stacks <= 6 px cleanly onto 0 px overlap)
         if weights.direct_stack > 0.0:
