@@ -122,6 +122,8 @@ def add_training_args(p):
     p.add_argument("--proj-lr", type=float, default=1e-4, help="Fusion projection learning rate")
     p.add_argument("--gate-lr", type=float, default=1e-3, help="Fusion gate learning rate")
     p.add_argument("--beta", type=float, default=.04, help="KL penalty")
+    p.add_argument("--temperature", type=float, default=0.9, help="Rollout/eval sampling temperature (matches v32.yaml)")
+    p.add_argument("--top-p", type=float, default=0.9, help="Rollout/eval nucleus sampling top-p (matches v32.yaml)")
     p.add_argument(
         "--kl-anchor",
         choices=["auto", "sft", "base"],
@@ -243,6 +245,8 @@ def build_parser():
     p.add_argument("--diff-cond", action="store_true", help="Evaluate with precomputed frozen-encoder windows")
     add_feature_args(p, aux=False)
     p.add_argument("--tokens", type=int, default=96, help="MAP tokens per window")
+    p.add_argument("--temperature", type=float, default=0.9, help="Eval sampling temperature (matches v32.yaml)")
+    p.add_argument("--top-p", type=float, default=0.9, help="Eval nucleus sampling top-p (matches v32.yaml)")
     add_eval_args(p, tracks=1, every=False)
     p.add_argument("--ablate-gates", action="store_true", help="Also evaluate with each fusion branch gated off")
     p.add_argument("--out", type=Path, help="Write results as JSON")
@@ -372,8 +376,10 @@ def check_training_args(parser, opts):
         not (0 < opts.lr < 1 and 0 < opts.proj_lr < 1 and 0 < opts.gate_lr < 1)
         or not (0 < opts.sft_lr < 1 and 0 < opts.sft_proj_lr < 1 and 0 < opts.sft_gate_lr < 1)
         or not 0 <= opts.beta < float("inf")
+        or not 0 < opts.temperature < float("inf")
+        or not 0 < opts.top_p <= 1.0
     ):
-        parser.error("Invalid learning rate or KL penalty")
+        parser.error("Invalid learning rate, KL penalty, or sampling parameters")
 
 
 def check_output(parser, opts, resume=None):
@@ -667,6 +673,8 @@ def cmd_eval(parser, opts):
         samples_per_window=opts.eval_samples,
         seed=args.seed,
         ablate=opts.ablate_gates,
+        temperature=opts.temperature,
+        top_p=opts.top_p,
     )
     print(f"\nHeld-out evaluation:\n{format_eval_table(results)}", flush=True)
     if opts.out:

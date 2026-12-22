@@ -577,6 +577,115 @@ class Tests(unittest.TestCase):
         self.assertGreater(bd_tail_s["stack_rate"], 0.4)
         self.assertLess(bd_tail_s["rhythm"], 0.5)
 
+    def test_equal_time_span_truncation_vs_premature_eos(self):
+        from mapperatorinator.rl.grpo import is_truncated
+
+        ref = [Hit(1000 + i * 200, 80 + (i % 4) * 110, 90 + (i // 4) * 90, "circle") for i in range(12)]
+        first_half = ref[:6]
+
+        # When token-truncated (hit token budget without EOS), comparing on the shared time span
+        # must NOT penalize the candidate for unreached later reference objects.
+        bd_trunc = reward_breakdown(first_half, 0, ref, use_rosu=False, truncated=True)
+        self.assertAlmostEqual(bd_trunc["timing"], 1.0, places=6)
+        self.assertAlmostEqual(bd_trunc["density"], 1.0, places=6)
+        self.assertAlmostEqual(bd_trunc["total"], 1.0, places=6)
+
+        # Premature MAP_EOS (truncated=False) MUST still be penalized against the full reference.
+        bd_eos = reward_breakdown(first_half, 0, ref, use_rosu=False, truncated=False)
+        self.assertLess(bd_eos["density"], 0.6)
+        self.assertLess(bd_eos["timing"], 0.7)
+        self.assertLess(bd_eos["total"], bd_trunc["total"] - 0.15)
+
+        tok = Tokens()
+        self.assertTrue(is_truncated(torch.tensor([5, 6, 7, 8]), tok, 4))
+        self.assertFalse(is_truncated(torch.tensor([5, 6, 7, 4]), tok, 4))  # MAP_EOS
+        self.assertFalse(is_truncated(torch.tensor([5, 6, 7, 2]), tok, 4))  # EOS
+        self.assertFalse(is_truncated(torch.tensor([5, 6]), tok, 4))       # shorter than budget
+
+    def test_monotonic_time_shift_sampling(self):
+        class MonoTokens(Tokens):
+            sos_id = 1
+            event_start = {E.TIME_SHIFT: 5}
+            event_end = {E.TIME_SHIFT: 9}  # tokens 5, 6, 7, 8 represent increasing TIME_SHIFT
+
+        torch.manual_seed(77)
+        base = tiny_base().eval()
+        # Prefix ends with TIME_SHIFT token 7 after MAP_SOS (3) -> tokens 5 and 6 must be masked!
+        prefix = torch.tensor([[1, 3, 7]])
+        cond = {"input_features": torch.ones(1, 4, 16)}
+        gen = torch.Generator(device="cpu").manual_seed(123)
+        draws = sample(base, prefix, cond, MonoTokens(), 12, 8, gen, temperature=1.0, top_p=1.0, monotonic_time=True)
+        for row in draws:
+            last_ts = 7
+            for tok in row.tolist():
+                if 5 <= tok < 9:
+                    self.assertGreaterEqual(tok, last_ts)
+                    last_ts = tok
+
+    def test_grpo_noise_floor_and_persistent_anchor(self):
+        from mapperatorinator.rl.grpo import REF_ANCHOR_FILENAME, RefPolicySnapshot
+        from mapperatorinator.beatmap.metrics import hits_to_osu_content, osu_content_stack_metrics
+
+        torch.manual_seed(91)
+        args = load_config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, names, _ = load_or_init_model(
+            base, args, names=["parakeet"], decoder_only=False, device="cpu"
+        )
+        opt = build_optimizer(model, lr=1e-4, proj_lr=1e-4, gate_lr=1e-3)
+        prefix = torch.tensor([[1, 3]])
+        with torch.no_grad():
+            encoded = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+        features = {"encoder_outputs": encoded, "aux_features": {"parakeet": torch.randn(1, 3, 1024)}}
+        group = [torch.tensor([5]), torch.tensor([6])]
+
+        # Near-tie rewards (std=0.005 < min_std=0.02) must skip optimization instead of amplifying noise.
+        near_tie = update(model, opt, prefix, features, group, [0.500, 0.510], 0, 0.04, 1)
+        self.assertFalse(near_tie.updated)
+        self.assertFalse(opt.state)
+
+        # Save persistent KL anchor before policy drifts, then mutate weights and verify reload restores original anchor.
+        anchor = RefPolicySnapshot(model)
+        lp_anchor = log_probs(model, prefix, features, group[0], 0).detach()
+        with TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ckpt"
+            ckpt.mkdir()
+            anchor.save(ckpt)
+            self.assertTrue((ckpt / REF_ANCHOR_FILENAME).is_file())
+            with torch.no_grad():
+                model.audio_fusion.gates["parakeet"].fill_(0.7)
+            lp_drifted = log_probs(model, prefix, features, group[0], 0).detach()
+
+            reloaded = RefPolicySnapshot.load(model, ckpt)
+            self.assertIsNotNone(reloaded)
+            with reloaded.active():
+                torch.testing.assert_close(log_probs(model, prefix, features, group[0], 0).detach(), lp_anchor)
+            torch.testing.assert_close(log_probs(model, prefix, features, group[0], 0).detach(), lp_drifted)
+
+            # Persist best_grpo_reward and best_sft_nll alongside grpo_state.pt.
+            pending = []
+            save_checkpoint(
+                ckpt, model, opt, args,
+                groups=40, updates=30, seed=42, names=names, generator=None, pending_metrics=pending,
+                best_grpo_reward=0.5141, best_sft_nll=1.4488,
+            )
+            st = load_training_state(ckpt)
+            self.assertAlmostEqual(st["best_grpo_reward"], 0.5141, places=5)
+            self.assertAlmostEqual(st["best_sft_nll"], 1.4488, places=5)
+
+        # osu_content_stack_metrics catches stacked slider tails in serialized .osu content.
+        clean_osu = hits_to_osu_content([
+            Hit(1000, 100, 100, "slider_head", end_ms=1300, end_x=300, end_y=100, slides=1, curve=((100.0, 100.0), (300.0, 100.0)), curve_type="L"),
+            Hit(1500, 300, 260, "circle"),
+        ])
+        stacked_osu = hits_to_osu_content([
+            Hit(1000, 100, 100, "slider_head", end_ms=1300, end_x=300, end_y=100, slides=1, curve=((100.0, 100.0), (300.0, 100.0)), curve_type="L"),
+            Hit(1500, 304, 104, "circle"),
+        ])
+        self.assertEqual(osu_content_stack_metrics(clean_osu)["overlap_1r"], 0.0)
+        self.assertEqual(osu_content_stack_metrics(stacked_osu)["overlap_1r"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

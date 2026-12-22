@@ -104,15 +104,22 @@ class SequenceDatasetMixin:
         sequences = []
         n_frames = len(frames)
         offset = random.randint(0, min(self.frame_seq_len, 2000)) if not self.test and random.random() < self.args.frame_offset_augment_prob else 0
+        eval_lookback = float(getattr(self.args, "eval_lookback", 0.0) or 0.0)
+        eval_lookback_x = int(round(eval_lookback * self.frame_seq_len)) if self.test and eval_lookback > 0.0 else 0
         gen_start_frame_x = int(round(self.args.lookback * self.frame_seq_len)) if not self.test and random.random() < self.args.lookback_prob else 0
         gen_end_frame_x = int(round((1 - self.args.lookahead) * self.frame_seq_len))
         last_sv = {}
 
-        for frame_start_idx in range(offset, n_frames - gen_start_frame_x, self.frame_seq_len):
+        for seq_idx, frame_start_idx in enumerate(range(offset, n_frames - gen_start_frame_x, self.frame_seq_len)):
             frame_end_idx = min(frame_start_idx + self.frame_seq_len, n_frames)
 
-            gen_start_frame = min(frame_start_idx + gen_start_frame_x, n_frames - 1)
             gen_end_frame = min(frame_start_idx + gen_end_frame_x, n_frames)
+            # When eval_lookback > 0, alternate cold-start (even) and mid-song lookback (odd) windows deterministically.
+            if eval_lookback_x > 0 and seq_idx % 2 == 1 and frame_start_idx + eval_lookback_x < gen_end_frame:
+                seq_start_x = eval_lookback_x
+            else:
+                seq_start_x = gen_start_frame_x
+            gen_start_frame = min(frame_start_idx + seq_start_x, n_frames - 1)
 
             def slice_events(context, start_idx, end_idx):
                 if len(context["events"]) == 0:

@@ -27,7 +27,11 @@ from mapperatorinator.inference.server import InferenceClient
 from mapperatorinator.inference.super_timing_generator import SuperTimingGenerator
 from mapperatorinator.beatmap.breaks import add_break_periods
 from mapperatorinator.model import Mapperatorinator
-from mapperatorinator.beatmap.metrics import compute_beatmap_metrics, format_beatmap_metrics
+from mapperatorinator.beatmap.metrics import (
+    compute_beatmap_metrics,
+    format_beatmap_metrics,
+    osu_content_stack_metrics,
+)
 from mapperatorinator.tokenizer import ContextType
 from mapperatorinator.model.loading import load_model_loaders, resolve_compatible_lora_path, resolve_model_checkpoint_path, get_model_checkpoint_subfolder
 from mapperatorinator.resources import CONFIG_DIR, config_dir
@@ -570,12 +574,14 @@ def generate(
 
         cand_metrics = compute_beatmap_metrics(content=cand_result, lazer=True)
         if use_sr_calibration:
+            stack_m = osu_content_stack_metrics(cand_result)
             if cand_metrics is not None:
                 sr_err = abs(cand_metrics.stars - float(generation_config.difficulty))
                 mean_strain = max(cand_metrics.mean_aim_strain, cand_metrics.mean_speed_strain, 1.0)
                 peak_strain = max(cand_metrics.max_aim_strain, cand_metrics.max_speed_strain)
                 spike_penalty = 0.15 * max(0.0, (peak_strain / mean_strain) - 2.5)
-                score = sr_err + spike_penalty
+                stack_penalty = 1.5 * max(0.0, stack_m["consec_overlap"] - 0.14)
+                score = sr_err + spike_penalty + stack_penalty
             else:
                 score = float("inf")
             if verbose:
@@ -584,7 +590,10 @@ def generate(
                     if cand_metrics is not None
                     else "rosu-pp: unavailable"
                 )
-                print(f"Candidate {attempt + 1}/{num_attempts}: {summary}")
+                print(
+                    f"Candidate {attempt + 1}/{num_attempts}: {summary} | "
+                    f"ov<1R {stack_m['overlap_1r'] * 100:.1f}%"
+                )
             if best_result is None or score < best_score:
                 best_score = score
                 best_result = cand_result

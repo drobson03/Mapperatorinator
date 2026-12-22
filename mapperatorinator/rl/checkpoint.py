@@ -173,6 +173,8 @@ def save_checkpoint(
     generator,
     pending_metrics,
     diff_params_predictor=None,
+    best_grpo_reward=None,
+    best_sft_nll=None,
 ):
     save_adapter(output, model, args, names=names, diff_params_predictor=diff_params_predictor)
     save_training_state(
@@ -183,6 +185,8 @@ def save_checkpoint(
         seed=seed,
         aux=names,
         generator=generator,
+        best_grpo_reward=best_grpo_reward,
+        best_sft_nll=best_sft_nll,
     )
     append_metrics(output, pending_metrics)
 

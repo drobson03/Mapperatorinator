@@ -15,6 +15,7 @@ from mapperatorinator.rl.playfield import PositionDecoder, map_events
 from mapperatorinator.beatmap.metrics import compute_window_metrics, sr_pp_reward
 
 STATE_FILENAME = "grpo_state.pt"
+REF_ANCHOR_FILENAME = "ref_anchor.pt"
 STATE_VERSION = 1
 
 # Batch entries that are model inputs (plus optional audio metadata consumed by song-level features).
@@ -383,6 +384,33 @@ def rhythm_stacking_score(notes, target, *, cs: float = 4.0):
     return rhythm, spacing_score, cand["fast_rate"], cand["stack_rate"]
 
 
+def is_truncated(actions, tokenizer, max_length: int) -> bool:
+    """True when a rollout hit the token budget without emitting EOS or MAP_EOS."""
+    seq = actions.tolist() if hasattr(actions, "tolist") else list(actions)
+    if len(seq) < max_length or not seq:
+        return False
+    stop_ids = {tokenizer.eos_id, tokenizer.context_eos[ContextType.MAP]}
+    return seq[-1] not in stop_ids
+
+
+def _clip_to_shared_span(notes, target, *, truncated: bool):
+    """Align token-truncated rollouts and references onto their shared musical time span.
+
+    Candidates with more sliders consume more tokens per hit and reach an earlier song
+    timestamp within a fixed token budget. Clipping both sequences to
+    ``min(notes[-1].tail_ms, target[-1].tail_ms) + 20`` prevents penalizing sliders for
+    unreached later audio while keeping premature MAP_EOS (``truncated=False``) penalized.
+    """
+    if not truncated or len(notes) < 2 or len(target) < 2:
+        return notes, target, False
+    cutoff_ms = min(notes[-1].tail_ms, target[-1].tail_ms) + 20
+    notes_c = [h for h in notes if h.ms <= cutoff_ms]
+    target_c = [h for h in target if h.ms <= cutoff_ms]
+    if len(notes_c) < 2 or len(target_c) < 2:
+        return notes, target, False
+    return notes_c, target_c, len(target_c) < len(target)
+
+
 def reward_breakdown(
     notes,
     errors,
@@ -392,29 +420,31 @@ def reward_breakdown(
     target_sr=None,
     ref_metrics=None,
     use_rosu=True,
+    truncated=False,
 ):
     """Bounded proxies + exact rosu_pp_py SR/PP/strain calibration relative to the reference window."""
     result = dict.fromkeys(REWARD_KEYS, 0.0)
     if not notes or not target:
         return result | {"total": -1.0, "penalty": 1.0}
+    notes_eval, target_eval, ref_clipped = _clip_to_shared_span(notes, target, truncated=truncated)
     # One-to-one onset matching within two 10 ms ticks.
     i = matches = 0
-    for note in notes:
-        while i < len(target) and target[i].ms < note.ms - 20:
+    for note in notes_eval:
+        while i < len(target_eval) and target_eval[i].ms < note.ms - 20:
             i += 1
-        if i < len(target) and abs(target[i].ms - note.ms) <= 20:
+        if i < len(target_eval) and abs(target_eval[i].ms - note.ms) <= 20:
             matches += 1
             i += 1
-    timing = 2 * matches / (len(notes) + len(target))
-    density = min(len(notes), len(target)) / max(len(notes), len(target))
+    timing = 2 * matches / (len(notes_eval) + len(target_eval))
+    density = min(len(notes_eval), len(target_eval)) / max(len(notes_eval), len(target_eval))
     cs = _cs_from_diff_params(diff_params)
-    rhythm, spacing_score, fast_rate, stack_rate = rhythm_stacking_score(notes, target, cs=cs)
-    speeds, expected = movement(notes), movement(target)
+    rhythm, spacing_score, fast_rate, stack_rate = rhythm_stacking_score(notes_eval, target_eval, cs=cs)
+    speeds, expected = movement(notes_eval), movement(target_eval)
     speed_flow = 1 / (1 + abs(mean(speeds or [0]) - mean(expected or [0])))
     flow = 0.5 * speed_flow + 0.5 * spacing_score
     patterns = lambda seq: {(a.kind, b.kind, round((b.ms - a.ms) / 20))
                             for a, b in zip(seq, seq[1:])}
-    a, b = patterns(notes), patterns(target)
+    a, b = patterns(notes_eval), patterns(target_eval)
     variety = len(a & b) / max(1, len(a | b))
     errors += sum(not (0 <= h.x <= 512 and 0 <= h.y <= 384) for h in notes)
     errors += sum(b.ms <= a.ms for a, b in zip(notes, notes[1:]))
@@ -433,9 +463,13 @@ def reward_breakdown(
     )
 
     rosu = None
-    if use_rosu and len(notes) >= 2 and len(target) >= 2:
-        ref_m = ref_metrics if ref_metrics is not None else compute_window_metrics(target, diff_params=diff_params)
-        cand_m = compute_window_metrics(notes, diff_params=diff_params) if ref_m is not None else None
+    if use_rosu and len(notes_eval) >= 2 and len(target_eval) >= 2:
+        ref_m = (
+            ref_metrics
+            if (ref_metrics is not None and not ref_clipped)
+            else compute_window_metrics(target_eval, diff_params=diff_params)
+        )
+        cand_m = compute_window_metrics(notes_eval, diff_params=diff_params) if ref_m is not None else None
         if ref_m is not None and cand_m is not None:
             rosu = sr_pp_reward(cand_m, ref_m, target_sr=target_sr)
 
@@ -811,24 +845,63 @@ def forward(model, ids, conditions, pad, *, use_cache=False, past_key_values=Non
 class RefPolicySnapshot:
     """Lightweight CPU snapshot of trainable adapter/fusion weights for SFT-anchored GRPO KL."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, _named_entries=None):
+        if _named_entries is not None:
+            self._named_entries = _named_entries
+            return
         lora_p, proj_p, gate_p = parameter_groups(model)
-        params = lora_p + proj_p + gate_p
-        self._entries = [(p, p.detach().cpu().clone()) for p in params]
+        tracked_ids = {id(p) for p in (*lora_p, *proj_p, *gate_p)}
+        self._named_entries = [
+            (name, p, p.detach().cpu().clone())
+            for name, p in model.named_parameters()
+            if id(p) in tracked_ids
+        ]
 
     @contextmanager
     def active(self):
         saved = []
         with torch.no_grad():
-            for param, ref_cpu in self._entries:
+            for _, param, ref_cpu in self._named_entries:
                 saved.append(param.detach().clone())
                 param.copy_(ref_cpu.to(device=param.device, dtype=param.dtype))
         try:
             yield
         finally:
             with torch.no_grad():
-                for (param, _), cur in zip(self._entries, saved):
+                for (_, param, _), cur in zip(self._named_entries, saved):
                     param.copy_(cur)
+
+    def save(self, directory):
+        """Persist the frozen KL reference weights atomically so resumes keep the original anchor."""
+        payload = {
+            "version": STATE_VERSION,
+            "tensors": {name: ref_cpu for name, _, ref_cpu in self._named_entries},
+        }
+        atomic_write(Path(directory) / REF_ANCHOR_FILENAME, lambda temp: torch.save(payload, temp))
+
+    @classmethod
+    def load(cls, model, directory):
+        """Load a saved KL anchor matching the model's trainable parameters, or None if absent/incompatible."""
+        path = Path(directory) / REF_ANCHOR_FILENAME
+        if not path.is_file():
+            return None
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        tensors = payload.get("tensors") if isinstance(payload, dict) else None
+        if not isinstance(tensors, dict):
+            return None
+        lora_p, proj_p, gate_p = parameter_groups(model)
+        tracked_ids = {id(p) for p in (*lora_p, *proj_p, *gate_p)}
+        named_entries = []
+        for name, p in model.named_parameters():
+            if id(p) not in tracked_ids:
+                continue
+            ref_cpu = tensors.get(name)
+            if ref_cpu is None or tuple(ref_cpu.shape) != tuple(p.shape):
+                return None
+            named_entries.append((name, p, ref_cpu.detach().cpu().clone()))
+        if not named_entries:
+            return None
+        return cls(model, _named_entries=named_entries)
 
 
 def filter_top_p(logits, top_p):
@@ -844,20 +917,53 @@ def filter_top_p(logits, top_p):
 
 
 @torch.no_grad()
-def sample(model, prefix, conditions, tokenizer, count, length, generator=None, *, temperature=1.0, top_p=1.0):
-    """Sample `count` MAP continuations of up to `length` tokens."""
+def sample(
+    model,
+    prefix,
+    conditions,
+    tokenizer,
+    count,
+    length,
+    generator=None,
+    *,
+    temperature=0.9,
+    top_p=0.9,
+    monotonic_time=True,
+):
+    """Sample `count` MAP continuations of up to `length` tokens (matching inference sampling & monotonic time)."""
     # Cache audio encoding + decoder KV states for O(L) sampling instead of O(L^2).
     ids = prefix.expand(count, -1)
     done = torch.zeros(count, device=ids.device, dtype=torch.bool)
     lengths = torch.zeros_like(done, dtype=torch.long)
     past = None
     enc_cond = conditions
+
+    # Enforce monotonic TIME_SHIFT tokens (matching MonotonicTimeShiftLogitsProcessor at inference).
+    event_start = getattr(tokenizer, "event_start", None)
+    event_end = getattr(tokenizer, "event_end", None)
+    use_mono = bool(monotonic_time and event_start and event_end and E.TIME_SHIFT in event_start)
+    if use_mono:
+        ts_start = int(event_start[E.TIME_SHIFT])
+        ts_end = int(event_end[E.TIME_SHIFT])
+        sos_list = [int(v) for v in getattr(tokenizer, "context_sos", {}).values()]
+        if hasattr(tokenizer, "sos_id"):
+            sos_list.append(int(tokenizer.sos_id))
+        sos_set = set(sos_list)
+        init_ts = -1
+        for tok in prefix[0].tolist():
+            if tok in sos_set:
+                init_ts = -1
+            elif ts_start <= tok < ts_end:
+                init_ts = tok
+        last_ts = torch.full((count,), init_ts, device=ids.device, dtype=torch.long)
+        ts_vocab = torch.arange(ts_start, ts_end, device=ids.device, dtype=torch.long)
+
     for step in range(length):
         if step == 0:
             out = forward(model, prefix, enc_cond, tokenizer.pad_id, use_cache=False)
             hidden = out.encoder_last_hidden_state.expand(count, -1, -1)
             enc_cond = {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden)}
-            logits = out.logits[:, -1].float().expand(count, -1)
+            logits = out.logits[:, -1].float().expand(count, -1).clone()
         elif past is None:
             out = forward(model, ids, enc_cond, tokenizer.pad_id, use_cache=True)
             past = out.past_key_values
@@ -874,10 +980,19 @@ def sample(model, prefix, conditions, tokenizer, count, length, generator=None, 
             )
             past = out.past_key_values
             logits = out.logits[:, -1].float()
+        if use_mono:
+            active_mask = last_ts > ts_start
+            if active_mask.any():
+                invalid_ts = (ts_vocab.unsqueeze(0) < last_ts.unsqueeze(1)) & active_mask.unsqueeze(1)
+                logits[:, ts_start:ts_end] = logits[:, ts_start:ts_end].masked_fill(invalid_ts, float("-inf"))
         if temperature != 1.0:
             logits = logits / temperature
         logits = filter_top_p(logits, top_p)
         token = torch.multinomial(logits.softmax(-1), 1, generator=generator)
+        if use_mono:
+            tok_flat = token[:, 0]
+            is_ts = (tok_flat >= ts_start) & (tok_flat < ts_end)
+            last_ts = torch.where(is_ts, tok_flat, last_ts)
         ids = torch.cat((ids, token), dim=1)
         lengths += ~done
         done |= token[:, 0].eq(tokenizer.eos_id) | token[:, 0].eq(tokenizer.context_eos[ContextType.MAP])
@@ -898,10 +1013,27 @@ def token_kl(policy, ref):
     return (policy.exp() * (policy - ref)).sum(-1)
 
 
-def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epochs, *, ref_snapshot=None):
+def update(
+    model,
+    optimizer,
+    prefix,
+    conditions,
+    group,
+    rewards,
+    pad,
+    beta,
+    epochs,
+    *,
+    ref_snapshot=None,
+    min_std=0.02,
+    std_floor=0.05,
+):
     """Clipped GRPO with exact per-state KL to either a frozen SFT snapshot or stock V32."""
     scores = torch.tensor(rewards, device=prefix.device, dtype=torch.float32)
-    advantages = (scores - scores.mean()) / scores.std(unbiased=False).clamp_min(1e-6)
+    std = scores.std(unbiased=False)
+    if float(std.item()) < float(min_std):
+        return UpdateMetrics(updated=False, **conditioning_snapshot(model))
+    advantages = (scores - scores.mean()) / std.clamp_min(float(std_floor))
     if not advantages.any():
         return UpdateMetrics(updated=False, **conditioning_snapshot(model))
     old = []
@@ -952,7 +1084,18 @@ def update(model, optimizer, prefix, conditions, group, rewards, pad, beta, epoc
     )
 
 
-def save_training_state(directory, *, optimizer, groups, updates, seed, aux, generator=None):
+def save_training_state(
+    directory,
+    *,
+    optimizer,
+    groups,
+    updates,
+    seed,
+    aux,
+    generator=None,
+    best_grpo_reward=None,
+    best_sft_nll=None,
+):
     """Persist optimizer and GRPO progress atomically alongside the adapter."""
     payload = {
         "version": STATE_VERSION,
@@ -962,6 +1105,8 @@ def save_training_state(directory, *, optimizer, groups, updates, seed, aux, gen
         "aux": list(aux),
         "optimizer": optimizer.state_dict(),
         "generator_state": generator.get_state().cpu() if generator is not None else None,
+        "best_grpo_reward": best_grpo_reward,
+        "best_sft_nll": best_sft_nll,
     }
     atomic_write(Path(directory) / STATE_FILENAME, lambda temp: torch.save(payload, temp))
 
@@ -991,6 +1136,8 @@ def evaluate_windows(
     active_diff_cond=True,
     ref_log_probs=None,
     collect_ref_log_probs=None,
+    temperature=0.9,
+    top_p=0.9,
 ):
     """Evaluate teacher-forced NLL, KL, and sampled rewards on fixed held-out windows."""
     if not windows:
@@ -1018,7 +1165,10 @@ def evaluate_windows(
                 if collect_ref_log_probs is not None:
                     collect_ref_log_probs.append(policy_lp.detach())
                 gen = torch.Generator(device=device).manual_seed(seed + idx)
-                draws = sample(model, prefix, eval_cond, tokenizer, samples_per_window, len(target), gen)
+                draws = sample(
+                    model, prefix, eval_cond, tokenizer, samples_per_window, len(target), gen,
+                    temperature=temperature, top_p=top_p,
+                )
             kl = 0.0
         else:
             eval_cond = dict(conditions)
@@ -1049,7 +1199,10 @@ def evaluate_windows(
                 )
                 rel_rms.setdefault("diff_cond", []).append(dc_stats["relative_rms"])
             gen = torch.Generator(device=device).manual_seed(seed + idx)
-            draws = sample(model, prefix, eval_cond, tokenizer, samples_per_window, len(target), gen)
+            draws = sample(
+                model, prefix, eval_cond, tokenizer, samples_per_window, len(target), gen,
+                temperature=temperature, top_p=top_p,
+            )
         nlls.append(-policy_lp.gather(1, target_ids[:, None]).mean().item())
         kls.append(kl)
         for actions in draws:
@@ -1061,6 +1214,7 @@ def evaluate_windows(
                 diff_params=diff_params,
                 target_sr=target_sr,
                 ref_metrics=ref_metrics,
+                truncated=is_truncated(actions, tokenizer, len(target)),
             )
             for key, value in breakdown.items():
                 totals[key].append(value)
@@ -1099,9 +1253,20 @@ def _ablation_modes(model):
 
 
 @torch.no_grad()
-def evaluate_against_base(model, windows, tokenizer, data_args, *, samples_per_window=2, seed=0, ablate=False):
+def evaluate_against_base(
+    model,
+    windows,
+    tokenizer,
+    data_args,
+    *,
+    samples_per_window=2,
+    seed=0,
+    ablate=False,
+    temperature=0.9,
+    top_p=0.9,
+):
     """Evaluate stock V32 and the adapter on held-out windows, optionally with every post-hoc ablation."""
-    kwargs = dict(samples_per_window=samples_per_window, seed=seed)
+    kwargs = dict(samples_per_window=samples_per_window, seed=seed, temperature=temperature, top_p=top_p)
     ref_cache = []
     results = {
         "base": evaluate_windows(model, windows, tokenizer, data_args, disable_adapter=True,

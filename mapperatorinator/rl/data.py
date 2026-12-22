@@ -100,6 +100,8 @@ def load_config(dataset, tracks, device, *, eval_start=0, eval_end=0, seed=None,
     args.data.cycle_length = max(1, min(cycle_length, tracks))
     args.data.timing_random_offset = args.data.timing_random_offset_2 = 0
     args.data.snapping_random_prob = 0
+    # Evaluate both cold-start windows and 50%-lookback mid-song continuations (matching inference).
+    args.data.eval_lookback = 0.5
     # The reference must be the unmodified checkpoint, even with adapters disabled.
     args.lora.update(init_lora_weights=True, lora_dropout=0.0)
     if seed is not None:

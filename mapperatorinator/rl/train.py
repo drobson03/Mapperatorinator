@@ -18,6 +18,7 @@ from mapperatorinator.rl.checkpoint import (
 )
 from mapperatorinator.rl.data import build_dataset, iter_windows, prefetch_batches
 from mapperatorinator.rl.grpo import (
+    REF_ANCHOR_FILENAME,
     REWARD_KEYS,
     RefPolicySnapshot,
     build_optimizer,
@@ -27,6 +28,7 @@ from mapperatorinator.rl.grpo import (
     format_eval_table,
     hits,
     is_rest_window,
+    is_truncated,
     map_window,
     parameter_groups,
     rest_probe,
@@ -188,6 +190,9 @@ def run_training(
             "policy": rest_probe(model, prepared_rest_items, tokenizer),
         }
 
+    sample_temperature = float(getattr(opts, "temperature", 0.9))
+    sample_top_p = float(getattr(opts, "top_p", 0.9))
+
     def run_eval(step_label, *, phase="grpo"):
         if not eval_windows:
             return None
@@ -199,6 +204,8 @@ def run_training(
             samples_per_window=opts.eval_samples,
             seed=args.seed,
             ablate=ablate_eval and has_extra_cond,
+            temperature=sample_temperature,
+            top_p=sample_top_p,
         )
         print(f"\nHeld-out eval @ {phase}={step_label}:\n{format_eval_table(results)}\n", flush=True)
         probe = run_rest_probe()
@@ -212,18 +219,24 @@ def run_training(
 
     sft_completed = 0
     sft_eval = None
-    best_sft_nll = float("inf")
-    best_grpo_reward = float("-inf")
+    saved_sft_nll = state.get("best_sft_nll") if state else None
+    saved_grpo_rew = state.get("best_grpo_reward") if state else None
+    best_sft_nll = float(saved_sft_nll) if saved_sft_nll is not None else float("inf")
+    best_grpo_reward = float(saved_grpo_rew) if saved_grpo_rew is not None else float("-inf")
     interrupted = False
+
+    def _eval_policy_entry(eval_res):
+        if not eval_res:
+            return None, None
+        key = "full" if "full" in eval_res else ("policy" if "policy" in eval_res else None)
+        return key, (eval_res[key] if key is not None else None)
 
     def maybe_save_best_sft(eval_res, step_num):
         nonlocal best_sft_nll
-        if not eval_res:
+        key, entry = _eval_policy_entry(eval_res)
+        if entry is None:
             return
-        key = "full" if "full" in eval_res else ("policy" if "policy" in eval_res else None)
-        if key is None:
-            return
-        nll = eval_res[key].get("nll")
+        nll = entry.get("nll")
         if nll is not None and nll < best_sft_nll:
             best_sft_nll = nll
             best_dir = output / "best_sft"
@@ -235,12 +248,10 @@ def run_training(
 
     def maybe_save_best_grpo(eval_res, group_num):
         nonlocal best_grpo_reward
-        if not eval_res:
+        key, entry = _eval_policy_entry(eval_res)
+        if entry is None:
             return
-        key = "full" if "full" in eval_res else ("policy" if "policy" in eval_res else None)
-        if key is None:
-            return
-        rew = eval_res[key].get("reward")
+        rew = entry.get("reward")
         if rew is not None and rew > best_grpo_reward:
             best_grpo_reward = rew
             best_dir = output / "best_grpo"
@@ -362,14 +373,20 @@ def run_training(
                 sft_eval = run_eval(sft_completed, phase="sft")
                 maybe_save_best_sft(sft_eval, sft_completed)
 
-    if not interrupted and eval_windows and opts.eval_every > 0 and opts.steps > 0 and sft_eval is None:
-        run_eval(start_groups)
+    init_eval = sft_eval
+    if not interrupted and eval_windows and opts.eval_every > 0 and opts.steps > 0 and init_eval is None:
+        init_eval = run_eval(start_groups)
+    # Protect best_grpo against saving a checkpoint worse than the pre-GRPO starting policy.
+    _, init_entry = _eval_policy_entry(init_eval)
+    if init_entry is not None and init_entry.get("reward") is not None:
+        best_grpo_reward = max(best_grpo_reward, float(init_entry["reward"]))
 
     seen_usable = 0
     run_groups = 0
     run_updates = 0
     total_groups = start_groups
     total_updates = start_updates
+    ref_snapshot = None
 
     if opts.steps > 0 and not interrupted:
         kl_anchor_mode = getattr(opts, "kl_anchor", "auto")
@@ -377,10 +394,22 @@ def run_training(
             kl_anchor_mode == "sft"
             or (kl_anchor_mode == "auto" and (sft_completed > 0 or resume is not None))
         )
-        ref_snapshot = RefPolicySnapshot(model) if use_sft_anchor else None
+        anchor_source = "base_v32"
+        if use_sft_anchor:
+            loaded_anchor = (
+                RefPolicySnapshot.load(model, resume)
+                if (resume is not None and sft_completed == 0)
+                else None
+            )
+            if loaded_anchor is not None:
+                ref_snapshot = loaded_anchor
+                anchor_source = f"persisted_sft_anchor({resume / REF_ANCHOR_FILENAME})"
+            else:
+                ref_snapshot = RefPolicySnapshot(model)
+                anchor_source = "sft_snapshot"
         print(
             f"Starting GRPO: steps={opts.steps}, beta={opts.beta}, "
-            f"kl_anchor={'sft_snapshot' if ref_snapshot is not None else 'base_v32'}",
+            f"temp={sample_temperature}, top_p={sample_top_p}, kl_anchor={anchor_source}",
             flush=True,
         )
         # Reset deterministic window order for GRPO after any SFT warm-up passes.
@@ -398,7 +427,10 @@ def run_training(
                 diff_params = conditions.get("diff_params")
                 conditions = prepare_conditions(conditions)
                 ref_metrics = compute_window_metrics(reference, diff_params=diff_params)
-                group = sample(model, prefix, conditions, tokenizer, opts.group, len(target), generator)
+                group = sample(
+                    model, prefix, conditions, tokenizer, opts.group, len(target), generator,
+                    temperature=sample_temperature, top_p=sample_top_p,
+                )
                 scores = []
                 breakdowns = []
                 for actions in group:
@@ -410,6 +442,7 @@ def run_training(
                         diff_params=diff_params,
                         target_sr=target_sr,
                         ref_metrics=ref_metrics,
+                        truncated=is_truncated(actions, tokenizer, len(target)),
                     )
                     score = breakdown["total"]
                     if opts.rate:
@@ -447,7 +480,11 @@ def run_training(
                         groups=total_groups, updates=total_updates, seed=args.seed,
                         names=names, generator=generator, pending_metrics=pending_metrics,
                         diff_params_predictor=diff_params_predictor,
+                        best_grpo_reward=(best_grpo_reward if best_grpo_reward > float("-inf") else None),
+                        best_sft_nll=(best_sft_nll if best_sft_nll < float("inf") else None),
                     )
+                    if ref_snapshot is not None and not (output / REF_ANCHOR_FILENAME).is_file():
+                        ref_snapshot.save(output)
                     checkpoint_written = True
                     print(f"Saved checkpoint at group={total_groups} to {output}", flush=True)
                 if eval_windows and opts.eval_every > 0 and run_groups % opts.eval_every == 0 and run_groups < opts.steps:
@@ -472,7 +509,11 @@ def run_training(
         groups=total_groups, updates=total_updates, seed=args.seed,
         names=names, generator=generator, pending_metrics=pending_metrics,
         diff_params_predictor=diff_params_predictor,
+        best_grpo_reward=(best_grpo_reward if best_grpo_reward > float("-inf") else None),
+        best_sft_nll=(best_sft_nll if best_sft_nll < float("inf") else None),
     )
+    if ref_snapshot is not None and not (output / REF_ANCHOR_FILENAME).is_file():
+        ref_snapshot.save(output)
     if opts.steps == 0:
         print(f"Saved SFT-warmed adapter from {sft_completed} step(s) to {output}", flush=True)
     elif sft_completed > 0:

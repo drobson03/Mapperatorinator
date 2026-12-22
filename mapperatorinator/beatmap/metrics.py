@@ -290,6 +290,65 @@ def sr_pp_reward(
     }
 
 
+def osu_content_stack_metrics(content: str) -> dict[str, float]:
+    """Compute tail-to-head radius-aware circle overlap rates directly from .osu text."""
+    section = None
+    cs = 4.0
+    objs: list[tuple[float, float, float, float]] = []
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("//"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            continue
+        if section == "Difficulty" and line.startswith("CircleSize:"):
+            try:
+                cs = float(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif section == "HitObjects":
+            parts = line.split(",")
+            if len(parts) < 4:
+                continue
+            try:
+                x, y, typ = float(parts[0]), float(parts[1]), int(parts[3])
+            except ValueError:
+                continue
+            if typ & 8:  # spinner
+                continue
+            ex, ey = x, y
+            if (typ & 2) and len(parts) >= 7:
+                try:
+                    slides = int(parts[6])
+                except ValueError:
+                    slides = 1
+                if slides % 2 == 1:
+                    curve = parts[5].split("|")
+                    if len(curve) >= 2 and ":" in curve[-1]:
+                        try:
+                            sx, sy = curve[-1].split(":")[:2]
+                            ex, ey = float(sx), float(sy)
+                        except ValueError:
+                            pass
+            objs.append((x, y, ex, ey))
+    n = len(objs)
+    if n < 2:
+        return {"consec_overlap": 0.0, "overlap_1r": 0.0}
+    radius = max(12.0, 54.4 - 4.48 * cs)
+    ov_sum = 0.0
+    ov_1r = 0
+    for i in range(1, n):
+        px, py, pex, pey = objs[i - 1]
+        x, y, _, _ = objs[i]
+        d_eff = min(math.hypot(x - px, y - py), math.hypot(x - pex, y - pey))
+        ov_sum += max(0.0, 1.0 - d_eff / (2.0 * radius))
+        if d_eff < radius:
+            ov_1r += 1
+    gaps = n - 1
+    return {"consec_overlap": ov_sum / gaps, "overlap_1r": ov_1r / gaps}
+
+
 def format_beatmap_metrics(metrics: BeatmapMetrics, *, target_sr: float | None = None) -> str:
     """Format a compact single-line summary of rosu_pp_py SR, PP, and peak strains."""
     sr_delta = ""

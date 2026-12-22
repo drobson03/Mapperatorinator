@@ -82,18 +82,30 @@ The trainer uses one device, FP32 weights and SDPA. It reuses audio encodings
 during sampling and rescores one continuation at a time with gradients.
 
 Each group shares the audio, conditioning and timing prefix of a training
-example. The policy samples short MAP continuations. The reward compares circle
-and slider-head onsets (45%), hit count (20%), mean movement speed (20%) and
-adjacent object-type/rhythm patterns (15%) with the reference segment. Malformed
-hits, non-increasing times and out-of-bounds positions incur penalties.
-These are proxies for playability and difficulty. The trainer does not calculate
-star ratings, check all ranking criteria, or evaluate complete slider geometry.
-Use `--rate` to give each printed hit list a 0–5 rating, weighted equally with
-the automatic reward. This is a text review, not an audio or gameplay preview.
+example. The policy samples short MAP continuations using inference-matched
+sampling (`--temperature 0.9`, `--top-p 0.9`) with monotonic `TIME_SHIFT`
+masking, and decodes full circle and slider geometry (paths, repeats, durations,
+and slider tails). Token-truncated rollouts are compared against the reference
+over their shared musical time span so multi-token sliders are not penalized for
+covering less audio time within a fixed token budget.
 
-GRPO normalizes rewards within each group, clips probability ratios at 0.8–1.2
-and penalizes KL divergence from the frozen base. Each group gets two optimizer
-steps by default. Ties count toward the group limit but skip optimization.
+The reward combines onset timing (25%), density (12%), tail-to-head movement
+flow & spacing (12%), pattern variety (8%), rhythm & radius-aware general
+stacking/overlap across consecutive and recent hits (13%), exact 2026 Q2
+osu!lazer `rosu-pp` star rating calibration (18%), and SS PP / skill balance /
+strain-spike guarding (12%), minus penalties for malformed tokens, non-increasing
+times, or out-of-bounds coordinates. Use `--rate` to blend manual 0–5 ratings
+equally with the automatic reward.
+
+GRPO normalizes rewards within each group (skipping near-tie groups with
+`std < 0.02` and flooring the denominator at `0.05` so noise is not amplified),
+clips probability ratios at 0.8–1.2, and penalizes exact per-state KL divergence
+against either the SFT starting policy (`--kl-anchor sft`, persisted in
+`ref_anchor.pt` across resumes) or stock V32 (`--kl-anchor base`). Held-out
+evaluation deterministically mixes cold-start and 50%-lookback mid-song
+continuation windows and auto-saves `best_sft/` (lowest NLL) and `best_grpo/`
+(strictly improving over the pre-GRPO baseline). Each group gets two optimizer
+steps by default.
 Training uses separate AdamW learning rates for V32 LoRA (`--lr 1e-5`), fusion
 projections (`--proj-lr 1e-4`), and fusion gates (`--gate-lr 1e-3`), with
 independent gradient clipping per component so scalar gates do not throttle
