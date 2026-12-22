@@ -176,9 +176,11 @@ def run_training(
     pending_metrics = []
     checkpoint_written = output.exists()
     prepared_rest_items = None
+    cached_base_rest = None
+    eval_base_cache = {}
 
     def run_rest_probe():
-        nonlocal prepared_rest_items
+        nonlocal prepared_rest_items, cached_base_rest
         if not rest_probe_items:
             return None
         if prepared_rest_items is None:
@@ -186,15 +188,17 @@ def run_training(
                 (ids.to(opts.device), prepare_conditions(cond), rest_window)
                 for ids, cond, rest_window in rest_probe_items
             ]
+        if cached_base_rest is None:
+            cached_base_rest = rest_probe(model, prepared_rest_items, tokenizer, disable_adapter=True)
         return {
-            "base": rest_probe(model, prepared_rest_items, tokenizer, disable_adapter=True),
+            "base": cached_base_rest,
             "policy": rest_probe(model, prepared_rest_items, tokenizer),
         }
 
     sample_temperature = float(getattr(opts, "temperature", 0.9))
     sample_top_p = float(getattr(opts, "top_p", 0.9))
 
-    def run_eval(step_label, *, phase="grpo"):
+    def run_eval(step_label, *, phase="grpo", full_ablation=False):
         if not eval_windows:
             return None
         results = evaluate_against_base(
@@ -204,9 +208,10 @@ def run_training(
             args.data,
             samples_per_window=opts.eval_samples,
             seed=args.seed,
-            ablate=ablate_eval and has_extra_cond,
+            ablate=full_ablation and ablate_eval and has_extra_cond,
             temperature=sample_temperature,
             top_p=sample_top_p,
+            base_cache=eval_base_cache,
         )
         print(f"\nHeld-out eval @ {phase}={step_label}:\n{format_eval_table(results)}\n", flush=True)
         probe = run_rest_probe()
@@ -374,7 +379,7 @@ def run_training(
                 for param in lora_params_to_restore:
                     param.requires_grad_(True)
             if not interrupted and eval_windows and sft_completed > 0:
-                sft_eval = run_eval(sft_completed, phase="sft")
+                sft_eval = run_eval(sft_completed, phase="sft", full_ablation=(opts.steps == 0))
                 maybe_save_best_sft(sft_eval, sft_completed)
 
     init_eval = sft_eval
@@ -502,7 +507,7 @@ def run_training(
 
     final_eval = sft_eval
     if not interrupted and eval_windows and opts.steps > 0 and total_updates > 0:
-        final_eval = run_eval(total_groups)
+        final_eval = run_eval(total_groups, full_ablation=True)
         maybe_save_best_grpo(final_eval, total_groups)
 
     if not total_updates and not sft_completed:

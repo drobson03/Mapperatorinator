@@ -709,6 +709,39 @@ class Tests(unittest.TestCase):
         # Non-TIME_SHIFT / non-POS token stays exact one-hot (both misses equal).
         self.assertAlmostEqual(nll_near[2].item(), nll_far[2].item(), places=5)
 
+    def test_batched_log_probs_matches_sequential_and_base_cache(self):
+        from mapperatorinator.rl.grpo import batched_log_probs, evaluate_against_base
+
+        torch.manual_seed(101)
+        args = load_config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base = tiny_base()
+        model, _, _ = load_or_init_model(
+            base, args, names=["parakeet"], decoder_only=False, device="cpu"
+        )
+        prefix = torch.tensor([[1, 3]])
+        with torch.no_grad():
+            encoded = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+        cond = {"encoder_outputs": encoded, "aux_features": {"parakeet": torch.randn(1, 3, 1024)}}
+        group = [torch.tensor([5, 6, 7]), torch.tensor([5, 8]), torch.tensor([6, 7, 8, 4])]
+
+        with torch.no_grad():
+            batched, lengths = batched_log_probs(model, prefix, cond, group, 0)
+            self.assertEqual(lengths, [3, 2, 4])
+            for i, actions in enumerate(group):
+                seq = log_probs(model, prefix, cond, actions, 0)
+                torch.testing.assert_close(batched[i, :len(actions)], seq, atol=1e-5, rtol=1e-5)
+
+        # base_cache reuses stock V32 evaluation cleanly across repeated calls.
+        windows = [(prefix, cond, [5, 6, 7, 8], [Hit(100, 2, 2, "circle"), Hit(200, 64, 64, "circle")])]
+        cache = {}
+        r1 = evaluate_against_base(model, windows, Tokens(), args.data, samples_per_window=2, seed=42, base_cache=cache)
+        self.assertIn("base", cache)
+        self.assertIn("full", r1)
+        r2 = evaluate_against_base(model, windows, Tokens(), args.data, samples_per_window=2, seed=42, base_cache=cache)
+        self.assertAlmostEqual(r1["base"]["nll"], r2["base"]["nll"], places=6)
+        self.assertAlmostEqual(r1["full"]["nll"], r2["full"]["nll"], places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

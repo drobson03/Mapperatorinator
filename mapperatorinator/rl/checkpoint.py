@@ -8,7 +8,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from mapperatorinator.conditioning.auxiliary import Features, Fusion, SOURCES, load_fusion, read_fusion_sources
 from mapperatorinator.conditioning.difficulty import DifficultyConditioner, has_diff_cond, load_diff_cond
 from mapperatorinator.model.loading import load_model_loaders, save_lora_checkpoint_metadata
-from mapperatorinator.rl.grpo import load_training_state, save_training_state, set_optimizer_lrs
+from mapperatorinator.rl.grpo import clear_grpo_graph_cache, load_training_state, save_training_state, set_optimizer_lrs
 
 ABLATION_VARIANTS = ("decoder_only", "parakeet", "muscriptor", "stems", "both", "all")
 
@@ -61,6 +61,14 @@ def variant_aux(variant):
     """Auxiliary encoders for a training ablation variant (each variant freezes the V32 encoder)."""
     return [] if variant == "decoder_only" else aux_names(variant)
 
+def _cast_frozen_to_bf16(model, device):
+    """Keep trainable adapters/fusion in FP32 while casting frozen base weights to native BF16 on CUDA."""
+    if torch.device(device).type == "cuda" and torch.cuda.is_bf16_supported():
+        for p in model.parameters():
+            if not p.requires_grad and p.is_floating_point():
+                p.data = p.data.to(torch.bfloat16)
+
+
 def load_or_init_model(
     base,
     args,
@@ -109,6 +117,7 @@ def load_or_init_model(
             check_frozen_encoder("diff_cond")
             model.diff_cond = DifficultyConditioner(base.config.hidden_size).to(device)
         model.eval()
+        _cast_frozen_to_bf16(model, device)
         state = load_training_state(resume)
         return model, names, state
 
@@ -123,6 +132,7 @@ def load_or_init_model(
     if use_diff_cond:
         model.diff_cond = DifficultyConditioner(base.config.hidden_size).to(device)
     model.eval()
+    _cast_frozen_to_bf16(model, device)
     return model, names, state
 
 def restore_optimizer(optimizer, state, *, lr, proj_lr, gate_lr):
@@ -192,6 +202,7 @@ def save_checkpoint(
 
 def unwrap_base_model(model):
     """Strip LoRA adapters, auxiliary fusion, and diff_cond so the base model can be reused cleanly."""
+    clear_grpo_graph_cache(model)
     for attr in ("audio_fusion", "diff_cond", "diff_params_predictor"):
         if hasattr(model, attr):
             delattr(model, attr)

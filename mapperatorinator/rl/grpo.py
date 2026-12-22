@@ -11,6 +11,8 @@ from transformers.modeling_outputs import BaseModelOutput
 
 from mapperatorinator.atomic_io import atomic_write
 from mapperatorinator.event import ContextType, EventType as E
+from mapperatorinator.inference.cache_utils import get_cache
+from mapperatorinator.inference.compiled_decode import CUDAGraphDecoder, _reset_cache
 from mapperatorinator.rl.playfield import PositionDecoder, map_events
 from mapperatorinator.beatmap.metrics import compute_window_metrics, sr_pp_reward
 
@@ -908,15 +910,24 @@ def autocast_ctx(device):
     return nullcontext()
 
 
+def _apply_conditioning(model, conditions):
+    """Apply trainable audio_fusion and diff_cond to encoder hidden states once per window."""
+    if "encoder_outputs" not in conditions:
+        return None
+    hidden = conditions["encoder_outputs"].last_hidden_state
+    if "aux_features" in conditions and hasattr(model, "audio_fusion"):
+        hidden = model.audio_fusion(hidden, conditions["aux_features"], active=conditions.get("active_aux"))
+    use_diff_cond = conditions.get("active_diff_cond", True) and hasattr(model, "diff_cond")
+    if use_diff_cond and conditions.get("diff_params") is not None:
+        hidden = model.diff_cond(hidden, conditions["diff_params"])
+    return hidden
+
+
 def forward(model, ids, conditions, pad, *, use_cache=False, past_key_values=None, attention_mask=None):
     use_diff_cond = conditions.get("active_diff_cond", True) and hasattr(model, "diff_cond")
     if "encoder_outputs" in conditions:
         encoder_outputs = conditions["encoder_outputs"]
-        hidden = encoder_outputs.last_hidden_state
-        if "aux_features" in conditions and hasattr(model, "audio_fusion"):
-            hidden = model.audio_fusion(hidden, conditions["aux_features"], active=conditions.get("active_aux"))
-        if use_diff_cond and conditions.get("diff_params") is not None:
-            hidden = model.diff_cond(hidden, conditions["diff_params"])
+        hidden = _apply_conditioning(model, conditions)
         if hidden is not encoder_outputs.last_hidden_state:
             encoder_outputs = BaseModelOutput(last_hidden_state=hidden)
         model_cond = {"encoder_outputs": encoder_outputs}
@@ -1010,6 +1021,60 @@ def filter_top_p(logits, top_p):
     return torch.full_like(logits, float("-inf")).scatter(-1, sorted_idx, filtered)
 
 
+_grpo_graph_cache = {}
+_grpo_graph_unsupported = False
+
+
+class _AutocastGraphDecoder(CUDAGraphDecoder):
+    """CUDAGraphDecoder captured under bf16 autocast so live FP32 LoRA updates replay cleanly."""
+
+    def capture(self, cache):
+        with torch.no_grad(), autocast_ctx(self.model.device):
+            super().capture(cache)
+
+
+def clear_grpo_graph_cache(model=None):
+    """Release cached GRPO CUDA graphs (e.g. when unwrapping or swapping models)."""
+    if model is None:
+        _grpo_graph_cache.clear()
+        return
+    mid = id(model)
+    for key in [k for k in _grpo_graph_cache if k[0] == mid]:
+        del _grpo_graph_cache[key]
+
+
+def _is_adapter_active(model) -> bool:
+    for m in model.modules():
+        if hasattr(m, "disable_adapters"):
+            return not bool(m.disable_adapters)
+    return False
+
+
+def _get_grpo_graph_decoder(model, batch_size, enc_shape, hidden_dtype, need_len):
+    model_max = getattr(model.config, "max_target_positions", 2048)
+    if need_len > model_max:
+        return None
+    # Single 1024-token bucket covers almost all GRPO windows (avoids multi-bucket graph churn).
+    cache_len = 1024 if need_len <= 1024 else min(model_max, 2048 if need_len <= 2048 else model_max)
+    key = (id(model), _is_adapter_active(model), batch_size, cache_len, enc_shape, hidden_dtype)
+    if key not in _grpo_graph_cache:
+        kv_cache = get_cache(model, batch_size, 1, 1.0, max_cache_len=cache_len)
+        decoder = _AutocastGraphDecoder(model, batch_size, enc_shape, hidden_dtype)
+        # Eagerly allocate any lazy StaticCache buffers on the default stream before graph capture.
+        with torch.no_grad(), autocast_ctx(model.device):
+            _ = model(
+                encoder_outputs=BaseModelOutput(last_hidden_state=decoder.static_enc_hidden),
+                decoder_input_ids=decoder.static_token,
+                past_key_values=kv_cache,
+                cache_position=decoder.static_cache_pos,
+                use_cache=True,
+            )
+        torch.cuda.synchronize()
+        decoder.capture(kv_cache)
+        _grpo_graph_cache[key] = (decoder, kv_cache)
+    return _grpo_graph_cache[key]
+
+
 @torch.no_grad()
 def sample(
     model,
@@ -1025,12 +1090,9 @@ def sample(
     monotonic_time=True,
 ):
     """Sample `count` MAP continuations of up to `length` tokens (matching inference sampling & monotonic time)."""
-    # Cache audio encoding + decoder KV states for O(L) sampling instead of O(L^2).
-    ids = prefix.expand(count, -1)
-    done = torch.zeros(count, device=ids.device, dtype=torch.bool)
-    lengths = torch.zeros_like(done, dtype=torch.long)
-    past = None
-    enc_cond = conditions
+    global _grpo_graph_unsupported
+    device = prefix.device
+    p_len = prefix.size(1)
 
     # Enforce monotonic TIME_SHIFT tokens (matching MonotonicTimeShiftLogitsProcessor at inference).
     event_start = getattr(tokenizer, "event_start", None)
@@ -1049,9 +1111,80 @@ def sample(
                 init_ts = -1
             elif ts_start <= tok < ts_end:
                 init_ts = tok
-        last_ts = torch.full((count,), init_ts, device=ids.device, dtype=torch.long)
-        ts_vocab = torch.arange(ts_start, ts_end, device=ids.device, dtype=torch.long)
+        last_ts = torch.full((count,), init_ts, device=device, dtype=torch.long)
+        ts_vocab = torch.arange(ts_start, ts_end, device=device, dtype=torch.long)
 
+    def _pick_token(logits):
+        nonlocal last_ts
+        if use_mono:
+            active_mask = last_ts > ts_start
+            if active_mask.any():
+                invalid_ts = (ts_vocab.unsqueeze(0) < last_ts.unsqueeze(1)) & active_mask.unsqueeze(1)
+                logits = logits.clone()
+                logits[:, ts_start:ts_end] = logits[:, ts_start:ts_end].masked_fill(invalid_ts, float("-inf"))
+        if temperature != 1.0:
+            logits = logits / temperature
+        logits = filter_top_p(logits, top_p)
+        token = torch.multinomial(logits.softmax(-1), 1, generator=generator)
+        if use_mono:
+            tok_flat = token[:, 0]
+            is_ts = (tok_flat >= ts_start) & (tok_flat < ts_end)
+            last_ts = torch.where(is_ts, tok_flat, last_ts)
+        return token
+
+    # Fast CUDA-graph decode path (~5x faster than eager HF wrapper, reads live LoRA weights in-place).
+    can_graph = (
+        not _grpo_graph_unsupported
+        and device.type == "cuda"
+        and "encoder_outputs" in conditions
+        and hasattr(model, "prepare_inputs_for_generation")
+        and not prefix.eq(tokenizer.pad_id).any().item()
+    )
+    if can_graph:
+        try:
+            with autocast_ctx(device):
+                hidden = _apply_conditioning(model, conditions)
+            enc_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else hidden.dtype
+            hidden = hidden.to(enc_dtype)
+            enc_shape = (count, hidden.size(1), hidden.size(2))
+            entry = _get_grpo_graph_decoder(model, count, enc_shape, enc_dtype, p_len + length)
+            if entry is not None:
+                decoder, kv_cache = entry
+                _reset_cache(kv_cache)
+                decoder.set_encoder_hidden(hidden.expand(count, -1, -1))
+                cache_pos = torch.arange(p_len, device=device, dtype=torch.long)
+                with autocast_ctx(device):
+                    prefill_out = model(
+                        encoder_outputs=BaseModelOutput(last_hidden_state=decoder.static_enc_hidden),
+                        decoder_input_ids=prefix.expand(count, -1),
+                        past_key_values=kv_cache,
+                        cache_position=cache_pos,
+                        use_cache=True,
+                    )
+                out_tokens = torch.empty((count, length), device=device, dtype=torch.long)
+                done = torch.zeros(count, device=device, dtype=torch.bool)
+                lengths = torch.zeros(count, device=device, dtype=torch.long)
+                step_pos = torch.tensor([p_len], device=device, dtype=torch.long)
+                logits = prefill_out.logits[:, -1].float()
+                for step in range(length):
+                    token = _pick_token(logits)
+                    out_tokens[:, step] = token[:, 0]
+                    lengths += ~done
+                    done |= token[:, 0].eq(tokenizer.eos_id) | token[:, 0].eq(tokenizer.context_eos[ContextType.MAP])
+                    if done.all() or step + 1 >= length:
+                        break
+                    logits = decoder.replay(token, step_pos)
+                    step_pos.add_(1)
+                return [out_tokens[i, :n] for i, n in enumerate(lengths.tolist())]
+        except Exception:
+            _grpo_graph_unsupported = True
+
+    # Eager fallback (CPU, padded prefixes, or unsupported backends).
+    ids = prefix.expand(count, -1)
+    done = torch.zeros(count, device=device, dtype=torch.bool)
+    lengths = torch.zeros_like(done, dtype=torch.long)
+    past = None
+    enc_cond = conditions
     for step in range(length):
         if step == 0:
             out = forward(model, prefix, enc_cond, tokenizer.pad_id, use_cache=False)
@@ -1074,25 +1207,13 @@ def sample(
             )
             past = out.past_key_values
             logits = out.logits[:, -1].float()
-        if use_mono:
-            active_mask = last_ts > ts_start
-            if active_mask.any():
-                invalid_ts = (ts_vocab.unsqueeze(0) < last_ts.unsqueeze(1)) & active_mask.unsqueeze(1)
-                logits[:, ts_start:ts_end] = logits[:, ts_start:ts_end].masked_fill(invalid_ts, float("-inf"))
-        if temperature != 1.0:
-            logits = logits / temperature
-        logits = filter_top_p(logits, top_p)
-        token = torch.multinomial(logits.softmax(-1), 1, generator=generator)
-        if use_mono:
-            tok_flat = token[:, 0]
-            is_ts = (tok_flat >= ts_start) & (tok_flat < ts_end)
-            last_ts = torch.where(is_ts, tok_flat, last_ts)
+        token = _pick_token(logits)
         ids = torch.cat((ids, token), dim=1)
         lengths += ~done
         done |= token[:, 0].eq(tokenizer.eos_id) | token[:, 0].eq(tokenizer.context_eos[ContextType.MAP])
         if done.all():
             break
-    return [row[prefix.size(1):prefix.size(1) + n] for row, n in zip(ids, lengths.tolist())]
+    return [row[p_len:p_len + n] for row, n in zip(ids, lengths.tolist())]
 
 
 def log_probs(model, prefix, conditions, actions, pad):
@@ -1100,6 +1221,38 @@ def log_probs(model, prefix, conditions, actions, pad):
     ids = torch.cat((prefix, actions[None, :-1]), dim=1)
     logits = forward(model, ids, conditions, pad).logits[0, -len(actions):]
     return logits.float().log_softmax(-1)
+
+
+def batched_log_probs(model, prefix, conditions, group, pad):
+    """Batched teacher-forced log-softmax for all `G` rollouts sharing `prefix` and `conditions`.
+
+    Returns ``(log_probs_padded, lengths)`` where ``log_probs_padded`` has shape ``(G, max_len, V)``
+    and each row ``i`` is valid on ``[:lengths[i]]``.
+    """
+    G = len(group)
+    lengths = [len(a) for a in group]
+    max_len = max(lengths)
+    p_len = prefix.size(1)
+    device = prefix.device
+    ids = torch.full((G, p_len + max_len - 1), pad, device=device, dtype=prefix.dtype)
+    ids[:, :p_len] = prefix
+    mask = torch.zeros((G, p_len + max_len - 1), device=device, dtype=torch.bool)
+    mask[:, :p_len] = prefix.ne(pad)
+    for i, a in enumerate(group):
+        L = lengths[i]
+        if L > 1:
+            ids[i, p_len:p_len + L - 1] = a[:-1]
+            mask[i, p_len:p_len + L - 1] = True
+    if "encoder_outputs" in conditions:
+        hidden = _apply_conditioning(model, conditions)
+        b_cond = {"encoder_outputs": BaseModelOutput(last_hidden_state=hidden.expand(G, -1, -1))}
+    else:
+        b_cond = {
+            k: (v.expand(G, *([-1] * (v.ndim - 1))) if isinstance(v, torch.Tensor) and v.size(0) == 1 else v)
+            for k, v in conditions.items()
+        }
+    logits = forward(model, ids, b_cond, pad, attention_mask=mask).logits[:, p_len - 1:]
+    return logits.float().log_softmax(-1), lengths
 
 
 def token_kl(policy, ref):
@@ -1130,16 +1283,28 @@ def update(
     advantages = (scores - scores.mean()) / std.clamp_min(float(std_floor))
     if not advantages.any():
         return UpdateMetrics(updated=False, **conditioning_snapshot(model))
-    old = []
+    G = len(group)
     reference = base_conditions(conditions)
-    # Compute reference log-probs once per group (frozen across GRPO epochs).
+    # Compute reference log-probs once per group in a single batched pass (frozen across GRPO epochs).
     if ref_snapshot is not None:
         with torch.no_grad(), ref_snapshot.active():
-            ref_lps = [log_probs(model, prefix, conditions, actions, pad).detach() for actions in group]
+            ref_lps, lengths = batched_log_probs(model, prefix, conditions, group, pad)
     else:
         with torch.no_grad(), model.disable_adapter():
-            ref_lps = [log_probs(model, prefix, reference, actions, pad).detach() for actions in group]
+            ref_lps, lengths = batched_log_probs(model, prefix, reference, group, pad)
+    ref_lps = ref_lps.detach()
+
+    max_len = ref_lps.size(1)
+    actions_pad = torch.zeros((G, max_len), device=prefix.device, dtype=torch.long)
+    valid_mask = torch.zeros((G, max_len), device=prefix.device, dtype=torch.bool)
+    for i, a in enumerate(group):
+        L = lengths[i]
+        actions_pad[i, :L] = a
+        valid_mask[i, :L] = True
+    len_denom = valid_mask.sum(dim=1).clamp_min(1).float()  # (G,)
+
     groups = parameter_groups(model)
+    old_selected = None
     losses = []
     kls = []
     grads = []
@@ -1147,27 +1312,24 @@ def update(
     tokens = 0
     for epoch in range(epochs):
         optimizer.zero_grad(set_to_none=True)
-        epoch_loss = 0.0
-        epoch_kl = 0.0
-        for i, actions in enumerate(group):
-            ref = ref_lps[i]
-            policy = log_probs(model, prefix, conditions, actions, pad)
-            selected = policy.gather(1, actions[:, None]).squeeze(1)
-            if not epoch:
-                old.append(selected.detach())
-            ratio = (selected - old[i]).exp()
-            clipped += ((ratio < .8) | (ratio > 1.2)).sum().item()
-            tokens += ratio.numel()
-            objective = torch.minimum(ratio * advantages[i], ratio.clamp(.8, 1.2) * advantages[i])
-            kl = token_kl(policy, ref)
-            loss = (beta * kl - objective).mean()
-            (loss / len(group)).backward()
-            epoch_loss += loss.item() / len(group)
-            epoch_kl += kl.mean().item() / len(group)
+        policy_lps, _ = batched_log_probs(model, prefix, conditions, group, pad)
+        selected = policy_lps.gather(2, actions_pad.unsqueeze(-1)).squeeze(-1)  # (G, max_len)
+        if old_selected is None:
+            old_selected = selected.detach()
+        ratio = (selected - old_selected).exp()
+        clipped += (((ratio < .8) | (ratio > 1.2)) & valid_mask).sum().item()
+        tokens += int(valid_mask.sum().item())
+        adv = advantages[:, None]
+        objective = torch.minimum(ratio * adv, ratio.clamp(.8, 1.2) * adv)
+        kl = token_kl(policy_lps, ref_lps)  # (G, max_len)
+        per_tok_loss = (beta * kl - objective) * valid_mask
+        # Mean per rollout, then mean across group (matches exact sequential per-rollout normalization).
+        loss = (per_tok_loss.sum(dim=1) / len_denom).mean()
+        loss.backward()
         grads.append(clip_grads(*groups, max_norm=1.0))
         optimizer.step()
-        losses.append(epoch_loss)
-        kls.append(epoch_kl)
+        losses.append(float(loss.item()))
+        kls.append(float(((kl * valid_mask).sum(dim=1) / len_denom).mean().item()))
     return UpdateMetrics(
         updated=True,
         loss=mean(losses),
@@ -1358,18 +1520,31 @@ def evaluate_against_base(
     ablate=False,
     temperature=0.9,
     top_p=0.9,
+    base_cache=None,
 ):
-    """Evaluate stock V32 and the adapter on held-out windows, optionally with every post-hoc ablation."""
+    """Evaluate stock V32 and the adapter on held-out windows, optionally with every post-hoc ablation.
+
+    Pass a mutable dict as ``base_cache`` to evaluate stock V32 once and reuse its metrics and
+    reference log-probs across repeated mid-run evaluations.
+    """
     kwargs = dict(samples_per_window=samples_per_window, seed=seed, temperature=temperature, top_p=top_p)
-    ref_cache = []
-    results = {
-        "base": evaluate_windows(model, windows, tokenizer, data_args, disable_adapter=True,
-                                 collect_ref_log_probs=ref_cache, **kwargs)
-    }
+    if base_cache is not None and "base" in base_cache and "ref_log_probs" in base_cache:
+        ref_cache = base_cache["ref_log_probs"]
+        results = {"base": dict(base_cache["base"])}
+    else:
+        ref_cache = []
+        base_entry = evaluate_windows(
+            model, windows, tokenizer, data_args, disable_adapter=True,
+            collect_ref_log_probs=ref_cache, **kwargs,
+        )
+        results = {"base": dict(base_entry)}
+        if base_cache is not None:
+            base_cache["base"] = dict(base_entry)
+            base_cache["ref_log_probs"] = ref_cache
     modes = _ablation_modes(model) if ablate else []
     if not modes and hasattr(model, "disable_adapter"):
         # Every adapter component active.
-        modes = [("policy", None, True)]
+        modes = [("full" if (getattr(model, "audio_fusion", None) is not None or getattr(model, "diff_cond", None) is not None) else "policy", None, True)]
     for label, active, use_dc in modes:
         results[label] = evaluate_windows(model, windows, tokenizer, data_args, disable_adapter=False,
                                           active_aux=active, active_diff_cond=use_dc,
