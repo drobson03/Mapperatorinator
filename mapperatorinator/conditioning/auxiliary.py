@@ -348,13 +348,15 @@ class Features:
                 with torch.autocast(device_type=device.type, enabled=False):
                     track, duration_ms = _extract_song_feature_track(name, device, self._shared, resolved, speed_f)
             if path:
+                track_bf16 = track.to(torch.bfloat16)
                 atomic_write(
                     path,
                     lambda temp: save_file(
-                        {"features": track, "duration_ms": torch.tensor([duration_ms], dtype=torch.float64)},
+                        {"features": track_bf16, "duration_ms": torch.tensor([duration_ms], dtype=torch.float64)},
                         temp,
                     ),
                 )
+                track = track_bf16.float()
 
         if track.ndim != 2 or not len(track) or track.size(1) != SOURCES[name][2] or not track.isfinite().all():
             raise ValueError(f"Invalid {name} song features")
