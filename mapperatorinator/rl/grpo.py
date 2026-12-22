@@ -1084,6 +1084,28 @@ def clear_grpo_graph_cache(model=None):
         del _grpo_graph_cache[key]
 
 
+def _disable_grpo_graph(error):
+    """Switch sampling to the eager path for the rest of the process, and say so."""
+    global _grpo_graph_unsupported
+    _grpo_graph_unsupported = True
+    clear_grpo_graph_cache()
+    print(
+        f"WARNING: CUDA-graph GRPO sampling failed ({type(error).__name__}: {error}); "
+        "using the much slower eager sampler for the rest of this run.",
+        flush=True,
+    )
+
+
+def _can_use_grpo_graph(model, prefix, conditions, tokenizer) -> bool:
+    return (
+        not _grpo_graph_unsupported
+        and prefix.device.type == "cuda"
+        and "encoder_outputs" in conditions
+        and hasattr(model, "prepare_inputs_for_generation")
+        and not prefix.eq(tokenizer.pad_id).any().item()
+    )
+
+
 def _is_adapter_active(model) -> bool:
     for m in model.modules():
         if hasattr(m, "disable_adapters"):
@@ -1131,7 +1153,6 @@ def sample(
     monotonic_time=True,
 ):
     """Sample `count` MAP continuations of up to `length` tokens (matching inference sampling & monotonic time)."""
-    global _grpo_graph_unsupported
     device = prefix.device
     p_len = prefix.size(1)
 
@@ -1152,7 +1173,8 @@ def sample(
                 init_ts = -1
             elif ts_start <= tok < ts_end:
                 init_ts = tok
-        last_ts = torch.full((count,), init_ts, device=device, dtype=torch.long)
+        initial_ts = torch.full((count,), init_ts, device=device, dtype=torch.long)
+        last_ts = initial_ts
         ts_vocab = torch.arange(ts_start, ts_end, device=device, dtype=torch.long)
 
     def _pick_token(logits):
@@ -1174,14 +1196,7 @@ def sample(
         return token
 
     # Fast CUDA-graph decode path (~5x faster than eager HF wrapper, reads live LoRA weights in-place).
-    can_graph = (
-        not _grpo_graph_unsupported
-        and device.type == "cuda"
-        and "encoder_outputs" in conditions
-        and hasattr(model, "prepare_inputs_for_generation")
-        and not prefix.eq(tokenizer.pad_id).any().item()
-    )
-    if can_graph:
+    if _can_use_grpo_graph(model, prefix, conditions, tokenizer):
         try:
             with autocast_ctx(device):
                 hidden = _apply_conditioning(model, conditions)
@@ -1217,8 +1232,10 @@ def sample(
                     logits = decoder.replay(token, step_pos)
                     step_pos.add_(1)
                 return [out_tokens[i, :n] for i, n in enumerate(lengths.tolist())]
-        except Exception:
-            _grpo_graph_unsupported = True
+        except Exception as error:
+            _disable_grpo_graph(error)
+            if use_mono:
+                last_ts = initial_ts  # drop the monotonic state of the abandoned attempt
 
     # Eager fallback (CPU, padded prefixes, or unsupported backends).
     ids = prefix.expand(count, -1)

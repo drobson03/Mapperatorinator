@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time as _time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
@@ -388,8 +389,10 @@ class Processor(object):
             model_kwargs=model_kwargs,
             req_special_tokens=req_special_tokens,
         )
+        # Stop each row at the end of the last requested context. Otherwise the model carries on into the
+        # following contexts (e.g. a whole map after TIMING), and those tokens are thrown away below.
         result = self._batched_inference(
-            self.model_generate,
+            partial(self.model_generate, context_type=out_context[-1]["context_type"].value),
             cond_prompts,
             uncond_prompts,
             frames,
