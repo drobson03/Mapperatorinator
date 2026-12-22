@@ -730,6 +730,97 @@ def set_cosine_lrs(optimizers, base_lrs, step, total_steps, *, min_ratio=0.1):
             group["lr"] = base_lr * scale
 
 
+@dataclass(frozen=True)
+class SoftTargetSpec:
+    """Distance-aware local label smoothing for TIME_SHIFT (+/-1 tick) and POS (4-connected grid neighbors)."""
+    time_range: tuple[int, int] | None = None
+    pos_range: tuple[int, int] | None = None
+    pos_width: int = 0
+    time_alpha: float = 0.10
+    pos_alpha: float = 0.16
+
+
+def build_soft_target_spec(tokenizer, data_args, *, time_alpha: float = 0.10, pos_alpha: float = 0.16):
+    event_start = getattr(tokenizer, "event_start", None) or {}
+    event_end = getattr(tokenizer, "event_end", None) or {}
+    time_range = (
+        (int(event_start[E.TIME_SHIFT]), int(event_end[E.TIME_SHIFT]))
+        if E.TIME_SHIFT in event_start and E.TIME_SHIFT in event_end
+        else None
+    )
+    pos_range = (
+        (int(event_start[E.POS]), int(event_end[E.POS]))
+        if E.POS in event_start and E.POS in event_end
+        else None
+    )
+    pos_width = PositionDecoder(data_args).width if pos_range is not None else 0
+    if time_range is None and pos_range is None:
+        return None
+    return SoftTargetSpec(
+        time_range=time_range,
+        pos_range=pos_range,
+        pos_width=pos_width,
+        time_alpha=time_alpha,
+        pos_alpha=pos_alpha,
+    )
+
+
+def _per_token_sft_nll(flat_logits, flat_labels, soft_targets: SoftTargetSpec | None = None):
+    """Per-token cross-entropy, optionally with local distance-aware smoothing on TIME_SHIFT and POS."""
+    if soft_targets is None or (soft_targets.time_range is None and soft_targets.pos_range is None):
+        return F.cross_entropy(flat_logits, flat_labels, ignore_index=-100, reduction="none")
+    log_p = F.log_softmax(flat_logits, dim=-1)
+    valid = flat_labels.ne(-100)
+    safe_labels = flat_labels.clamp_min(0)
+    exact_nll = -log_p.gather(1, safe_labels[:, None]).squeeze(1)
+    loss = exact_nll.clone()
+
+    if soft_targets.time_range is not None and soft_targets.time_alpha > 0.0:
+        ts_start, ts_end = soft_targets.time_range
+        is_ts = valid & (flat_labels >= ts_start) & (flat_labels < ts_end)
+        if is_ts.any():
+            idx = is_ts.nonzero(as_tuple=False).squeeze(1)
+            lbl = flat_labels[idx]
+            has_l = lbl > ts_start
+            has_r = (lbl + 1) < ts_end
+            lp_l = log_p[idx, (lbl - 1).clamp(ts_start, ts_end - 1)]
+            lp_r = log_p[idx, (lbl + 1).clamp(ts_start, ts_end - 1)]
+            nbr_sum = torch.where(has_l, lp_l, 0.0) + torch.where(has_r, lp_r, 0.0)
+            nbr_cnt = has_l.to(log_p.dtype) + has_r.to(log_p.dtype)
+            alpha = float(soft_targets.time_alpha)
+            smooth_nll = (1.0 - alpha) * exact_nll[idx] - alpha * (nbr_sum / nbr_cnt.clamp_min(1.0))
+            loss[idx] = torch.where(nbr_cnt > 0, smooth_nll, exact_nll[idx])
+
+    if soft_targets.pos_range is not None and soft_targets.pos_width > 0 and soft_targets.pos_alpha > 0.0:
+        p_start, p_end = soft_targets.pos_range
+        w = int(soft_targets.pos_width)
+        is_pos = valid & (flat_labels >= p_start) & (flat_labels < p_end)
+        if is_pos.any():
+            idx = is_pos.nonzero(as_tuple=False).squeeze(1)
+            lbl = flat_labels[idx]
+            rel = lbl - p_start
+            gx = rel % w
+            has_l = gx > 0
+            has_r = (gx + 1 < w) & ((lbl + 1) < p_end)
+            has_u = (lbl - w) >= p_start
+            has_d = (lbl + w) < p_end
+            nbr_sum = (
+                torch.where(has_l, log_p[idx, (lbl - 1).clamp(p_start, p_end - 1)], 0.0)
+                + torch.where(has_r, log_p[idx, (lbl + 1).clamp(p_start, p_end - 1)], 0.0)
+                + torch.where(has_u, log_p[idx, (lbl - w).clamp(p_start, p_end - 1)], 0.0)
+                + torch.where(has_d, log_p[idx, (lbl + w).clamp(p_start, p_end - 1)], 0.0)
+            )
+            nbr_cnt = (
+                has_l.to(log_p.dtype) + has_r.to(log_p.dtype)
+                + has_u.to(log_p.dtype) + has_d.to(log_p.dtype)
+            )
+            alpha = float(soft_targets.pos_alpha)
+            smooth_nll = (1.0 - alpha) * exact_nll[idx] - alpha * (nbr_sum / nbr_cnt.clamp_min(1.0))
+            loss[idx] = torch.where(nbr_cnt > 0, smooth_nll, exact_nll[idx])
+
+    return torch.where(valid, loss, torch.zeros_like(loss))
+
+
 def sft_step(
     model,
     optimizers,
@@ -739,6 +830,7 @@ def sft_step(
     max_grad_norm=1.0,
     rhythm_weight=1.0,
     rhythm_token_range=None,
+    soft_targets: SoftTargetSpec | None = None,
 ):
     """Run one gradient-accumulated supervised teacher-forced step.
 
@@ -774,7 +866,7 @@ def sft_step(
         flat_labels = labels.reshape(-1)
         if use_rhythm_weight:
             r_start, r_end = rhythm_token_range
-            per_tok = F.cross_entropy(flat_logits, flat_labels, ignore_index=-100, reduction="none")
+            per_tok = _per_token_sft_nll(flat_logits, flat_labels, soft_targets=soft_targets)
             valid_mask = flat_labels.ne(-100)
             weights = torch.where(
                 valid_mask & (flat_labels >= r_start) & (flat_labels < r_end),
@@ -782,6 +874,8 @@ def sft_step(
                 valid_mask.to(per_tok.dtype),
             )
             loss = (per_tok * weights).sum() / denom
+        elif soft_targets is not None:
+            loss = _per_token_sft_nll(flat_logits, flat_labels, soft_targets=soft_targets).sum() / denom
         else:
             loss = F.cross_entropy(flat_logits, flat_labels, ignore_index=-100, reduction="sum") / denom
         loss.backward()

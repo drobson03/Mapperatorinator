@@ -179,6 +179,12 @@ def add_training_args(p):
         default=1,
         help="Per-token random TIME_SHIFT jitter (+/- ticks of 10 ms) on SFT decoder inputs to prevent drift",
     )
+    p.add_argument(
+        "--sft-soft-targets",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use distance-aware local soft targets for TIME_SHIFT (+/-10 ms) and POS (4-connected grid neighbors) during SFT",
+    )
     p.add_argument("--rate", action="store_true", help="Blend manual ratings with automatic rewards")
     p.add_argument("--skip-groups", type=int, default=None, help="Usable windows to skip before training")
     p.add_argument("--save-every", type=int, default=0, help="Save checkpoint every N groups (0 = end only)")

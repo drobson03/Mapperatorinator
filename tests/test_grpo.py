@@ -686,6 +686,29 @@ class Tests(unittest.TestCase):
         self.assertEqual(osu_content_stack_metrics(clean_osu)["overlap_1r"], 0.0)
         self.assertEqual(osu_content_stack_metrics(stacked_osu)["overlap_1r"], 1.0)
 
+    def test_sft_distance_aware_soft_targets(self):
+        from mapperatorinator.rl.grpo import SoftTargetSpec, _per_token_sft_nll
+
+        # Vocab size 15: TIME_SHIFT in [2, 5), POS (2x2 grid, width=2) in [5, 9), CIRCLE=10.
+        spec = SoftTargetSpec(time_range=(2, 5), pos_range=(5, 9), pos_width=2, time_alpha=0.10, pos_alpha=0.20)
+        # Predict neighbor of target TIME_SHIFT (target=3, neighbor=4 vs far token=12) and neighbor of POS (target=5 -> (0,0), right=6, down=7 vs diagonal=8).
+        logits_near = torch.zeros(3, 15)
+        logits_far = torch.zeros(3, 15)
+        logits_near[0, 4] = 5.0  # +1 tick TIME_SHIFT neighbor
+        logits_far[0, 12] = 5.0  # unrelated token
+        logits_near[1, 6] = 5.0  # orthogonal POS neighbor (1, 0)
+        logits_far[1, 8] = 5.0   # diagonal POS cell (1, 1)
+        logits_near[2, 11] = 5.0 # non-smoothed token (target=10)
+        logits_far[2, 12] = 5.0
+        labels = torch.tensor([3, 5, 10])
+
+        nll_near = _per_token_sft_nll(logits_near, labels, soft_targets=spec)
+        nll_far = _per_token_sft_nll(logits_far, labels, soft_targets=spec)
+        self.assertLess(nll_near[0].item(), nll_far[0].item())
+        self.assertLess(nll_near[1].item(), nll_far[1].item())
+        # Non-TIME_SHIFT / non-POS token stays exact one-hot (both misses equal).
+        self.assertAlmostEqual(nll_near[2].item(), nll_far[2].item(), places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

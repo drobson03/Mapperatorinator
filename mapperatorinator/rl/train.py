@@ -23,6 +23,7 @@ from mapperatorinator.rl.grpo import (
     RefPolicySnapshot,
     build_optimizer,
     build_sft_optimizers,
+    build_soft_target_spec,
     encode_conditions,
     evaluate_against_base,
     format_eval_table,
@@ -269,6 +270,8 @@ def run_training(
             sft_rhythm_weight = float(getattr(opts, "sft_rhythm_weight", 1.0))
             sft_lookback = getattr(opts, "sft_lookback", None)
             sft_timing_jitter = int(getattr(opts, "sft_timing_jitter", 0) or 0)
+            sft_soft_targets = bool(getattr(opts, "sft_soft_targets", True))
+            soft_target_spec = build_soft_target_spec(tokenizer, args.data) if sft_soft_targets else None
             rhythm_token_range = None
             if sft_rhythm_weight != 1.0 and EventType.TIME_SHIFT in getattr(tokenizer, "event_start", {}):
                 rhythm_token_range = (
@@ -287,7 +290,7 @@ def run_training(
                 f"Starting SFT warm-up: steps={opts.sft_steps}, accum={opts.sft_accum}, "
                 f"target={opts.sft_target}, optim={opts.sft_optim}, map_only={sft_map_only}, "
                 f"lookback={sft_args.data.lookback}, timing_jitter={sft_args.data.timing_random_offset}, "
-                f"rhythm_weight={sft_rhythm_weight}",
+                f"rhythm_weight={sft_rhythm_weight}, soft_targets={soft_target_spec is not None}",
                 flush=True,
             )
             lora_params_to_restore = []
@@ -318,6 +321,7 @@ def run_training(
                         tokenizer.pad_id,
                         rhythm_weight=sft_rhythm_weight,
                         rhythm_token_range=rhythm_token_range,
+                        soft_targets=soft_target_spec,
                     )
                     examples.clear()
                     sft_completed += 1
