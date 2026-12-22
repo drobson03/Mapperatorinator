@@ -13,5 +13,5 @@ max_batch_size: 32       # Maximum batch size for inference
 snap_near_perfect_overlaps: false
 # Fast inference: confirmed working on this model
 fast_decoder_loop: true
-super_timing_fast_loop: true
+super_timing_fast_loop: false  # Batch all timing iterations together; true decodes them one by one (slower, less VRAM)
 precision: 'bf16'
