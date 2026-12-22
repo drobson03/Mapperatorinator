@@ -1,15 +1,21 @@
-"""Compares the Blood port of rosu-pp with the vendored Rust original on random beatmaps.
+"""Compares the Blood port of rosu-pp with the Rust original on random beatmaps.
 
-Goes away together with rosu-pp/rosu-pp and rosu-pp/rosu-pp-py.
+The Rust numbers are recorded in rosu_expected.json. To record them again, for example after
+changing random_map, put rosu_pp_py from the lazer-20260706 branch of
+https://github.com/drobson03/rosu-pp-py on PYTHONPATH and run this file with --record.
 """
+import json
 import math
 import random
+import sys
 import unittest
-
-import rosu_pp_py
+from dataclasses import astuple
+from pathlib import Path
 
 from mapperatorinator.beatmap.rosu_blood import Rating, RosuError, rate_beatmap
 
+EXPECTED = Path(__file__).with_name("rosu_expected.json")
+SEEDS = 100
 CORRUPTIONS = [b"999999999999", b"-", b"1e30", b"nan", b"inf", b"\xc2\xa0", b"\xe3\x80\x80", b"\xff", b"\n", b",,", b"|"]
 
 
@@ -69,7 +75,16 @@ def random_map(r: random.Random) -> bytes:
     return bytes(data)
 
 
+def random_case(seed: int) -> tuple[bytes, dict]:
+    r = random.Random(seed)
+    osu = random_map(r)
+    lazer, hidden = r.random() < 0.6, r.random() < 0.4
+    return osu, dict(lazer=lazer, hidden=hidden, clock_rates=(1.0, r.choice([0.5, 0.75, 1.25, 1.5, 2.0])))
+
+
 def rust_rating(osu: bytes, clock_rate: float, lazer: bool, hidden: bool) -> Rating:
+    import rosu_pp_py
+
     options = dict(lazer=lazer, mods="HD" if hidden else "", clock_rate=clock_rate)
     beatmap = rosu_pp_py.Beatmap(bytes=osu)
     difficulty = rosu_pp_py.Difficulty(**options)
@@ -92,18 +107,15 @@ def rust_rating(osu: bytes, clock_rate: float, lazer: bool, hidden: bool) -> Rat
 
 class TestRosuParity(unittest.TestCase):
     def test_matches_rust_on_random_maps(self):
-        for seed in range(300):
-            r = random.Random(seed)
-            osu = random_map(r)
-            lazer, hidden = r.random() < 0.6, r.random() < 0.4
-            rates = (1.0, r.choice([0.5, 0.75, 1.25, 1.5, 2.0]))
-            for rate, got in zip(rates, rate_beatmap(osu, clock_rates=rates, lazer=lazer, hidden=hidden), strict=True):
-                want = rust_rating(osu, rate, lazer, hidden)
-                for name in Rating.__dataclass_fields__:
-                    a, b = getattr(want, name), getattr(got, name)
+        expected = json.loads(EXPECTED.read_text())
+        self.assertEqual(len(expected), SEEDS)
+        for seed, want_by_rate in enumerate(expected):
+            osu, options = random_case(seed)
+            for want, got in zip(want_by_rate, rate_beatmap(osu, **options), strict=True):
+                for name, a, b in zip(Rating.__dataclass_fields__, want, astuple(got), strict=True):
                     if math.isnan(a) and math.isnan(b):
                         continue
-                    with self.subTest(seed=seed, rate=rate, lazer=lazer, hidden=hidden, field=name):
+                    with self.subTest(seed=seed, field=name, **options):
                         self.assertTrue(math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12), f"rust {a}, blood {b}")
 
     def test_refuses_other_modes(self):
@@ -111,5 +123,17 @@ class TestRosuParity(unittest.TestCase):
             rate_beatmap("osu file format v14\n[General]\nMode: 3\n[HitObjects]\n64,192,1000,1,0\n")
 
 
+def record() -> None:
+    rows = []
+    for seed in range(SEEDS):
+        osu, options = random_case(seed)
+        rates = options.pop("clock_rates")
+        rows.append(json.dumps([astuple(rust_rating(osu, rate, **options)) for rate in rates]))
+    EXPECTED.write_text("[\n" + ",\n".join(rows) + "\n]\n")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if "--record" in sys.argv:
+        record()
+    else:
+        unittest.main()

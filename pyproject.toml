@@ -15,7 +15,6 @@ dependencies = [
   "pyarrow==22.0.0",
   "einops==0.8.1",
   "peft==0.18.1",
-  "rosu-pp-py==4.0.2",
   "datasets==4.8.3",
   "torchcodec==0.10.0",
   "huggingface-hub==0.36.2",

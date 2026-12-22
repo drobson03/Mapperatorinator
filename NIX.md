@@ -50,8 +50,11 @@ export ROSU_BLOOD_LIB="$PWD/rosu-pp/rosu-pp-blood/librosu_blood.so"
 python -m unittest discover -s tests -p "test_rosu*.py"
 ```
 
-The Rust original in `rosu-pp/rosu-pp` and `rosu-pp/rosu-pp-py` is only used by
-`tests/test_rosu_parity.py`, which checks that both give the same numbers.
+The Rust original is in the `lazer-20260706` branches of
+[rosu-pp](https://github.com/drobson03/rosu-pp/tree/lazer-20260706) and
+[rosu-pp-py](https://github.com/drobson03/rosu-pp-py/tree/lazer-20260706).
+`tests/test_rosu_parity.py` compares the port with numbers recorded from it, and
+says how to record them again.
 
 ## Training from osu!lazer
 
