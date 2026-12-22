@@ -1,0 +1,5 @@
+Package {
+    name: "rosu"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["rosu_blood_calculate", "rosu_blood_fields"] }
+}

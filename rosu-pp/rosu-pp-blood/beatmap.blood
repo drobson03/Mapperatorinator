@@ -1,0 +1,587 @@
+/// The part of the `.osu` format that osu!standard difficulty depends on.
+///
+/// Like osu!, a line that does not parse is skipped and never fails the whole file.
+namespace rosu
+
+const MAX_VALUE: f64 = 2147483647.0
+const MAX_COORDINATE: f64 = 131072.0
+const DEFAULT_BEAT_LEN: f64 = 1000.0
+
+struct BadLine {}
+
+@derive(Copy, Eq)
+pub enum PathKind { Inherit, Catmull, Bezier, Linear, Perfect }
+
+/// A slider anchor, relative to the slider head. `Inherit` continues the current segment.
+@derive(Copy)
+pub struct Anchor {
+    pub pos: Pos
+    pub kind: PathKind
+}
+
+@derive(Copy, Eq)
+pub enum HitKind { Circle, Slider, Spinner }
+
+@derive(Copy)
+pub struct HitObject {
+    pub pos: Pos
+    pub start_time: f64
+    pub kind: HitKind
+    /// Spinners only.
+    pub duration: f64
+    /// Sliders only: index into `Beatmap.sliders`.
+    pub slider: u64
+}
+
+@derive(Copy)
+pub struct Slider {
+    pub anchors_lo: u64
+    pub anchors_hi: u64
+    pub span_count: u64
+    pub has_length: bool
+    pub length: f64
+}
+
+@derive(Copy)
+pub struct TimingPoint {
+    pub time: f64
+    pub beat_len: f64
+}
+
+@derive(Copy)
+pub struct DifficultyPoint {
+    pub time: f64
+    pub slider_velocity: f64
+    pub generate_ticks: bool
+}
+
+pub struct Beatmap {
+    pub version: i32 = 14
+    pub mode: u8 = 0
+    pub stack_leniency: f32 = 0.7
+    pub cs: f32 = 5.0
+    pub od: f32 = 5.0
+    pub ar: f32 = 5.0
+    pub slider_multiplier: f64 = 1.4
+    pub slider_tick_rate: f64 = 1.0
+    pub timing_points: Vec<TimingPoint>
+    pub difficulty_points: Vec<DifficultyPoint>
+    pub hit_objects: Vec<HitObject>
+    pub sliders: Vec<Slider>
+    pub anchors: Vec<Anchor>
+}
+
+/// What the decoder carries from line to line besides the map itself.
+struct DecodeState {
+    has_ar: bool = false
+    pending_time: f64 = 0.0
+    pending_timing: Option<TimingPoint> = .None
+    pending_difficulty: Option<DifficultyPoint> = .None
+    /// Anchors of the slider being read. As in rosu-pp, a slider that fails halfway leaves
+    /// the segments it already finished here, and they end up in the next slider.
+    anchors: Vec<Anchor>
+    vertices: Vec<Anchor>
+    splits: Vec<Span>
+}
+
+@derive(Copy, Eq)
+enum Section { None, General, Difficulty, TimingPoints, HitObjects, Other }
+
+/// A byte range of the text being decoded.
+@derive(Copy)
+struct Span {
+    lo: u64
+    hi: u64
+}
+
+/// Walks the separated fields of a span, empty ones included.
+@derive(Copy)
+struct Fields {
+    at: u64
+    hi: u64
+    done: bool = false
+}
+
+fn Span.fields(s: Span) -> Fields { Fields { at: s.lo, hi: s.hi } }
+fn Span.is_empty(s: Span) -> bool { s.lo == s.hi }
+
+fn Fields.next(mut f: Fields, text: [u8], sep: u8) -> Option<Span> {
+    if f.done { return .None }
+    let end = std.bytes.find_byte(text, f.at, f.hi, sep)
+    let field = Span { lo: f.at, hi: end }
+    if end == f.hi { f.done = true } else { f.at = end + 1 }
+    .Some(field)
+}
+
+/// The next field, or `BadLine` when the line has no more.
+fn Fields.need(mut f: Fields, text: [u8], sep: u8) -> Span fails { BadLine } {
+    match f.next(text, sep) {
+        .Some(s) => s
+        .None => fail BadLine {}
+    }
+}
+
+/// The length of the whitespace character at `at`, or 0. Rust's `str::trim` strips all of
+/// Unicode's whitespace, and editors do leave the wide and no-break spaces in `.osu` files.
+priv fn space_len(text: [u8], at: u64, hi: u64) -> u64 {
+    let c = text[at]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c == 0xC2 && at + 1 < hi && (text[at + 1] == 0x85 || text[at + 1] == 0xA0) { return 2 }
+    if c < 0xE1 || c > 0xE3 || at + 2 >= hi { return 0 }
+    let d = text[at + 1]
+    let e = text[at + 2]
+    let wide = (c == 0xE1 && d == 0x9A && e == 0x80)
+        || (c == 0xE2 && d == 0x80 && ((e >= 0x80 && e <= 0x8A) || e == 0xA8 || e == 0xA9 || e == 0xAF))
+        || (c == 0xE2 && d == 0x81 && e == 0x9F)
+        || (c == 0xE3 && d == 0x80 && e == 0x80)
+    if wide { 3 } else { 0 }
+}
+
+priv fn trim_end(text: [u8], s: Span) -> Span {
+    let hi = s.hi
+    while hi > s.lo {
+        // Step back over continuation bytes to the start of the last character.
+        let at = hi - 1
+        while at > s.lo && hi - at < 3 && text[at] >= 0x80 && text[at] < 0xC0 { at -= 1 }
+        let len = space_len(text, at, hi)
+        if len == 0 || at + len != hi { break }
+        hi = at
+    }
+    Span { lo: s.lo, hi }
+}
+
+priv fn trim(text: [u8], s: Span) -> Span {
+    let r = trim_end(text, s)
+    let lo = r.lo
+    while lo < r.hi {
+        let len = space_len(text, lo, r.hi)
+        if len == 0 { break }
+        lo += len
+    }
+    Span { lo, hi: r.hi }
+}
+
+priv fn trim_comment(text: [u8], s: Span) -> Span {
+    let at = std.bytes.find(text, s.lo, s.hi, b"//")
+    trim_end(text, Span { lo: s.lo, hi: at })
+}
+
+/// A finite-range number: over the limit or NaN is an error, as in osu!'s own parser.
+priv fn number(text: [u8], s: Span, limit: f64) -> f64 fails { BadLine } {
+    let t = trim(text, s)
+    let n = try { std.num.parse_f64_bytes(text[t.lo..t.hi])? } catch { std.Malformed { .. } => fail BadLine {} }
+    if n < -limit || n > limit || std.f64.is_nan(n) { fail BadLine {} }
+    n
+}
+
+priv fn number32(text: [u8], s: Span, limit: f32) -> f32 fails { BadLine } {
+    let t = trim(text, s)
+    let n = try { std.num.parse_f32_bytes(text[t.lo..t.hi])? } catch { std.Malformed { .. } => fail BadLine {} }
+    if n < -limit || n > limit || n != n { fail BadLine {} }
+    n
+}
+
+/// An i32 with no surrounding space, the way Rust's `str::parse` reads one.
+priv fn raw_int(text: [u8], s: Span) -> i32 fails { BadLine } {
+    let n = try { std.num.parse_i64_bytes(text[s.lo..s.hi])? } catch {
+        std.Malformed { .. } => fail BadLine {}
+        std.Overflow { .. } => fail BadLine {}
+    }
+    if n < -2147483648 || n > 2147483647 { fail BadLine {} }
+    n.to_i32()
+}
+
+priv fn int(text: [u8], s: Span) -> i32 fails { BadLine } {
+    let n = raw_int(text, trim(text, s))?
+    if n == -2147483648 { fail BadLine {} }
+    n
+}
+
+priv fn section_of(text: [u8], line: Span) -> Section {
+    if line.hi - line.lo < 2 || text[line.lo] != '[' || text[line.hi - 1] != ']' { return .None }
+    let name = text[line.lo + 1..line.hi - 1]
+    if name.eq(b"General") { return .General }
+    if name.eq(b"Difficulty") { return .Difficulty }
+    if name.eq(b"TimingPoints") { return .TimingPoints }
+    if name.eq(b"HitObjects") { return .HitObjects }
+    if name.eq(b"Editor") || name.eq(b"Metadata") || name.eq(b"Events") || name.eq(b"Colours")
+        || name.eq(b"Variables") || name.eq(b"CatchTheBeat") || name.eq(b"Mania") {
+        return .Other
+    }
+    .None
+}
+
+pub fn decode(raw: [u8]) -> Beatmap {
+    let n = raw.len()
+    if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        decode_text(raw[3..n])
+    } else if n >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        decode_text(from_utf16(raw[2..n], 0).view_of())
+    } else if n >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        decode_text(from_utf16(raw[2..n], 1).view_of())
+    } else {
+        decode_text(raw)
+    }
+}
+
+/// Everything the decoder looks at is ASCII, so other whitespace becomes a space and any
+/// other unit becomes `?`.
+/// `low` is the offset of the low byte within a unit.
+priv fn from_utf16(raw: [u8], low: u64) -> Vec<u8> {
+    let units = raw.len() / 2
+    let out = Vec.with_capacity<u8>(units)
+    for i in 0..units {
+        let lo = raw[2 * i + low]
+        let hi = raw[2 * i + 1 - low]
+        let space = (hi == 0 && (lo == 0x85 || lo == 0xA0)) || (hi == 0x16 && lo == 0x80) || (hi == 0x30 && lo == 0)
+            || (hi == 0x20 && (lo <= 0x0A || lo == 0x28 || lo == 0x29 || lo == 0x2F || lo == 0x5F))
+        out.push(if hi == 0 && lo < 128 { lo } else if space { ' ' } else { '?' })
+    }
+    out
+}
+
+priv fn decode_text(text: [u8]) -> Beatmap {
+    let map = Beatmap { timing_points: [], difficulty_points: [], hit_objects: [], sliders: [], anchors: [] }
+    let st = DecodeState { anchors: [], vertices: [], splits: [] }
+    let n = text.len()
+    let at: u64 = 0
+    let seen_version = false
+    let section = Section.None
+    while at < n {
+        let end = std.bytes.find_byte(text, at, n, '\n')
+        let line = trim_end(text, Span { lo: at, hi: end })
+        at = end + 1
+        if line.is_empty() { continue }
+        if !seen_version {
+            seen_version = true
+            if read_version(text, line) is .Some(v) {
+                map.version = v
+                continue
+            }
+        }
+        if section != .None {
+            let body = trim(text, line)
+            if text[body.lo..body.hi].starts_with(b"//") { continue }
+        }
+        let next = section_of(text, line)
+        if next != .None {
+            section = next
+            continue
+        }
+        let rest = trim_comment(text, line)
+        // A malformed line is dropped, and whatever it already set stays set.
+        try {
+            match section {
+                .General => read_general(text, rest, mut map)?
+                .Difficulty => read_difficulty(text, rest, mut map, mut st)?
+                .TimingPoints => read_timing_point(text, rest, mut map, mut st)?
+                .HitObjects => read_hit_object(text, rest, mut map, mut st)?
+                .None | .Other => ()
+            }
+        } catch { BadLine {} => () }
+    }
+    flush_pending(mut map, mut st)
+
+    map.cs = std.f32.clamp(map.cs, 0.0, 10.0)
+    map.od = std.f32.clamp(map.od, 0.0, 10.0)
+    map.ar = std.f32.clamp(map.ar, 0.0, 10.0)
+    map.slider_multiplier = fclamp(map.slider_multiplier, 0.4, 3.6)
+    map.slider_tick_rate = fclamp(map.slider_tick_rate, 0.5, 8.0)
+    map.hit_objects.sort_by { a, b => order_key(a.start_time).cmp(order_key(b.start_time)) }
+    map
+}
+
+/// The number after `osu file format v`. `None` means the line is something else, in which
+/// case it may already be a section header.
+priv fn read_version(text: [u8], line: Span) -> Option<i32> {
+    if !text[line.lo..line.hi].starts_with(b"osu file format v") { return .None }
+    let lo = line.hi
+    while text[lo - 1] != 'v' { lo -= 1 }
+    try { Option.Some(int(text, Span { lo, hi: line.hi })?) } catch { BadLine {} => .None }
+}
+
+/// Splits `key: value` and trims both. Without a colon the value is empty.
+priv fn key_value(text: [u8], line: Span) -> (Span, Span) {
+    let colon = std.bytes.find_byte(text, line.lo, line.hi, ':')
+    let value = if colon == line.hi { line.hi } else { colon + 1 }
+    (trim(text, Span { lo: line.lo, hi: colon }), trim(text, Span { lo: value, hi: line.hi }))
+}
+
+priv fn read_general(text: [u8], line: Span, mut map: Beatmap) fails { BadLine } {
+    let kv = key_value(text, line)
+    let key = text[kv.0.lo..kv.0.hi]
+    if key.eq(b"StackLeniency") {
+        map.stack_leniency = number32(text, kv.1, 2147483647.0)?
+    } else if key.eq(b"Mode") {
+        if kv.1.hi - kv.1.lo != 1 { fail BadLine {} }
+        let c = text[kv.1.lo]
+        if c < '0' || c > '3' { fail BadLine {} }
+        map.mode = c - '0'
+    }
+}
+
+priv fn read_difficulty(text: [u8], line: Span, mut map: Beatmap, mut st: DecodeState) fails { BadLine } {
+    let kv = key_value(text, line)
+    let key = text[kv.0.lo..kv.0.hi]
+    if key.eq(b"CircleSize") {
+        map.cs = number32(text, kv.1, 2147483647.0)?
+    } else if key.eq(b"OverallDifficulty") {
+        map.od = number32(text, kv.1, 2147483647.0)?
+        // Old maps have no approach rate and use OD for both.
+        if !st.has_ar { map.ar = map.od }
+    } else if key.eq(b"ApproachRate") {
+        map.ar = number32(text, kv.1, 2147483647.0)?
+        st.has_ar = true
+    } else if key.eq(b"SliderMultiplier") {
+        map.slider_multiplier = number(text, kv.1, MAX_VALUE)?
+    } else if key.eq(b"SliderTickRate") {
+        map.slider_tick_rate = number(text, kv.1, MAX_VALUE)?
+    }
+}
+
+priv fn read_timing_point(text: [u8], line: Span, mut map: Beatmap, mut st: DecodeState) fails { BadLine } {
+    let f = line.fields()
+    let time_field = f.need(text, ',')?
+    let beat_field = trim(text, f.need(text, ',')?)
+    let time = number(text, time_field, MAX_VALUE)?
+    // NaN is allowed here: on an inherited point it turns slider ticks off.
+    let beat_len = try { std.num.parse_f64_bytes(text[beat_field.lo..beat_field.hi])? } catch {
+        std.Malformed { .. } => fail BadLine {}
+    }
+    if beat_len < -MAX_VALUE || beat_len > MAX_VALUE { fail BadLine {} }
+    let velocity = if beat_len < 0.0 { 100.0 / -beat_len } else { 1.0 }
+
+    if f.next(text, ',') is .Some(numerator) {
+        if int(text, numerator)? < 1 { fail BadLine {} }
+    }
+    for _ in 0..3 { let _ = f.next(text, ',') }
+    let timing_change = match f.next(text, ',') {
+        .Some(s) => !s.is_empty() && text[s.lo] == '1'
+        .None => true
+    }
+    if f.next(text, ',') is .Some(effects) { let _ = raw_int(text, effects)? }
+
+    let is_nan = std.f64.is_nan(beat_len)
+    if timing_change && is_nan { fail BadLine {} }
+
+    // Points at the same time are merged before they are added: an uninherited one keeps
+    // what is already pending, an inherited one replaces it.
+    if (time - st.pending_time).abs() >= EPS { flush_pending(mut map, mut st) }
+    if timing_change && st.pending_timing is .None {
+        st.pending_timing = .Some(TimingPoint { time, beat_len: fclamp(beat_len, 6.0, 60000.0) })
+    }
+    if !timing_change || st.pending_difficulty is .None {
+        st.pending_difficulty = .Some(DifficultyPoint {
+            time
+            slider_velocity: fclamp(velocity, 0.1, 10.0)
+            generate_ticks: !is_nan
+        })
+    }
+    st.pending_time = time
+}
+
+priv fn flush_pending(mut map: Beatmap, mut st: DecodeState) {
+    if st.pending_timing is .Some(p) {
+        let key = order_key(p.time)
+        let i = map.timing_points.view_of().partition_point { q => order_key(q.time) < key }
+        if i < map.timing_points.len() && order_key(map.timing_points[i].time) == key {
+            map.timing_points[i] = p
+        } else {
+            insert_at(mut map.timing_points, i, move p)
+        }
+        st.pending_timing = .None
+    }
+    if st.pending_difficulty is .Some(p) {
+        let active = difficulty_point_at(map.difficulty_points, p.time)
+        if p.generate_ticks != active.generate_ticks || !near(p.slider_velocity, active.slider_velocity) {
+            let key = order_key(p.time)
+            let i = map.difficulty_points.view_of().partition_point { q => order_key(q.time) < key }
+            if i < map.difficulty_points.len() && order_key(map.difficulty_points[i].time) == key {
+                map.difficulty_points[i] = p
+            } else {
+                insert_at(mut map.difficulty_points, i, move p)
+            }
+        }
+        st.pending_difficulty = .None
+    }
+}
+
+/// `Vec.insert` for an index already known to be in range.
+priv fn insert_at<T: Copy>(mut v: Vec<T>, i: u64, move x: T) {
+    v.push(move x)
+    let j = v.len() - 1
+    while j > i {
+        v.swap(j, j - 1)
+        j -= 1
+    }
+}
+
+/// The beat length in force at `time`; before the first point, that of the first point.
+priv fn beat_len_at(points: Vec<TimingPoint>, time: f64) -> f64 {
+    if points.len() == 0 { return DEFAULT_BEAT_LEN }
+    let key = order_key(time)
+    let i = points.view_of().partition_point { p => order_key(p.time) <= key }
+    points[if i == 0 { 0 } else { i - 1 }].beat_len
+}
+
+priv fn difficulty_point_at(points: Vec<DifficultyPoint>, time: f64) -> DifficultyPoint {
+    let key = order_key(time)
+    let i = points.view_of().partition_point { p => order_key(p.time) <= key }
+    if i == 0 { DifficultyPoint { time: 0.0, slider_velocity: 1.0, generate_ticks: true } } else { points[i - 1] }
+}
+
+/// Checks the `bank:bank:custom:volume:file` field. Its values do not matter here, but a
+/// bad one drops the line.
+priv fn check_samples(text: [u8], field: Option<Span>) fails { BadLine } {
+    let .Some(s) = field else { return }
+    if s.is_empty() { return }
+    let f = s.fields()
+    for _ in 0..4 {
+        if f.next(text, ':') is .Some(part) { let _ = int(text, part)? }
+    }
+}
+
+priv fn read_hit_object(text: [u8], line: Span, mut map: Beatmap, mut st: DecodeState) fails { BadLine } {
+    let f = line.fields()
+    let x_field = f.need(text, ',')?
+    let y_field = f.need(text, ',')?
+    let time_field = f.need(text, ',')?
+    let kind_field = f.need(text, ',')?
+    let sound_field = f.need(text, ',')?
+    let pos = Pos {
+        x: number32(text, x_field, 131072.0)?.to_i32().to_f32()
+        y: number32(text, y_field, 131072.0)?.to_i32().to_f32()
+    }
+    let start_time = number(text, time_field, MAX_VALUE)?
+    let flags = raw_int(text, kind_field)?
+    let _ = raw_int(text, sound_field)?
+
+    let object = HitObject { pos, start_time, kind: .Circle, duration: 0.0, slider: 0 }
+    if flags & 1 != 0 {
+        check_samples(text, f.next(text, ','))?
+    } else if flags & 2 != 0 {
+        let points_field = f.need(text, ',')?
+        let slides = int(text, f.need(text, ',')?)?
+        if slides > 9000 { fail BadLine {} }
+        let length: f64 = 0.0
+        if f.next(text, ',') is .Some(s) { length = fmax(number(text, s, MAX_COORDINATE)?, 0.0) }
+        for _ in 0..2 { let _ = f.next(text, ',') }
+        check_samples(text, f.next(text, ','))?
+        read_path(text, points_field, pos, mut st)?
+
+        let lo = map.anchors.len()
+        map.anchors.append_copy(st.anchors)
+        st.anchors.clear()
+        object.kind = .Slider
+        object.slider = map.sliders.len()
+        map.sliders.push(Slider {
+            anchors_lo: lo
+            anchors_hi: map.anchors.len()
+            span_count: if slides > 1 { slides.to_u64() } else { 1 }
+            has_length: length >= EPS
+            length
+        })
+    } else if flags & 8 != 0 {
+        let end_time = number(text, f.need(text, ',')?, MAX_VALUE)?
+        check_samples(text, f.next(text, ','))?
+        object.kind = .Spinner
+        object.duration = fmax(end_time - start_time, 0.0)
+    } else if flags & 128 != 0 {
+        // A mania hold note; osu!standard treats it as a spinner.
+        object.kind = .Spinner
+        if f.next(text, ',') is .Some(s) {
+            if !s.is_empty() {
+                let colon = std.bytes.find_byte(text, s.lo, s.hi, ':')
+                if colon == s.hi { fail BadLine {} }
+                check_samples(text, .Some(Span { lo: colon + 1, hi: s.hi }))?
+                let end_time = number(text, Span { lo: s.lo, hi: colon }, MAX_VALUE)?
+                object.duration = fmax(end_time, start_time) - start_time
+            }
+        }
+    } else {
+        fail BadLine {}
+    }
+    map.hit_objects.push(object)
+}
+
+priv fn read_anchor(text: [u8], s: Span, head: Pos) -> Anchor fails { BadLine } {
+    let f = s.fields()
+    let x_field = f.need(text, ':')?
+    let y_field = f.need(text, ':')?
+    let p = Pos {
+        x: number(text, x_field, MAX_COORDINATE)?.to_i32().to_f32()
+        y: number(text, y_field, MAX_COORDINATE)?.to_i32().to_f32()
+    }
+    Anchor { pos: p.sub(head), kind: .Inherit }
+}
+
+/// Reads `B|x:y|x:y|L|x:y...`: runs of anchors, each run led by its curve type.
+priv fn read_path(text: [u8], field: Span, head: Pos, mut st: DecodeState) fails { BadLine } {
+    st.splits.clear()
+    let f = field.fields()
+    while f.next(text, '|') is .Some(s) { st.splits.push(s) }
+
+    let n = st.splits.len()
+    let start: u64 = 0
+    for i in 1..n {
+        let s = st.splits[i]
+        if s.is_empty() { fail BadLine {} }
+        let c = text[s.lo]
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { continue }
+        let next: Option<Span> = if i + 1 < n { .Some(st.splits[i + 1]) } else { .None }
+        read_run(text, start, i, next, head, mut st)?
+        start = i
+    }
+    read_run(text, start, n, .None, head, mut st)?
+}
+
+/// One run, `splits[lo..hi]`. `next` is the first anchor of the following run, which also
+/// ends this one; it takes part in choosing the curve type but is not stored twice.
+priv fn read_run(text: [u8], lo: u64, hi: u64, next: Option<Span>, head: Pos, mut st: DecodeState) fails { BadLine } {
+    let type_field = st.splits[lo]
+    let kind = if type_field.is_empty() { PathKind.Catmull } else {
+        match text[type_field.lo] {
+            'B' => PathKind.Bezier
+            'L' => PathKind.Linear
+            'P' => PathKind.Perfect
+            _ => PathKind.Catmull
+        }
+    }
+    st.vertices.clear()
+    if lo == 0 { st.vertices.push(Anchor { pos: Pos.zero(), kind: .Inherit }) }
+    for i in lo + 1..hi { st.vertices.push(read_anchor(text, st.splits[i], head)?) }
+    let shared: u64 = 0
+    if next is .Some(s) {
+        st.vertices.push(read_anchor(text, s, head)?)
+        shared = 1
+    }
+    if st.vertices.len() == 0 { fail BadLine {} }
+
+    if kind == .Perfect {
+        if st.vertices.len() != 3 {
+            kind = .Bezier
+        } else {
+            let a = st.vertices[0].pos
+            let b = st.vertices[1].pos
+            let c = st.vertices[2].pos
+            let area = ((b.y - a.y) * (c.x - a.x)) - ((b.x - a.x) * (c.y - a.y))
+            if area.abs() <= std.f32.EPSILON { kind = .Linear }
+        }
+    }
+    st.vertices[0].kind = kind
+
+    // Two equal anchors in a row start a new segment of the same type.
+    let end = st.vertices.len() - shared
+    let start: u64 = 0
+    let i: u64 = 1
+    while i < end {
+        let repeated = st.vertices[i].pos.same(st.vertices[i - 1].pos)
+        if repeated && !(kind == .Catmull && i > 1) && i != end - 1 {
+            st.vertices[i - 1].kind = kind
+            for j in start..i { st.anchors.push(st.vertices[j]) }
+            start = i + 1
+        }
+        i += 1
+    }
+    for j in start..i { st.anchors.push(st.vertices[j]) }
+}

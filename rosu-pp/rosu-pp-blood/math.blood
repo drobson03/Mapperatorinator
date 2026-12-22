@@ -1,0 +1,120 @@
+/// Shared float helpers. Each one keeps the operation order of its Rust (and C#) original.
+namespace rosu
+
+const EPS: f64 = std.f64.EPSILON
+
+@derive(Copy)
+pub struct Pos {
+    pub x: f32
+    pub y: f32
+}
+
+fn Pos.zero() -> Pos { Pos { x: 0.0, y: 0.0 } }
+fn Pos.add(a: Pos, b: Pos) -> Pos { Pos { x: a.x + b.x, y: a.y + b.y } }
+fn Pos.sub(a: Pos, b: Pos) -> Pos { Pos { x: a.x - b.x, y: a.y - b.y } }
+fn Pos.scale(a: Pos, k: f32) -> Pos { Pos { x: a.x * k, y: a.y * k } }
+fn Pos.same(a: Pos, b: Pos) -> bool { a.x == b.x && a.y == b.y }
+fn Pos.dot(a: Pos, b: Pos) -> f32 { (a.x * b.x) + (a.y * b.y) }
+fn Pos.length_squared(a: Pos) -> f32 { a.dot(a) }
+fn Pos.length(a: Pos) -> f32 { (a.x * a.x + a.y * a.y).to_f64().sqrt().to_f32() }
+fn Pos.distance(a: Pos, b: Pos) -> f32 { a.sub(b).length() }
+
+priv fn fmax(a: f64, b: f64) -> f64 { std.f64.max(a, b) }
+priv fn fmin(a: f64, b: f64) -> f64 { std.f64.min(a, b) }
+
+/// Like Rust's `clamp`: a NaN stays NaN.
+priv fn fclamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= EPS }
+
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 { (a * (1.0 - t)) + (b * t) }
+
+priv fn square(x: f64) -> f64 { x * x }
+priv fn cube(x: f64) -> f64 { x * x * x }
+
+/// A key whose unsigned order is IEEE `totalOrder`, so -0.0 sorts before 0.0.
+priv fn order_key(x: f64) -> u64 {
+    let bits = x.to_bits()
+    if bits >= 0x8000_0000_0000_0000 {
+        bits ^ 0xFFFF_FFFF_FFFF_FFFF
+    } else {
+        bits | 0x8000_0000_0000_0000
+    }
+}
+
+priv fn logistic(x: f64, midpoint: f64, multiplier: f64, max_value: f64) -> f64 {
+    max_value / (1.0 + std.f64.exp(multiplier * (midpoint - x)))
+}
+
+/// `x^y` for a positive `y`. Many of the values raised to a power here are exactly 0 or 1.
+priv fn power(x: f64, y: f64) -> f64 { if x == 0.0 || x == 1.0 { x.abs() } else { std.f64.pow(x, y) } }
+
+priv fn norm2(p: f64, a: f64, b: f64) -> f64 {
+    power(power(a, p) + power(b, p), 1.0 / p)
+}
+
+priv fn norm3(p: f64, a: f64, b: f64, c: f64) -> f64 {
+    power(power(a, p) + power(b, p) + power(c, p), 1.0 / p)
+}
+
+priv fn norm4(p: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    std.f64.pow(
+        std.f64.pow(a, p) + std.f64.pow(b, p) + std.f64.pow(c, p) + std.f64.pow(d, p),
+        1.0 / p,
+    )
+}
+
+priv fn reverse_lerp(x: f64, start: f64, end: f64) -> f64 {
+    fclamp((x - start) / (end - start), 0.0, 1.0)
+}
+
+priv fn smoothstep(x: f64, start: f64, end: f64) -> f64 {
+    let t = reverse_lerp(x, start, end)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn smootherstep(x: f64, start: f64, end: f64) -> f64 {
+    let t = reverse_lerp(x, start, end)
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+
+priv fn smoothstep_bell_curve(x: f64) -> f64 {
+    let t = fclamp((0.5 - (x - 0.5).abs()) * 2.0, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The per-skill reward for fast notes, where `left` is how much strain is left after one.
+priv fn high_bpm_bonus(left: f64) -> f64 { 1.0 / (1.0 - left) }
+
+priv fn strain_decay(ms: f64, base: f64) -> f64 { std.f64.pow(base, ms / 1000.0) }
+
+/// Abramowitz and Stegun 7.1.26, as osu! uses it.
+priv fn erf(x: f64) -> f64 {
+    if near(x, 0.0) { return 0.0 }
+    if std.f64.is_nan(x) { return x }
+    if x == std.f64.INFINITY { return 1.0 }
+    if x == -std.f64.INFINITY { return -1.0 }
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs())
+    let tau = t
+        * (0.254829592
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    let r = 1.0 - tau * std.f64.exp(-x * x)
+    if x >= 0.0 { r } else { -r }
+}
+
+priv fn erf_inv(x: f64) -> f64 {
+    if x <= -1.0 { return -std.f64.INFINITY }
+    if x >= 1.0 { return std.f64.INFINITY }
+    if near(x, 0.0) { return 0.0 }
+    let a: f64 = 0.147
+    let y = x.abs()
+    let ln = std.f64.ln(1.0 - y * y)
+    let t1 = 2.0 / (std.f64.PI * a) + ln / 2.0
+    let t2 = ln / a
+    let base = (t1 * t1 - t2).sqrt() - t1
+    // Reduces the largest error from -0.005 to -0.00045.
+    let c = if y >= 0.85 { std.f64.pow((y - 0.85) / 0.293, 8.0) } else { 0.0 }
+    std.f64.signum(x) * (base.sqrt() + c)
+}

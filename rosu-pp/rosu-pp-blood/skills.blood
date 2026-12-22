@@ -1,0 +1,288 @@
+/// Turns per-object difficulty into one number per skill.
+namespace rosu
+
+const AIM_DECAY_WEIGHT: f64 = 0.9
+const SECTION: f64 = 400.0
+
+@derive(Copy)
+struct Peak {
+    value: f64
+    /// How long the peak lasted, in whole milliseconds.
+    length: f64
+}
+
+@derive(Copy)
+struct Queued {
+    strain: f64
+    start_time: f64
+}
+
+priv fn sum_logistic(xs: Vec<f64>, top: f64, midpoint: f64, multiplier: f64, max_value: f64) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += logistic(x / top, midpoint, multiplier, max_value) }
+    sum
+}
+
+priv fn highest(xs: Vec<f64>) -> f64 {
+    let top: f64 = 0.0
+    for x in xs { if x > top { top = x } }
+    top
+}
+
+/// How many of `xs` are close to the hardest one.
+priv fn count_difficult(xs: Vec<f64>) -> f64 {
+    let top = highest(xs)
+    if top > 0.0 { sum_logistic(xs, top, 0.5, 12.0, 1.0) } else { 0.0 }
+}
+
+/// The first values of `k^0.9`, made by the compiler.
+const RANK_POWERS: [f64; 4096] = rank_powers()
+
+priv fn rank_powers() -> [f64; 4096] {
+    let table: [f64; 4096] = [0.0; 4096]
+    for k in 0..4096 { table[k] = std.f64.pow(k.to_f64(), 0.9) }
+    table
+}
+
+/// Positive values from high to low, each weighted a bit less than the one before.
+/// Returns the sum and the sum of the weights.
+priv fn harmonic_sum(xs: Vec<f64>, scale: f64) -> (f64, f64) {
+    let positive = Vec.with_capacity<f64>(xs.len())
+    for x in xs { if x > 0.0 { positive.push(x) } }
+    let n = positive.len()
+    std.slice.sort_f64(mut positive.slice_mut(0, n))
+    let difficulty: f64 = 0.0
+    let weights: f64 = 0.0
+    for k in 0..n {
+        let at = k.to_f64()
+        let h = scale / (1.0 + at)
+        let weight = (1.0 + h) / ((if k < 4096 { RANK_POWERS[k] } else { std.f64.pow(at, 0.9) }) + 1.0 + h)
+        weights += weight
+        difficulty += positive[n - 1 - k] * weight
+    }
+    (difficulty, weights)
+}
+
+// ---- Aim ----
+
+/// Strain is cut into sections of at most 400 ms. A new one starts whenever strain rises
+/// above the peak of the current one, so a peak is never split.
+struct Aim {
+    strain: f64 = 0.0
+    peak: f64 = 0.0
+    begin: f64 = 0.0
+    end: f64 = 0.0
+    total_length: f64 = 0.0
+    /// Highest first.
+    peaks: Vec<Peak>
+    /// Falling strains since the last peak; those before `queue_at` are used up.
+    queue: Vec<Queued>
+    queue_at: u64 = 0
+    strains: Vec<f64>
+    slider_strains: Vec<f64>
+}
+
+priv fn insert_peak(mut peaks: Vec<Peak>, value: f64, length: f64) -> f64 {
+    let rounded = std.f64.round_ties_even(length)
+    let at = peaks.view_of().partition_point { p => p.value > value }
+    // `at` is at most the length, so there is always such a place.
+    try { peaks.insert_copy(at, move Peak { value, length: rounded })? } catch { std.NotFound { .. } => () }
+    rounded
+}
+
+fn Aim.save_peak(mut a: Aim, length: f64) {
+    a.total_length += insert_peak(mut a.peaks, a.peak, length)
+    // Later peaks weigh so little that only the hardest 44 seconds are kept.
+    while a.total_length > 11.0 / (1.0 - AIM_DECAY_WEIGHT) * SECTION {
+        let .Some(p) = a.peaks.try_pop() else { break }
+        a.total_length -= p.length
+    }
+}
+
+fn Aim.start_section(mut a: Aim, begin: f64, end: f64, peak: f64) {
+    a.begin = begin
+    a.end = end
+    a.peak = peak
+}
+
+fn Aim.process(mut a: Aim, d: Vec<DiffObject>, c: Columns, i: u64, setup: Setup) {
+    let now = d[i].start_time
+    if i == 0 {
+        let strain = a.add_strain(d, c, i, setup)
+        a.start_section(now, now + SECTION, strain)
+        a.strains.push(strain)
+        return
+    }
+    while now > a.end {
+        a.save_peak(a.end - a.begin)
+        let begin = a.end
+        let carried = a.strain * strain_decay(begin - d[i - 1].start_time, 0.2)
+        if a.queue_at < a.queue.len() {
+            let q = a.queue[a.queue_at]
+            a.queue_at += 1
+            a.start_section(begin, q.start_time + SECTION, fmax(carried, q.strain))
+        } else {
+            a.start_section(begin, begin + SECTION, carried)
+        }
+    }
+    let strain = a.add_strain(d, c, i, setup)
+    if strain > a.peak {
+        a.queue.clear()
+        a.queue_at = 0
+        a.save_peak(now - a.begin)
+        a.start_section(now, now + SECTION, strain)
+    } else {
+        while a.queue.len() > a.queue_at && a.queue[a.queue.len() - 1].strain < strain {
+            a.queue.truncate(a.queue.len() - 1)
+        }
+        a.queue.push(Queued { strain, start_time: now })
+    }
+    a.strains.push(strain)
+}
+
+fn Aim.add_strain(mut a: Aim, d: Vec<DiffObject>, c: Columns, i: u64, setup: Setup) -> f64 {
+    let decay = c.powers[i].left_02
+    let snap = norm2(1.2, snap_aim(d, c, i, setup) * 70.9, agility(d, c, i, setup) * 2.35)
+    let flow = flow_aim(d, c, i, setup) * 242.0
+    let p_snap = snap_probability(flow / snap)
+    let total = (snap * p_snap + flow * (1.0 - p_snap)) * 1.12
+    total *= 0.985 + square(fmax(setup.overall_difficulty, 0.0)) / 4000.0
+
+    a.strain *= decay
+    a.strain += total * (1.0 - decay)
+    if d[i].kind == .Slider { a.slider_strains.push(a.strain) }
+    a.strain
+}
+
+/// How likely a player is to snap rather than flow: they pick whichever is easier.
+priv fn snap_probability(ratio: f64) -> f64 {
+    if near(ratio, 0.0) { return 0.0 }
+    if std.f64.is_nan(ratio) { return 1.0 }
+    1.0 / (1.0 + std.f64.exp(-7.27 * std.f64.ln(ratio)))
+}
+
+fn Aim.difficulty_value(a: Aim) -> f64 {
+    let peaks = a.peaks.clone()
+    if a.strains.len() > 0 { let _ = insert_peak(mut peaks, a.peak, a.end - a.begin) }
+    let strains = Vec.with_capacity<Peak>(peaks.len() + 256)
+    for p in peaks { if p.value > 0.0 { strains.push(p) } }
+
+    // Tone down the hardest 4 seconds, in chunks of 20 ms, the hardest chunk most.
+    let time: f64 = 0.0
+    let skip: u64 = 0
+    while strains.len() > skip && time < 4000.0 {
+        let strain = strains[skip]
+        let done: f64 = 0.0
+        while done < strain.length {
+            let t = fclamp((time + done) / 4000.0, 0.0, 1.0)
+            let scale = std.f64.log10(lerp(1.0, 10.0, t))
+            strains.push(Peak {
+                value: strain.value * lerp(0.727, 1.0, scale)
+                length: std.f64.round_ties_even(fmin(20.0, strain.length - done))
+            })
+            done += 20.0
+        }
+        time += strain.length
+        skip += 1
+    }
+
+    let n = strains.len()
+    std.slice.sort_by(mut strains.slice_mut(skip, n)) { x, y => order_key(y.value).cmp(order_key(x.value)) }
+
+    let difficulty: f64 = 0.0
+    let at: f64 = 0.0
+    for k in skip..n {
+        let end = at + strains[k].length / SECTION
+        difficulty += strains[k].value * (std.f64.pow(AIM_DECAY_WEIGHT, at) - std.f64.pow(AIM_DECAY_WEIGHT, end))
+        at = end
+    }
+    difficulty / (1.0 - AIM_DECAY_WEIGHT)
+}
+
+// ---- All skills together ----
+
+/// Per-object strains and the ratings built from them.
+pub struct Ratings {
+    pub stars: f64
+    pub aim: f64
+    pub speed: f64
+    pub reading: f64
+    pub speed_note_count: f64
+    pub reading_note_count: f64
+    pub aim_difficult_sliders: f64
+    pub aim_strains: Vec<f64>
+    pub speed_strains: Vec<f64>
+}
+
+/// What a skill rating is worth in pp, before anything about the score.
+priv fn rating_to_performance(rating: f64) -> f64 { 4.0 * cube(rating) }
+
+pub fn rate(d: Vec<DiffObject>, setup: Setup) -> Ratings {
+    let n = d.len()
+    let aim = Aim { peaks: [], queue: [], strains: Vec.with_capacity(n), slider_strains: [] }
+    let c = Columns.new(d, setup)
+    let speed_strains = Vec.with_capacity<f64>(n)
+    let reading_strains = Vec.with_capacity<f64>(n)
+    let islands: Vec<Island> = []
+    let speed: f64 = 0.0
+    let read: f64 = 0.0
+    let read_od = 0.825 + std.f64.pow(fmax(setup.overall_difficulty, 0.0), 2.2) / 1125.0
+    let first_minute: f64 = 0.0
+
+    for i in 0..n {
+        aim.process(d, c, i, setup)
+
+        let speed_decay = c.powers[i].left_03
+        speed *= speed_decay
+        speed += tapping(d, c, i) * (1.0 - speed_decay) * 1.16
+        speed_strains.push(speed * rhythm(d, c, i, mut islands))
+
+        let read_decay = if d[i].delta == d[i].adjusted_delta { c.powers[i].left_08 } else { strain_decay(d[i].delta, 0.8) }
+        read *= read_decay
+        read += reading(d, c, i, setup) * read_od * (1.0 - read_decay) * 2.5
+        reading_strains.push(read)
+        if d[i].start_time <= d[0].start_time + 60000.0 { first_minute += 1.0 }
+    }
+
+    let aim_value = aim.difficulty_value()
+    let speed_value = harmonic_sum(speed_strains, 20.0).0
+
+    // Reading fades in over the first minute, because a player can learn the start by heart.
+    let faded = Vec.with_capacity<f64>(n)
+    for x in reading_strains {
+        let faded_x = x
+        if x > 0.0 {
+            let at = faded.len().to_f64()
+            if at < first_minute {
+                faded_x *= std.f64.log10(lerp(1.0, 10.0, fclamp(at / first_minute, 0.0, 1.0)))
+            }
+            faded.push(faded_x)
+        }
+    }
+    let reading_sum = harmonic_sum(faded, 1.0)
+    let reading_top = reading_sum.0 / reading_sum.1
+
+    let aim_rating = std.f64.pow(aim_value, 0.63) * 0.02275
+    let speed_rating = speed_value.sqrt() * 0.0675
+    let reading_rating = reading_sum.0.sqrt() * 0.0675
+    let base = norm3(
+        1.1,
+        rating_to_performance(aim_rating),
+        rating_to_performance(speed_rating),
+        rating_to_performance(reading_rating),
+    )
+
+    Ratings {
+        stars: std.f64.cbrt(base * 1.12)
+        aim: aim_rating
+        speed: speed_rating
+        reading: reading_rating
+        speed_note_count: count_difficult(speed_strains)
+        reading_note_count: if near(reading_sum.1, 0.0) || near(reading_top, 0.0) { 0.0 } else {
+            sum_logistic(reading_strains, reading_top, 1.15, 5.0, 1.1)
+        }
+        aim_difficult_sliders: count_difficult(aim.slider_strains)
+        aim_strains: aim.strains
+        speed_strains
+    }
+}

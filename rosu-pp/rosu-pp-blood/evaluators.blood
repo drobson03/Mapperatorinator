@@ -1,0 +1,366 @@
+/// How hard one object is, for each skill, before any strain builds up.
+///
+/// `d` holds every difficulty object and `i` is the one being looked at. Only the forms the
+/// star rating needs are here: rosu-pp also rates aim without sliders, for scores with misses.
+namespace rosu
+
+const DEGREE: f64 = std.f64.PI / 180.0
+
+/// The speed of the cursor into object `i`, and whether it left a slider to get there.
+priv fn velocity_into(d: Vec<DiffObject>, i: u64) -> f64 {
+    let v = d[i].jump_dist / d[i].adjusted_delta
+    if d[i - 1].kind == .Slider {
+        v = fmax(v, (d[i - 1].lazy_travel_dist + d[i].jump_dist) / d[i].adjusted_delta)
+    }
+    v
+}
+
+/// 1 when the two velocities differ completely, 0 when they are the same.
+priv fn velocity_change(prev: f64, curr: f64) -> f64 {
+    smoothstep((prev - curr).abs() / fmax(prev, curr), 0.0, 1.0)
+}
+
+priv fn wideness(angle: f64) -> f64 { smoothstep(angle, 40.0 * DEGREE, 140.0 * DEGREE) }
+priv fn acuteness(angle: f64) -> f64 { smoothstep(angle, 140.0 * DEGREE, 40.0 * DEGREE) }
+
+// ---- Aim: snapping from object to object ----
+
+priv fn snap_aim(d: Vec<DiffObject>, c: Columns, i: u64, setup: Setup) -> f64 {
+    if i <= 1 || d[i].kind == .Spinner || d[i - 1].kind == .Spinner { return 0.0 }
+    let curr = d[i]
+    let last = d[i - 1]
+    let velocity = velocity_into(d, i)
+    let prev_velocity = last.jump_dist / last.adjusted_delta
+    let max_dt = fmax(curr.adjusted_delta, last.adjusted_delta)
+    let min_dt = fmin(curr.adjusted_delta, last.adjusted_delta)
+
+    let diff = velocity * angle_repetition(d, i)
+
+    if curr.has_angle && last.has_angle {
+        let influence = fmin(velocity, prev_velocity)
+
+        // Sharp angles are only hard when the rhythm stays the same.
+        let acute: f64 = 0.0
+        if max_dt < 1.25 * min_dt {
+            acute = acuteness(curr.angle)
+            acute *= 0.08 + 0.92 * (1.0 - fmin(acute, cube(acuteness(last.angle))))
+            acute *= influence
+                * smootherstep(60000.0 / (curr.adjusted_delta * 2.0), 300.0, 400.0)
+                * smootherstep(curr.jump_dist, 0.0, DIAMETER * 2.0)
+        }
+
+        let wide = wideness(curr.angle)
+        wide *= 0.25 + 0.75 * (1.0 - fmin(wide, cube(wideness(last.angle))))
+        let curr_time = c.powers[i].wide
+        let wide_velocity = curr.jump_dist / curr_time
+        if last.kind == .Slider {
+            wide_velocity = fmax(wide_velocity, (last.lazy_travel_dist + curr.jump_dist) / curr_time)
+        }
+        wide *= fmin(wide_velocity, last.jump_dist / c.powers[i - 1].wide)
+        if i >= 3 {
+            // Going back and forth between the same two spots.
+            let distance = d[i - 3].stacked_pos.sub(last.stacked_pos).length()
+            if distance < 1.0 { wide *= 1.0 - 0.55 * (1.0 - distance.to_f64()) }
+        }
+        diff += fmax(acute * 2.41, wide * 9.67)
+
+        let wiggle = influence
+            * smootherstep(curr.jump_dist, RADIUS, DIAMETER)
+            * power(reverse_lerp(curr.jump_dist, DIAMETER * 3.0, DIAMETER), 1.8)
+            * smootherstep(curr.angle, 110.0 * DEGREE, 60.0 * DEGREE)
+            * smootherstep(last.jump_dist, RADIUS, DIAMETER)
+            * power(reverse_lerp(last.jump_dist, DIAMETER * 3.0, DIAMETER), 1.8)
+            * smootherstep(last.angle, 110.0 * DEGREE, 60.0 * DEGREE)
+        diff += wiggle * 1.02
+    }
+
+    if fmax(prev_velocity, velocity) != 0.0 {
+        let direct = curr.jump_dist / curr.adjusted_delta
+        let buff = fmin(DIAMETER * 1.25 / min_dt, (prev_velocity - direct).abs())
+        diff += buff * velocity_change(prev_velocity, direct) * square(min_dt / max_dt) * 0.9
+    }
+
+    if curr.kind == .Slider {
+        let travel = curr.travel_dist / curr.travel_time
+        diff += (if travel < 1.0 { travel } else { std.f64.pow(travel, 0.75) }) * 1.5
+    }
+
+    diff *= setup.small_circle_bonus
+    diff * c.powers[i].snap_bonus
+}
+
+/// Below 1 when the last few jumps kept the same direction or angle.
+priv fn angle_repetition(d: Vec<DiffObject>, i: u64) -> f64 {
+    if !d[i].has_angle || !d[i - 1].has_angle { return 1.0 }
+    let count: f64 = 0.0
+    for back in 1..7 {
+        if back > i { break }
+        let p = i - back
+        let longer = fmax(d[i].adjusted_delta, d[p].adjusted_delta)
+        if longer > 1.1 * fmin(d[i].adjusted_delta, d[p].adjusted_delta) { break }
+        if d[p].has_angle {
+            let turn = (d[i].vector_angle - d[p].vector_angle).abs()
+            count += quarter_cos(8.0 * fmin(11.25 * DEGREE, turn))
+        }
+    }
+    let repetition = square(fmin(0.5 / count, 1.0))
+    let stack_factor = smootherstep(d[i].jump_dist, 0.0, DIAMETER)
+    let turn = quarter_cos(2.0 * fmin(45.0 * DEGREE, (d[i].angle - d[i - 1].angle).abs() * stack_factor))
+    let nerf = 1.0 - 0.15 * acuteness(d[i - 1].angle) * turn
+    square(nerf + (1.0 - nerf) * repetition * 0.5 * stack_factor)
+}
+
+// ---- Aim: flowing through objects without stopping ----
+
+priv fn flow_aim(d: Vec<DiffObject>, c: Columns, i: u64, setup: Setup) -> f64 {
+    if i <= 1 || d[i].kind == .Spinner || d[i - 1].kind == .Spinner { return 0.0 }
+    let curr = d[i]
+    let last = d[i - 1]
+    let velocity = velocity_into(d, i)
+    let prev_velocity = last.jump_dist / last.adjusted_delta
+    let max_dt = fmax(curr.adjusted_delta, last.adjusted_delta)
+    let min_dt = fmin(curr.adjusted_delta, last.adjusted_delta)
+
+    let diff = velocity * setup.flow_bonus
+    // Rhythm changes are harder to flow through.
+    diff *= 1.0 + fmin(square(square((max_dt - min_dt) / 50.0)), 0.25)
+
+    if curr.has_angle && last.has_angle {
+        let turn = std.f64.sin((curr.angle - last.angle).abs() / 2.0) * 180.0
+        diff *= 0.8 + (turn / (curr.adjusted_delta * 0.1) / 270.0).sqrt()
+    }
+
+    let apart: f64 = 1.0
+    if i > 2 {
+        let before = d[i - 2]
+        apart = 1.0 - overlap(curr, last, setup) * overlap(curr, before, setup) * overlap(last, before, setup)
+    }
+    if curr.has_angle { diff += velocity * acuteness(curr.angle) * apart }
+
+    if fmax(prev_velocity, velocity) != 0.0 {
+        let direct = curr.jump_dist / curr.adjusted_delta
+        let buff = fmin(DIAMETER * 1.25 / min_dt, (prev_velocity - direct).abs())
+        diff += buff * velocity_change(prev_velocity, direct) * apart * 0.52
+    }
+
+    if curr.kind == .Slider { diff += curr.travel_dist / curr.travel_time }
+    power(diff, 1.45) * c.unstacked[i + PAD]
+}
+
+priv fn overlap(a: DiffObject, b: DiffObject, setup: Setup) -> f64 {
+    let distance = a.stacked_pos.sub(b.stacked_pos).length().to_f64()
+    fclamp(1.0 - square(fmax(distance - setup.radius, 0.0) / setup.radius), 0.0, 1.0)
+}
+
+// ---- Aim: the raw speed of movement ----
+
+priv fn agility(d: Vec<DiffObject>, c: Columns, i: u64, setup: Setup) -> f64 {
+    if d[i].kind == .Spinner { return 0.0 }
+    let cap = DIAMETER * 1.2
+    let travel = if i > 0 { d[i - 1].lazy_travel_dist } else { 0.0 }
+    let diff = fmin(travel + d[i].jump_dist, cap) / cap * 1000.0 / d[i].adjusted_delta
+    diff *= setup.agility_bonus
+    diff * high_bpm_bonus(c.powers[i].left_02)
+}
+
+// ---- Speed ----
+
+priv fn tapping(d: Vec<DiffObject>, c: Columns, i: u64) -> f64 {
+    if d[i].kind == .Spinner { return 0.0 }
+    let time = d[i].adjusted_delta
+    let feasible = 1.0 - (if i + 1 < d.len() { c.steps[i + 1].double_tap } else { 0.0 })
+    // Fast notes on a low OD can be hit late or early, which makes them a little slower.
+    time /= fclamp((time / d[i].hit_window) / 0.93, 0.92, 1.0)
+    let bonus = if 60000.0 / (time * 4.0) > 200.0 { 0.75 * square((75.0 - time) / 40.0) } else { 0.0 }
+    let diff = (1.0 + bonus) * 1000.0 / time * high_bpm_bonus(c.powers[i].left_03)
+    diff * feasible
+}
+
+/// A run of notes at the same spacing.
+@derive(Copy)
+struct Island {
+    delta: i32
+    count: i32 = 1
+    seen: i32 = 1
+}
+
+const NO_DELTA: i32 = 2147483647
+const MIN_RHYTHM_DELTA: f64 = 0.0000001
+
+fn Island.new(delta: i32) -> Island { Island { delta: if delta < 25 { 25 } else { delta } } }
+
+fn Island.equals(a: Island, b: Island, epsilon: f64) -> bool {
+    a.count == b.count && a.same_delta(b, epsilon)
+}
+
+fn Island.same_delta(a: Island, b: Island, epsilon: f64) -> bool {
+    (a.delta - b.delta).abs().to_f64() < epsilon
+}
+
+priv fn rhythm_ratio(a: f64, b: f64) -> f64 { fmax(a, b) / fmin(a, b) }
+
+/// Simple ratios such as 1:2 are easy, those in between are not.
+priv fn ratio_difficulty(ratio: f64) -> f64 {
+    1.0 + 26.0 * fmin(smoothstep_bell_curve(ratio - std.f64.trunc(ratio)), 0.5)
+}
+
+/// The step from object `p` to object `c`.
+priv fn step(d: Vec<DiffObject>, p: u64, c: u64, epsilon: f64) -> Step {
+    let delta = fmax(d[c].delta, MIN_RHYTHM_DELTA)
+    let prev_delta = fmax(d[p].delta, MIN_RHYTHM_DELTA)
+    let change = (prev_delta - delta).abs()
+    let ratio = rhythm_ratio(prev_delta, delta)
+    let effective = ratio_difficulty(ratio)
+        * fclamp((change - epsilon) / epsilon, 0.0, 1.0)
+        * fclamp(2.0 - ratio / 8.0, 0.0, 1.0)
+    if d[p].kind == .Slider {
+        let lazy = ratio_difficulty(rhythm_ratio(d[c].min_jump_time, delta))
+        let real = ratio_difficulty(rhythm_ratio(d[c].since_last_end, delta))
+        effective = fmin(fmin(lazy, real), effective)
+    }
+    Step { delta, prev_delta, change, effective, double_tap: double_tap_feasibility(d[p], d[c]) }
+}
+
+/// A multiplier for speed, from how much the rhythm changed over the last 5 seconds.
+priv fn rhythm(d: Vec<DiffObject>, cols: Columns, i: u64, mut islands: Vec<Island>) -> f64 {
+    if d[i].kind == .Spinner { return 0.0 }
+    if i == 0 { return 1.0 }
+    let history: f64 = 5000.0
+    let now = d[i].start_time
+    let epsilon = d[i].hit_window * 0.3
+    let notes = if i < 32 { i } else { 32 }
+    let start: u64 = 0
+    while start + 2 < notes && now - cols.start_time[i - 1 - start + PAD] < history { start += 1 }
+
+    islands.clear()
+    let island = Island.new(NO_DELTA)
+    let last_island = Island.new(NO_DELTA)
+    let sum: f64 = 0.0
+    let start_difficulty: f64 = 0.0
+    let speeding_up = false
+
+    // Oldest first. `p` and `pp` are the last two objects that were not spinners.
+    let p = i - 1 - start
+    let has_pp = i >= start + 2
+    let pp = if has_pp { p - 1 } else { 0 }
+    for k in 0..start {
+        let c = p_index(i, start, k)
+        if d[c].kind == .Spinner { continue }
+
+        let time_decay = (history - (now - cols.start_time[c + PAD])) / history
+        let note_decay = (notes - (start - k)).to_f64() / notes.to_f64()
+        let decay = fmin(note_decay, time_decay)
+
+        // Unless a spinner is in between, `p` is the object right before `c`.
+        let here = if p + 1 == c { cols.steps[c] } else { step(d, p, c, epsilon) }
+        let delta = here.delta
+        let prev_delta = here.prev_delta
+        let change = here.change
+        let effective = here.effective
+        if island.delta == NO_DELTA { island = Island.new(delta.to_i32()) }
+
+        if change < epsilon {
+            if island.delta == NO_DELTA { island.delta = Island.new(delta.to_i32()).delta }
+            island.count += 1
+        }
+
+        if speeding_up {
+            if change > epsilon {
+                if d[c].kind == .Slider { effective *= 0.5 }
+                if island.count > 1 && last_island.count > 1
+                    && island.same_delta(last_island, epsilon)
+                    && island.count % 2 == last_island.count % 2 {
+                    effective *= 0.5
+                }
+                if has_pp && fmax(d[pp].delta, MIN_RHYTHM_DELTA) > prev_delta + epsilon
+                    && prev_delta > delta + epsilon {
+                    effective *= 0.125
+                }
+                if last_island.count == island.count { effective *= 0.5 }
+                if prev_delta > delta + epsilon { effective *= 0.65 }
+
+                let found = false
+                for j in 0..islands.len() {
+                    if !islands[j].equals(island, epsilon) { continue }
+                    if last_island.equals(island, epsilon) { islands[j].seen += 1 }
+                    let power = logistic(island.delta.to_f64(), 58.33, 0.24, 2.75)
+                    let seen = islands[j].seen.to_f64()
+                    effective *= fmin(3.0 / seen, std.f64.pow(1.0 / seen, power))
+                    found = true
+                    break
+                }
+                if !found { islands.push(island) }
+
+                effective *= 1.0 - here.double_tap * 0.75
+                sum += if island.count > 1 { (effective * start_difficulty).sqrt() * decay } else { 0.7 * decay }
+                start_difficulty = effective
+                if prev_delta + epsilon < delta { speeding_up = false }
+                last_island = island
+                island = Island.new(delta.to_i32())
+            }
+        } else if prev_delta > delta + epsilon {
+            speeding_up = true
+            if d[c].kind == .Slider { effective *= 0.6 }
+            if d[p].kind == .Slider { effective *= 0.6 }
+            start_difficulty = effective
+            island = Island.new(delta.to_i32())
+        }
+
+        pp = p
+        has_pp = true
+        p = c
+    }
+
+    sum *= reverse_lerp(island.count.to_f64(), 22.0, 3.0)
+    (4.0 + sum * 0.95).sqrt() / 2.0
+}
+
+/// The `k`th object after the one `start + 1` places before `i`.
+priv fn p_index(i: u64, start: u64, k: u64) -> u64 { i - start + k }
+
+// ---- Reading ----
+
+const READING_WINDOW: f64 = 3000.0
+const NEAR_DISTANCE: f64 = 15.0
+const FAR_DISTANCE: f64 = 150.0
+
+/// How visible an object is with HD at `time`, a map time that ignores the clock rate.
+priv fn hidden_opacity(o: DiffObject, time: f64, setup: Setup) -> f64 {
+    if time > o.raw_start { return 0.0 }
+    let preempt = setup.raw_preempt
+    let appears = o.raw_start - preempt
+    let shown = fclamp((time - appears) / setup.fade_in, 0.0, 1.0)
+    let fades_at = appears + preempt * 0.4
+    fmin(shown, 1.0 - fclamp((time - fades_at) / (preempt * 0.3), 0.0, 1.0))
+}
+
+priv fn reading(d: Vec<DiffObject>, c: Columns, i: u64, setup: Setup) -> f64 {
+    if i == 0 || d[i].kind == .Spinner { return 0.0 }
+    let now = d[i].start_time
+    let velocity = fmax(d[i].jump_dist / d[i].adjusted_delta, 1.0)
+
+    let ahead = c.ahead(i, setup)
+    let behind = c.behind(i, setup)
+    let nerf = if d[i].has_angle { c.constant_angle_nerf(i) } else { 1.0 }
+
+    let future = ahead.sqrt()
+    if i + 1 < d.len() { future *= c.spread[i + 1 + PAD] }
+    let density = power(behind + future, 1.7) * 0.4 * nerf * velocity
+    density = power(fmax(density - 2.5, 0.0), 0.45) * 2.4
+
+    let hidden: f64 = 0.0
+    if setup.hidden {
+        let screen = setup.hidden_reading + power(ahead + behind, 3.3) * 3.0
+        hidden = std.f64.pow(screen * nerf * velocity * 0.01, 0.4) * 0.28
+        // A perfect stack that has faded before the note above it is hit.
+        if near(d[i].jump_dist, 0.0)
+            && near(hidden_opacity(d[i], d[i - 1].raw_start, setup), 0.0)
+            && d[i - 1].start_time > now - setup.preempt {
+            hidden += 0.28 * 2500.0 / std.f64.pow(d[i].adjusted_delta, 1.5)
+        }
+    }
+
+    let approach = setup.approach_reading * nerf * velocity
+
+    norm3(1.5, approach, hidden, density) * high_bpm_bonus(c.powers[i].left_08)
+}

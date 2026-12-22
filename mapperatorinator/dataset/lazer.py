@@ -14,7 +14,7 @@ from mapperatorinator.beatmap.metrics import compute_beatmap_metrics
 
 
 def _enrich_row_with_rosu(beatmap_path: str, realm_stars: float, *, use_rosu: bool = True) -> dict:
-    """Compute current-rework rosu_pp_py 7-speed SR and SS PP, falling back to Realm SR if invalid."""
+    """Compute current-rework rosu-pp 7-speed SR and SS PP, falling back to Realm SR if invalid."""
     metrics = (
         compute_beatmap_metrics(path=beatmap_path, lazer=True, compute_speeds=True, include_strains=False)
         if use_rosu
@@ -52,7 +52,7 @@ def _enrich_row_with_rosu(beatmap_path: str, realm_stars: float, *, use_rosu: bo
 
 
 def enrich_metadata_parquet(dataset_path: Path, *, force: bool = False) -> tuple[int, int]:
-    """Backfill exact rosu_pp_py 7-speed SR & PP columns into an existing MMRS metadata.parquet."""
+    """Backfill exact rosu-pp 7-speed SR & PP columns into an existing MMRS metadata.parquet."""
     dataset_path = Path(dataset_path)
     index = dataset_path / "metadata.parquet"
     frame = pd.read_parquet(index)

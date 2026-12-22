@@ -1,4 +1,4 @@
-"""Offline CPU tests for rosu_pp_py SR/PP metrics, indexer enrichment, and SFT-anchored GRPO."""
+"""Offline CPU tests for rosu-pp SR/PP metrics, indexer enrichment, and SFT-anchored GRPO."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -16,6 +16,7 @@ from mapperatorinator.rl.grpo import (
     update,
 )
 from mapperatorinator.beatmap.metrics import SPEED_RATIOS, compute_beatmap_metrics, compute_window_metrics, format_beatmap_metrics, hits_to_osu_content, sr_pp_reward
+from mapperatorinator.beatmap.rosu_blood import rate_beatmap
 from test_grpo import tiny_base
 from mapperatorinator.rl.checkpoint import load_or_init_model
 from mapperatorinator.rl.data import load_config
@@ -61,24 +62,16 @@ class TestRosuMetricsAndAnchor(unittest.TestCase):
         self.assertIn("target 5.50", summary)
 
     def test_rosu_2026_q2_reading_and_mods(self):
-        import rosu_pp_py as rosu
-
         content = hits_to_osu_content(self._jump_hits(), cs=4.2, ar=9.0, od=8.5, hp=5.5, sv=1.7)
-        bm = rosu.Beatmap(content=content)
-        nm = rosu.Difficulty().calculate(bm)
-        hd = rosu.Difficulty(mods="HD").calculate(bm)
-        pa_nm = rosu.Performance().calculate(nm)
-        pa_hd = rosu.Performance(mods="HD").calculate(hd)
-        self.assertIsNotNone(nm.reading)
-        self.assertIsNotNone(nm.reading_difficult_note_count)
-        self.assertIsNotNone(pa_nm.pp_reading)
+        [nm] = rate_beatmap(content)
+        [hd] = rate_beatmap(content, hidden=True)
+        self.assertGreater(nm.reading_difficult_note_count, 0)
+        self.assertGreater(nm.pp_reading, 0)
         self.assertGreater(hd.reading, nm.reading)
         self.assertGreater(hd.stars, nm.stars)
-        self.assertGreater(pa_hd.pp_reading, pa_nm.pp_reading)
+        self.assertGreater(hd.pp_reading, nm.pp_reading)
 
     def test_hits_to_osu_content_serializes_sliders(self):
-        import rosu_pp_py as rosu
-
         slider_notes = [
             Hit(
                 1000 + i * 350,
@@ -95,8 +88,7 @@ class TestRosuMetricsAndAnchor(unittest.TestCase):
             for i in range(12)
         ]
         content = hits_to_osu_content(slider_notes, cs=4.0, ar=9.2, od=8.5, hp=5.0, sv=1.6)
-        bm = rosu.Beatmap(content=content)
-        da = rosu.Difficulty().calculate(bm)
+        [da] = rate_beatmap(content)
         self.assertEqual(da.n_sliders, 12)
         self.assertEqual(da.n_circles, 0)
         self.assertGreater(da.stars, 1.0)

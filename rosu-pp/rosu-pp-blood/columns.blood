@@ -1,0 +1,247 @@
+/// Values the evaluators read over and over, worked out once per object.
+///
+/// Reading and rhythm look at a window of objects around each object. What such a window needs
+/// is kept here in columns, so that `f64x4` loops can go through it four objects at a time.
+namespace rosu
+
+/// Unused entries on both sides of every column, so that a group of four may stick out of the
+/// map. They are chosen to add nothing to any sum.
+const PAD: u64 = 4
+const FAR_AWAY: f64 = 1e300
+
+/// Powers of an object's adjusted delta.
+@derive(Copy)
+struct Powers {
+    ms: f64
+    /// What is left of a strain after `ms`, for each decay base in use.
+    left_02: f64
+    left_03: f64
+    left_08: f64
+    /// `ms` to the power 1.45.
+    wide: f64
+    /// The reward for snapping quickly.
+    snap_bonus: f64
+}
+
+/// The change in rhythm from object `i - 1` to object `i`, or to any other earlier object.
+@derive(Copy)
+struct Step {
+    delta: f64
+    prev_delta: f64
+    change: f64
+    effective: f64
+    /// `double_tap_feasibility` of the two.
+    double_tap: f64
+}
+
+struct Columns {
+    // Padded: the value of object `i` is at `i + PAD`.
+    start_time: Vec<f64>
+    raw_start: Vec<f64>
+    /// How far the cursor moved to the object, as a weight for reading.
+    spread: Vec<f64>
+    angle: Vec<f64>
+    /// Weight in `constant_angle_nerf`; 0 for an object without an angle.
+    recent: Vec<f64>
+    /// 0 for an object stacked on the last one, up to 1 from a radius away.
+    unstacked: Vec<f64>
+    /// How far the angles of this object and the next three are from alternating.
+    alternation: Vec<f64>
+
+    // Not padded.
+    powers: Vec<Powers>
+    /// The step from the object before; that of the first object is not used.
+    steps: Vec<Step>
+}
+
+priv fn padded(n: u64, edge: f64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(n + 2 * PAD)
+    for _ in 0..PAD { v.push(edge) }
+    v
+}
+
+fn Columns.new(d: Vec<DiffObject>, setup: Setup) -> Columns {
+    let n = d.len()
+    let c = Columns {
+        start_time: padded(n, -FAR_AWAY)
+        raw_start: padded(n, -FAR_AWAY)
+        spread: padded(n, 0.0)
+        angle: padded(n, 0.0)
+        recent: padded(n, 0.0)
+        unstacked: padded(n, 0.0)
+        alternation: padded(n, 0.0)
+        powers: Vec.with_capacity(n)
+        steps: Vec.with_capacity(n)
+    }
+    // Most maps use only a few different gaps between objects.
+    let known = Vec.filled<Powers>(64, Powers { ms: -1.0, left_02: 0.0, left_03: 0.0, left_08: 0.0, wide: 0.0, snap_bonus: 0.0 })
+    let epsilon = 2.0 * setup.great_window * 0.3
+
+    for i in 0..n {
+        c.start_time.push(d[i].start_time)
+        c.raw_start.push(d[i].raw_start)
+        c.spread.push(smootherstep(d[i].jump_dist, NEAR_DISTANCE, FAR_DISTANCE))
+        c.angle.push(d[i].angle)
+        c.recent.push(if d[i].has_angle { 1.0 - reverse_lerp(d[i].adjusted_delta, 200.0, 2000.0) } else { 0.0 })
+        c.unstacked.push(smootherstep(d[i].jump_dist, 0.0, RADIUS))
+        c.alternation.push(alternation(d, i))
+
+        let ms = d[i].adjusted_delta
+        let slot = ms.to_u64() % 64
+        if known[slot].ms != ms { known[slot] = Powers.new(ms) }
+        c.powers.push(known[slot])
+        c.steps.push(step(d, if i > 0 { i - 1 } else { 0 }, i, epsilon))
+    }
+    for _ in 0..PAD {
+        c.start_time.push(FAR_AWAY)
+        c.raw_start.push(FAR_AWAY)
+        c.spread.push(0.0)
+        c.angle.push(0.0)
+        c.recent.push(0.0)
+        c.unstacked.push(0.0)
+        c.alternation.push(0.0)
+    }
+    c
+}
+
+fn Powers.new(ms: f64) -> Powers {
+    Powers {
+        ms
+        left_02: strain_decay(ms, 0.2)
+        left_03: strain_decay(ms, 0.3)
+        left_08: strain_decay(ms, 0.8)
+        wide: std.f64.pow(ms, 1.45)
+        snap_bonus: 1.0 / (1.0 - std.f64.pow(0.03, std.f64.pow(ms / 1000.0, 0.65)))
+    }
+}
+
+priv fn alternation(d: Vec<DiffObject>, p: u64) -> f64 {
+    if p + 3 >= d.len() || !d[p].has_angle || !d[p + 1].has_angle || !d[p + 2].has_angle || !d[p + 3].has_angle {
+        return std.f64.PI
+    }
+    let a0 = d[p].angle
+    let a1 = d[p + 1].angle
+    let weight = reverse_lerp(fmin(a0, a1) * 180.0 / std.f64.PI, 20.0, 5.0)
+        * reverse_lerp(fmax(a0, a1) * 180.0 / std.f64.PI, 60.0, 120.0)
+    lerp(std.f64.PI, 0.1 * ((d[p + 2].angle - a0).abs() + (d[p + 3].angle - a1).abs()), weight)
+}
+
+// ---- Windows, four objects at a time ----
+
+/// `cos` for 0 to pi / 2, without the range reduction and branches of the general one.
+priv fn quarter_cos(x: f64) -> f64 {
+    let t = x * x
+    1.0 + t * (C1 + t * (C2 + t * (C3 + t * (C4 + t * (C5 + t * (C6 + t * (C7 + t * (C8 + t * (C9 + t * C10)))))))))
+}
+
+priv fn quarter_cos4(x: simd<f64, 4>) -> simd<f64, 4> {
+    let t = x * x
+    let s = std.simd.f64x4.splat(C10)
+    s = s * t + std.simd.f64x4.splat(C9)
+    s = s * t + std.simd.f64x4.splat(C8)
+    s = s * t + std.simd.f64x4.splat(C7)
+    s = s * t + std.simd.f64x4.splat(C6)
+    s = s * t + std.simd.f64x4.splat(C5)
+    s = s * t + std.simd.f64x4.splat(C4)
+    s = s * t + std.simd.f64x4.splat(C3)
+    s = s * t + std.simd.f64x4.splat(C2)
+    s = s * t + std.simd.f64x4.splat(C1)
+    s * t + std.simd.f64x4.splat(1.0)
+}
+
+// The Taylor series of cos in x * x. What is left out is below 2e-17 at pi / 2.
+const C1: f64 = -1.0 / 2.0
+const C2: f64 = 1.0 / 24.0
+const C3: f64 = -1.0 / 720.0
+const C4: f64 = 1.0 / 40320.0
+const C5: f64 = -1.0 / 3628800.0
+const C6: f64 = 1.0 / 479001600.0
+const C7: f64 = -1.0 / 87178291200.0
+const C8: f64 = 1.0 / 20922789888000.0
+const C9: f64 = -1.0 / 6402373705728000.0
+const C10: f64 = 1.0 / 2432902008176640000.0
+
+/// Full weight for 1.5 seconds, then down to none at 3.
+priv fn time_weight4(gap: simd<f64, 4>) -> simd<f64, 4> {
+    std.simd.f64x4.clamp(
+        std.simd.f64x4.splat(2.0) - gap / std.simd.f64x4.splat(READING_WINDOW / 2.0), 0.0, 1.0)
+}
+
+/// How much is on screen when object `i` is hit: what comes after it.
+/// Anything outside the window has weight 0, so whole groups can be added.
+fn Columns.ahead(c: Columns, i: u64, setup: Setup) -> f64 {
+    let n = c.powers.len()
+    let now = c.start_time[i + PAD]
+    let until = now + fmin(READING_WINDOW, setup.preempt)
+    let now4 = std.simd.f64x4.splat(now)
+    let shown_from = std.simd.f64x4.splat(c.raw_start[i + PAD] + setup.raw_preempt)
+    let fade_in = std.simd.f64x4.splat(setup.fade_in)
+    let sum = std.simd.f64x4.splat(0.0)
+    let k = i + 1
+    while k < n && c.start_time[k + PAD] <= until {
+        let gap = std.simd.f64x4.load_slice(c.start_time.view_of(), k + PAD) - now4
+        let raw = std.simd.f64x4.load_slice(c.raw_start.view_of(), k + PAD)
+        let shown = std.simd.f64x4.clamp((shown_from - raw) / fade_in, 0.0, 1.0)
+        sum = sum + shown * time_weight4(gap)
+        k += 4
+    }
+    std.simd.f64x4.reduce_add(sum)
+}
+
+/// How much was on screen before object `i`, once it had appeared.
+fn Columns.behind(c: Columns, i: u64, setup: Setup) -> f64 {
+    let now = c.start_time[i + PAD]
+    let since = now - fmin(READING_WINDOW, setup.preempt)
+    let now4 = std.simd.f64x4.splat(now)
+    let appears = std.simd.f64x4.splat(c.raw_start[i + PAD] - setup.raw_preempt)
+    let fade_in = std.simd.f64x4.splat(setup.fade_in)
+    let sum = std.simd.f64x4.splat(0.0)
+    // Objects `end - 4` up to `end`, which are at `end + PAD - 4 = end` in the columns.
+    let end = i
+    while end > 0 && c.start_time[end - 1 + PAD] >= since {
+        let gap = now4 - std.simd.f64x4.load_slice(c.start_time.view_of(), end)
+        let raw = std.simd.f64x4.load_slice(c.raw_start.view_of(), end)
+        let spread = std.simd.f64x4.load_slice(c.spread.view_of(), end)
+        let shown = std.simd.f64x4.clamp((raw - appears) / fade_in, 0.0, 1.0)
+        sum = sum + shown * spread * time_weight4(gap)
+        if end < 4 { break }
+        end -= 4
+    }
+    std.simd.f64x4.reduce_add(sum)
+}
+
+/// Below 1 when the angles of the last two seconds repeat, or alternate between two values.
+fn Columns.constant_angle_nerf(c: Columns, i: u64) -> f64 {
+    let angle = c.angle[i + PAD]
+    let now = c.start_time[i + PAD]
+    let count: f64 = 0.0
+    // The last two objects do not have three after them yet, so only their own angle counts.
+    let end = i
+    while end > 0 && end + 2 > i {
+        if end < i && now - c.start_time[end + PAD] >= 2000.0 { break }
+        let p = end - 1 + PAD
+        let change = (angle - c.angle[p]).abs()
+        count += quarter_cos(3.0 * fmin(30.0 * DEGREE, change * c.unstacked[p])) * c.recent[p]
+        end -= 1
+    }
+
+    let angle4 = std.simd.f64x4.splat(angle)
+    let now4 = std.simd.f64x4.splat(now)
+    let window = std.simd.f64x4.splat(2000.0)
+    let limit = std.simd.f64x4.splat(30.0 * DEGREE)
+    let three = std.simd.f64x4.splat(3.0)
+    let zero = std.simd.f64x4.splat(0.0)
+    let sum = zero
+    // An object counts when the one after it is inside the window.
+    while end > 0 && now - c.start_time[end + PAD] < 2000.0 {
+        let inside = (now4 - std.simd.f64x4.load_slice(c.start_time.view_of(), end + 1)) < window
+        let change = std.simd.f64x4.abs(angle4 - std.simd.f64x4.load_slice(c.angle.view_of(), end))
+        let either = std.simd.f64x4.min(change, std.simd.f64x4.load_slice(c.alternation.view_of(), end))
+        let turn = std.simd.f64x4.min(either * std.simd.f64x4.load_slice(c.unstacked.view_of(), end), limit)
+        let term = quarter_cos4(three * turn) * std.simd.f64x4.load_slice(c.recent.view_of(), end)
+        sum = sum + std.simd.f64x4.select(inside, term, zero)
+        if end < 4 { break }
+        end -= 4
+    }
+    fclamp(2.0 / (count + std.simd.f64x4.reduce_add(sum)), 0.2, 1.0)
+}

@@ -1,10 +1,13 @@
-"""Exact current-rework osu!lazer Star Rating, PP, and strain metrics via rosu_pp_py."""
+"""Exact current-rework osu!lazer Star Rating, PP, and strain metrics via the Blood port of rosu-pp."""
 from dataclasses import dataclass
 import math
 from pathlib import Path
 from typing import Iterable
+import warnings
 
 from typing import Optional
+
+from mapperatorinator.beatmap import rosu_blood
 
 
 # (CS, AR, OD, HP, SV) used when a beatmap or the user leaves a parameter unset.
@@ -49,94 +52,47 @@ def compute_beatmap_metrics(
     compute_speeds: bool = False,
     include_strains: bool = True,
 ) -> BeatmapMetrics | None:
-    """Compute exact rosu_pp_py SR, SS PP, and optional speed curves & strains."""
+    """Compute exact rosu-pp SR, SS PP, and optional speed curves & strains."""
     if (path is None) == (content is None):
         raise ValueError("Provide exactly one of path or content")
     try:
-        import rosu_pp_py as rosu
-    except ImportError:
+        osu = Path(path).read_bytes() if path is not None else content
+        rates = SPEED_RATIOS if compute_speeds else (1.0,)
+        by_speed = rosu_blood.rate_beatmap(osu, clock_rates=rates, lazer=lazer)
+    except ImportError as e:
+        warnings.warn(f"No star ratings or PP: {e}", RuntimeWarning, stacklevel=2)
+        return None
+    except (rosu_blood.RosuError, OSError):
         return None
 
-    try:
-        bm = rosu.Beatmap(path=str(path)) if path is not None else rosu.Beatmap(content=content)
-        diff = rosu.Difficulty(lazer=lazer)
-        da = diff.calculate(bm)
-    except Exception:
+    base = by_speed[rates.index(1.0)]
+    stars = _finite_nonneg(base.stars)
+    if base.n_objects < 1 or stars <= 0.0:
         return None
-
-    n_objects = int(
-        getattr(da, "n_circles", 0)
-        + getattr(da, "n_sliders", 0)
-        + getattr(da, "n_spinners", 0)
-    )
-    stars = _finite_nonneg(getattr(da, "stars", 0.0))
-    if n_objects < 1 or stars <= 0.0:
-        return None
-
-    try:
-        pa = rosu.Performance(lazer=lazer).calculate(da)
-    except Exception:
-        return None
-
-    max_aim_strain = max_speed_strain = mean_aim_strain = mean_speed_strain = 0.0
+    pp = _finite_nonneg(base.pp)
+    strains = {}
     if include_strains:
-        try:
-            st = diff.strains(bm)
-            aim_st = [float(x) for x in getattr(st, "aim", []) if math.isfinite(x)]
-            spd_st = [float(x) for x in getattr(st, "speed", []) if math.isfinite(x)]
-            if aim_st:
-                max_aim_strain = max(aim_st)
-                mean_aim_strain = sum(aim_st) / len(aim_st)
-            if spd_st:
-                max_speed_strain = max(spd_st)
-                mean_speed_strain = sum(spd_st) / len(spd_st)
-        except Exception:
-            pass
-
-    pp_val = _finite_nonneg(getattr(pa, "pp", 0.0))
-    star_ratings = None
-    pp_ratings = None
-    if compute_speeds:
-        sr_list = []
-        pp_list = []
-        for ratio in SPEED_RATIOS:
-            if abs(ratio - 1.0) < 1e-6:
-                sr_list.append(stars)
-                pp_list.append(pp_val)
-                continue
-            try:
-                d_r = rosu.Difficulty(lazer=lazer)
-                d_r.set_clock_rate(float(ratio))
-                da_r = d_r.calculate(bm)
-                sr_r = _finite_nonneg(getattr(da_r, "stars", 0.0), stars)
-                p_r = rosu.Performance(lazer=lazer)
-                p_r.set_clock_rate(float(ratio))
-                pa_r = p_r.calculate(da_r)
-                pp_r = _finite_nonneg(getattr(pa_r, "pp", 0.0), pp_val)
-            except Exception:
-                sr_r, pp_r = stars, pp_val
-            sr_list.append(sr_r)
-            pp_list.append(pp_r)
-        star_ratings = tuple(sr_list)
-        pp_ratings = tuple(pp_list)
+        strains = dict(
+            max_aim_strain=base.max_aim_strain,
+            max_speed_strain=base.max_speed_strain,
+            mean_aim_strain=base.mean_aim_strain,
+            mean_speed_strain=base.mean_speed_strain,
+        )
 
     return BeatmapMetrics(
         stars=stars,
-        aim=_finite_nonneg(getattr(da, "aim", 0.0)),
-        speed=_finite_nonneg(getattr(da, "speed", 0.0)),
-        pp=pp_val,
-        pp_aim=_finite_nonneg(getattr(pa, "pp_aim", 0.0)),
-        pp_speed=_finite_nonneg(getattr(pa, "pp_speed", 0.0)),
-        pp_accuracy=_finite_nonneg(getattr(pa, "pp_accuracy", 0.0)),
-        reading=_finite_nonneg(getattr(da, "reading", 0.0)),
-        pp_reading=_finite_nonneg(getattr(pa, "pp_reading", 0.0)),
-        max_aim_strain=max_aim_strain,
-        max_speed_strain=max_speed_strain,
-        mean_aim_strain=mean_aim_strain,
-        mean_speed_strain=mean_speed_strain,
-        n_objects=n_objects,
-        star_ratings=star_ratings,
-        pp_ratings=pp_ratings,
+        aim=_finite_nonneg(base.aim),
+        speed=_finite_nonneg(base.speed),
+        pp=pp,
+        pp_aim=_finite_nonneg(base.pp_aim),
+        pp_speed=_finite_nonneg(base.pp_speed),
+        pp_accuracy=_finite_nonneg(base.pp_accuracy),
+        reading=_finite_nonneg(base.reading),
+        pp_reading=_finite_nonneg(base.pp_reading),
+        n_objects=base.n_objects,
+        star_ratings=tuple(_finite_nonneg(r.stars, stars) for r in by_speed) if compute_speeds else None,
+        pp_ratings=tuple(_finite_nonneg(r.pp, pp) for r in by_speed) if compute_speeds else None,
+        **strains,
     )
 
 
@@ -226,7 +182,7 @@ def compute_window_metrics(
     diff_params=None,
     lazer: bool = True,
 ) -> BeatmapMetrics | None:
-    """Compute exact rosu_pp_py SR/PP/strain metrics on a decoded rollout or reference window."""
+    """Compute exact rosu-pp SR/PP/strain metrics on a decoded rollout or reference window."""
     note_list = list(notes)
     if len(note_list) < 2:
         return None
@@ -350,7 +306,7 @@ def osu_content_stack_metrics(content: str) -> dict[str, float]:
 
 
 def format_beatmap_metrics(metrics: BeatmapMetrics, *, target_sr: float | None = None) -> str:
-    """Format a compact single-line summary of rosu_pp_py SR, PP, and peak strains."""
+    """Format a compact single-line summary of rosu-pp SR, PP, and peak strains."""
     sr_delta = ""
     if target_sr is not None and math.isfinite(target_sr):
         sr_delta = f" (target {target_sr:.2f}★, delta {metrics.stars - target_sr:+.2f}★)"
@@ -367,10 +323,10 @@ def calculate_difficulty(
         path: Optional[str] = None,
         speed: float = 1.0,
 ) -> Optional[float]:
-    """Calculate the star rating of a beatmap using rosu_pp_py.
+    """Calculate the star rating of an osu!standard beatmap using rosu-pp.
 
     Provide either `content` (the .osu file content as a string) or `path`
-    (path to the .osu file). Mirrors the rosu.Beatmap(content=..., path=...) API.
+    (path to the .osu file).
 
     Args:
         content: The .osu file content as a string.
@@ -381,20 +337,15 @@ def calculate_difficulty(
         Star rating, or None if calculation fails.
     """
     try:
-        import rosu_pp_py as rosu
-
         if content is not None:
-            rosu_map = rosu.Beatmap(content=content)
+            osu = content
         elif path is not None:
-            rosu_map = rosu.Beatmap(path=str(path))
+            osu = Path(path).read_bytes()
         else:
             raise ValueError("Either 'content' or 'path' must be provided")
 
-        rosu_diff = rosu.Difficulty()
-        if speed != 1.0:
-            rosu_diff.set_clock_rate(clock_rate=float(speed))
-        attrs = rosu_diff.calculate(rosu_map)
-        return round(attrs.stars, 2)
+        [rating] = rosu_blood.rate_beatmap(osu, clock_rates=(float(speed),))
+        return round(rating.stars, 2)
     except Exception as e:
         source = path if path is not None else "<content>"
         print(f"Failed to calculate difficulty for beatmap {source}: {e}")

@@ -1,0 +1,358 @@
+/// Hit objects with their timing and slider geometry worked out, and stacking.
+namespace rosu
+
+const STACK_DISTANCE: f32 = 3.0
+const TAIL_LENIENCY: f64 = 36.0
+
+@derive(Copy, Eq)
+pub enum NestedKind { Tick, Repeat, Tail }
+
+@derive(Copy)
+pub struct Nested {
+    pub pos: Pos
+    pub start_time: f64
+    pub kind: NestedKind
+}
+
+@derive(Copy)
+pub struct Object {
+    pub pos: Pos
+    pub start_time: f64
+    pub end_time: f64
+    pub kind: HitKind
+    /// Where the object is left: the slider tail, otherwise `pos`.
+    pub end_pos: Pos
+    /// Sliders only: the far end of the path, and the nested object before the last one.
+    pub path_end_pos: Pos
+    pub before_last_pos: Pos
+    pub span_count: f64
+    pub repeat_count: u64
+    /// Sliders only: ranges into the arrays of `Objects`.
+    pub path_lo: u64
+    pub path_hi: u64
+    pub lengths_lo: u64
+    pub lengths_hi: u64
+    pub nested_lo: u64
+    pub nested_hi: u64
+    /// These two depend on the clock rate; see `stack_objects`.
+    pub stack_height: i32
+    pub stack_offset: Pos
+}
+
+/// Every object of a map. Slider data sits in shared arrays rather than in each slider.
+pub struct Objects {
+    pub items: Vec<Object>
+    pub nested: Vec<Nested>
+    pub path: Vec<Pos>
+    pub lengths: Vec<f64>
+    pub n_circles: u64 = 0
+    pub n_sliders: u64 = 0
+    pub n_spinners: u64 = 0
+    pub max_combo: u64 = 0
+}
+
+fn Object.is_slider(o: Object) -> bool { o.kind == .Slider }
+fn Object.is_spinner(o: Object) -> bool { o.kind == .Spinner }
+fn Object.stacked_pos(o: Object) -> Pos { o.pos.add(o.stack_offset) }
+
+pub fn build_objects(map: Beatmap) -> Objects {
+    let objs = Objects { items: Vec.with_capacity(map.hit_objects.len()), nested: [], path: [], lengths: [] }
+    let buf = CurveBuf.new()
+    for h in map.hit_objects {
+        let o = Object {
+            pos: h.pos
+            start_time: h.start_time
+            end_time: h.start_time + h.duration
+            kind: h.kind
+            end_pos: h.pos
+            path_end_pos: h.pos
+            before_last_pos: h.pos
+            span_count: 0.0
+            repeat_count: 0
+            path_lo: 0
+            path_hi: 0
+            lengths_lo: 0
+            lengths_hi: 0
+            nested_lo: 0
+            nested_hi: 0
+            stack_height: 0
+            stack_offset: Pos.zero()
+        }
+        objs.max_combo += 1
+        match h.kind {
+            .Circle => { objs.n_circles += 1 }
+            .Spinner => { objs.n_spinners += 1 }
+            .Slider => {
+                objs.n_sliders += 1
+                build_slider(map, map.sliders[h.slider], mut o, mut objs, mut buf)
+                objs.max_combo += o.nested_hi - o.nested_lo
+            }
+        }
+        objs.items.push(o)
+    }
+    objs
+}
+
+priv fn build_slider(map: Beatmap, slider: Slider, mut o: Object, mut objs: Objects, mut buf: CurveBuf) {
+    build_curve(map.anchors[slider.anchors_lo..slider.anchors_hi], slider, mut buf)
+    let dist = buf.lengths[buf.lengths.len() - 1]
+    let spans = slider.span_count
+    let span_count = spans.to_f64()
+
+    let beat_len = beat_len_at(map.timing_points, o.start_time)
+    let point = difficulty_point_at(map.difficulty_points, o.start_time)
+    let sv = point.slider_velocity
+    // osu! goes through a 32 bit beat length here, and maps depend on the rounding.
+    let bpm_multiplier = std.f32.clamp((100.0 / sv).to_f32(), 10.0, 10000.0).to_f64() / 100.0
+    let velocity = 100.0 * map.slider_multiplier / (beat_len * bpm_multiplier)
+
+    o.end_time = o.start_time + span_count * dist / velocity
+    let span_duration = (o.end_time - o.start_time) / span_count
+
+    // Up to format v7, ticks were spaced as if the slider velocity were 1.
+    let spacing = if map.version < 8 { 1.0 / sv } else { 1.0 }
+    let tick_dist = if point.generate_ticks {
+        velocity * beat_len / map.slider_tick_rate * spacing
+    } else {
+        std.f64.INFINITY
+    }
+    let len = fmin(100000.0, dist)
+    tick_dist = fclamp(tick_dist, 0.0, len)
+    let last_tick_at = len - velocity * 10.0
+
+    let path = buf.path.view_of()
+    let lengths = buf.lengths.view_of()
+    let tail = o.pos.add(position_at(path, lengths, if spans % 2 == 1 { 1.0 } else { 0.0 }))
+
+    let lo = objs.nested.len()
+    for span in 0..spans {
+        let reversed = span % 2 == 1
+        let span_start = o.start_time + span.to_f64() * span_duration
+        let first = objs.nested.len()
+        let d = tick_dist
+        while d > 0.0 && d <= len && !(d >= last_tick_at) {
+            let progress = d / len
+            let time_progress = if reversed { 1.0 - progress } else { progress }
+            objs.nested.push(Nested {
+                pos: o.pos.add(position_at(path, lengths, progress))
+                start_time: span_start + time_progress * span_duration
+                kind: .Tick
+            })
+            d += tick_dist
+        }
+        if reversed { reverse_from(mut objs.nested, first) }
+        if span + 1 < spans {
+            objs.nested.push(Nested {
+                pos: o.pos.add(position_at(path, lengths, if reversed { 0.0 } else { 1.0 }))
+                start_time: o.start_time + (span + 1).to_f64() * span_duration
+                kind: .Repeat
+            })
+            o.repeat_count += 1
+        }
+    }
+    objs.nested.push(Nested { pos: tail, start_time: o.start_time + span_count * span_duration, kind: .Tail })
+    let hi = objs.nested.len()
+    sort_nested(mut objs.nested, lo, hi)
+
+    o.span_count = span_count
+    o.nested_lo = lo
+    o.nested_hi = hi
+    o.end_pos = tail
+    o.path_end_pos = tail
+    if o.repeat_count % 2 == 1 {
+        for i in lo..hi {
+            if objs.nested[i].kind == .Repeat {
+                o.path_end_pos = objs.nested[i].pos
+                break
+            }
+        }
+    }
+    if hi - lo >= 2 { o.before_last_pos = objs.nested[hi - 2].pos }
+
+    o.path_lo = objs.path.len()
+    objs.path.append_copy(buf.path)
+    o.path_hi = objs.path.len()
+    o.lengths_lo = objs.lengths.len()
+    objs.lengths.append_copy(buf.lengths)
+    o.lengths_hi = objs.lengths.len()
+}
+
+priv fn reverse_from(mut v: Vec<Nested>, from: u64) {
+    let n = v.len() - from
+    for k in 0..n / 2 { v.swap(from + k, from + n - 1 - k) }
+}
+
+// ---- Sorting nested objects ----
+//
+// C#'s `List.Sort` is not stable, and on very short sliders several nested objects start at
+// the same time. The order it leaves them in affects difficulty, so it is reproduced here.
+
+priv fn nested_less(v: Vec<Nested>, a: u64, b: u64) -> bool {
+    order_key(v[a].start_time) < order_key(v[b].start_time)
+}
+
+priv fn swap_if_greater(mut v: Vec<Nested>, a: u64, b: u64) {
+    if a != b && nested_less(v, b, a) { v.swap(a, b) }
+}
+
+/// Sorts `v[lo..hi]`.
+priv fn sort_nested(mut v: Vec<Nested>, lo: u64, hi: u64) {
+    if hi - lo < 2 { return }
+    let log2: u64 = 0
+    let n = hi - lo
+    while n > 1 {
+        n = n / 2
+        log2 += 1
+    }
+    intro_sort(mut v, lo, hi - 1, 2 * log2)
+}
+
+/// Sorts `v[lo..=last]`.
+priv fn intro_sort(mut v: Vec<Nested>, lo: u64, last: u64, depth: u64) {
+    let hi = last
+    let limit = depth
+    while hi > lo {
+        let size = hi - lo + 1
+        if size <= 16 {
+            if size == 2 {
+                swap_if_greater(mut v, lo, hi)
+            } else if size == 3 {
+                swap_if_greater(mut v, lo, hi - 1)
+                swap_if_greater(mut v, lo, hi)
+                swap_if_greater(mut v, hi - 1, hi)
+            } else {
+                for i in lo + 1..hi + 1 {
+                    let j = i
+                    while j > lo && nested_less(v, j, j - 1) {
+                        v.swap(j, j - 1)
+                        j -= 1
+                    }
+                }
+            }
+            return
+        }
+        if limit == 0 {
+            heap_sort(mut v, lo, size)
+            return
+        }
+        limit -= 1
+        let p = partition_nested(mut v, lo, hi)
+        intro_sort(mut v, p + 1, hi, limit)
+        hi = p - 1
+    }
+}
+
+priv fn partition_nested(mut v: Vec<Nested>, lo: u64, hi: u64) -> u64 {
+    let mid = lo + (hi - lo) / 2
+    swap_if_greater(mut v, lo, mid)
+    swap_if_greater(mut v, lo, hi)
+    swap_if_greater(mut v, mid, hi)
+    v.swap(mid, hi - 1)
+    let pivot = hi - 1
+    let left = lo
+    let right = pivot
+    while left < right {
+        left += 1
+        while nested_less(v, left, pivot) { left += 1 }
+        right -= 1
+        while nested_less(v, pivot, right) { right -= 1 }
+        if left >= right { break }
+        v.swap(left, right)
+    }
+    v.swap(left, hi - 1)
+    left
+}
+
+priv fn heap_sort(mut v: Vec<Nested>, lo: u64, n: u64) {
+    for k in 0..n / 2 { sift_down(mut v, lo, n / 2 - k, n) }
+    for k in 0..n - 1 {
+        let i = n - k
+        v.swap(lo, lo + i - 1)
+        sift_down(mut v, lo, 1, i - 1)
+    }
+}
+
+/// `root` counts from 1 within `v[lo..lo + n]`.
+priv fn sift_down(mut v: Vec<Nested>, lo: u64, root: u64, n: u64) {
+    let i = root
+    while i <= n / 2 {
+        let child = 2 * i
+        if child < n && nested_less(v, lo + child - 1, lo + child) { child += 1 }
+        if !nested_less(v, lo + i - 1, lo + child - 1) { return }
+        v.swap(lo + i - 1, lo + child - 1)
+        i = child
+    }
+}
+
+// ---- Stacking ----
+
+/// Moves overlapping objects apart the way the game draws them. `threshold` is how close in
+/// time they have to be, `scale` the circle scale. Can be called again for another rate.
+pub fn stack_objects(mut objs: Objects, version: i32, threshold: f64, scale: f32) {
+    for i in 0..objs.items.len() { objs.items[i].stack_height = 0 }
+    if version >= 6 { stack_new(mut objs.items, threshold) } else { stack_old(mut objs.items, threshold) }
+    for i in 0..objs.items.len() {
+        let offset = objs.items[i].stack_height.to_f32() * scale * -6.4
+        objs.items[i].stack_offset = Pos { x: offset, y: offset }
+    }
+}
+
+priv fn stack_new(mut o: Vec<Object>, threshold: f64) {
+    let count = o.len()
+    for k in 1..count {
+        // Backwards, so that interleaved stacks each start from their last object.
+        let i = count - k
+        if o[i].stack_height != 0 || o[i].is_spinner() { continue }
+        let base = i
+        let n = i
+        if o[i].kind == .Circle {
+            while n > 0 {
+                n -= 1
+                if o[n].is_spinner() { continue }
+                if o[base].start_time - o[n].end_time > threshold { break }
+                if o[n].is_slider() && o[n].end_pos.distance(o[base].pos) < STACK_DISTANCE {
+                    // Circles under a slider's end go below it instead: down and right.
+                    let offset = o[base].stack_height - o[n].stack_height + 1
+                    for j in n + 1..i + 1 {
+                        if o[n].end_pos.distance(o[j].pos) < STACK_DISTANCE { o[j].stack_height -= offset }
+                    }
+                    break
+                }
+                if o[n].pos.distance(o[base].pos) < STACK_DISTANCE {
+                    o[n].stack_height = o[base].stack_height + 1
+                    base = n
+                }
+            }
+        } else {
+            while n > 0 {
+                n -= 1
+                if o[n].is_spinner() { continue }
+                if o[base].start_time - o[n].start_time > threshold { break }
+                if o[n].end_pos.distance(o[base].pos) < STACK_DISTANCE {
+                    o[n].stack_height = o[base].stack_height + 1
+                    base = n
+                }
+            }
+        }
+    }
+}
+
+/// Stacking for maps older than format v6.
+priv fn stack_old(mut o: Vec<Object>, threshold: f64) {
+    for i in 0..o.len() {
+        if o[i].stack_height != 0 && !o[i].is_slider() { continue }
+        let start_time = o[i].end_time
+        let under_slider: i32 = 0
+        for j in i + 1..o.len() {
+            if o[j].start_time - threshold > start_time { break }
+            if o[j].pos.distance(o[i].pos) < STACK_DISTANCE {
+                o[i].stack_height += 1
+                start_time = o[j].start_time
+            } else if o[j].pos.distance(o[i].path_end_pos) < STACK_DISTANCE {
+                under_slider += 1
+                o[j].stack_height -= under_slider
+                start_time = o[j].start_time
+            }
+        }
+    }
+}

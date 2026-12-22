@@ -1,0 +1,54 @@
+/// Tests that need no Rust. tests/test_rosu_parity.py compares whole maps with rosu-pp.
+namespace rosu
+
+const HEADER: str = "osu file format v14\n\n[Difficulty]\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.6\nSliderTickRate:1\n\n[TimingPoints]\n0,300,4,1,0,100,1,0\n\n[HitObjects]\n"
+
+const MIXED: str = "100,100,1000,1,0\n400,300,1150,1,0\n100,300,1300,2,0,B|200:200|300:300,2,160\n256,192,2400,1,0\n256,192,2475,1,0\n300,200,2550,1,0\n60,60,2700,6,0,P|120:0|180:60,1,140\n400,80,3200,1,0\n"
+
+fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-12 * b.abs() }
+
+fn map_of(objects: str) -> Beatmap { decode(std.bytes.of_str("${HEADER}${objects}").view_of()) }
+
+/// The status, and the numbers for one clock rate.
+fn rate_text(text: str, size: u64) -> (i32, Vec<f64>) {
+    let out = Vec.filled<f64>(size, 0.0)
+    let rates: Vec<f64> = [1.0]
+    let status = calculate(std.bytes.of_str(text).view_of(), true, false, rates.view_of(), mut out[..])
+    (status, out)
+}
+
+test "a mixed map rates as in rosu-pp" {
+    let (status, out) = rate_text("${HEADER}${MIXED}", FIELDS)
+    assert status == OK
+    assert close(out[0], 1.3580469992518818)
+    assert close(out[1], 0.6020538602529512)
+    assert close(out[2], 0.721196585722698)
+    assert out[5] == 2.0
+    assert out[7] == 11.0
+    assert close(out[8], 22.784062352516493)
+}
+
+test "other game modes are refused" {
+    assert rate_text("osu file format v14\n[General]\nMode: 3\n", FIELDS).0 == UNSUPPORTED_MODE
+}
+
+test "an output buffer of the wrong size is refused" {
+    assert rate_text(HEADER, FIELDS - 1).0 == BAD_ARGUMENTS
+}
+
+test "bad lines are skipped and the rest of the map is kept" {
+    let map = map_of("garbage\n100,100,abc,1,0\n100,100,1000,1,0\n// 1,1,1,1,0\n999999,5,100,1,0\n")
+    assert map.hit_objects.len() == 1
+}
+
+test "Unicode spaces around numbers are trimmed" {
+    // An ideographic space and a no-break space.
+    let map = map_of("100,100,\u{3000}1000\u{a0},1,0\n")
+    assert map.hit_objects.len() == 1
+    assert map.hit_objects[0].start_time == 1000.0
+}
+
+test "objects are sorted by time" {
+    let map = map_of("1,1,2000,1,0\n2,2,1000,1,0\n")
+    assert map.hit_objects[0].start_time == 1000.0
+}
