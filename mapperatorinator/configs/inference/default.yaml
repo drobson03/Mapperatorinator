@@ -49,6 +49,8 @@ do_sample: true         # Use sampling
 num_beams: 1            # Number of beams for beam search
 super_timing: true      # Use super timing generator (slow but accurate timing)
 merge_redundant_redlines: true # Drop generated red lines that don't move any beat (same/double/half BPM on the same grid)
+refine_timing_audio: true # Phase-lock generated redlines directly to 2ms percussive / drum-stem audio onsets
+export_osz_zero_delay_ogg: true # Transcode MP3s with LAME priming delay to zero-delay OGG inside exported .osz files
 add_breaks: true        # Write break periods into gaps between objects
 break_min_gap_ms: 5000  # Minimum gap between objects (ms) that gets a break period
 timer_num_beams: 1        # Number of beams for beam search
@@ -59,6 +61,8 @@ use_server: false        # Use server for optimized multiprocess inference (adds
 max_batch_size: 16       # Maximum batch size for inference
 fast_decoder_loop: false # Replace HF generate with a CUDA-graph decode loop; ~2-6x faster decode (fp16/bf16 > fp32), quality-equivalent. Requires CUDA; falls back to the stock loop where unsupported.
 super_timing_fast_loop: false # Generate super timing one overlapping window at a time instead of batching all iterations; slower but uses less VRAM
+window_candidates: 1      # Batched Best-of-K continuations per MAP window scored by the playability verifier before committing to lookback
+playability_guardrails: false # Online decode-time physics guardrails on TIME_SHIFT and POS logits during MAP generation
 resnap_events: true      # Resnap events to the timing after generation
 snap_near_perfect_overlaps: true  # Snap nearly overlapping positions to each other
 

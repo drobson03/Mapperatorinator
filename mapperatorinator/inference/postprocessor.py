@@ -15,6 +15,7 @@ from mapperatorinator.inference.config import InferenceConfig
 from mapperatorinator.inference.slider_path import SliderPath
 from mapperatorinator.inference.timing_points_change import TimingPointsChange, sort_timing_points
 from mapperatorinator.inference.timing_merge import merge_redundant_redlines
+from mapperatorinator.inference.timing_refine import refine_timing_with_audio
 from mapperatorinator.beatmap.events import get_groups, Group, BEAT_TYPES, TIMED_EVENTS
 from mapperatorinator.tokenizer import Event, EventType
 
@@ -114,6 +115,7 @@ class Postprocessor(object):
         self.start_time = args.start_time
         self.end_time = args.end_time
         self.snap_near_perfect_overlaps_enabled = args.snap_near_perfect_overlaps
+        self.export_osz_zero_delay_ogg = bool(getattr(args, "export_osz_zero_delay_ogg", True))
 
         self.logger = logging.getLogger(__name__) if logger is None else logger.getChild(__name__)
 
@@ -394,16 +396,84 @@ class Postprocessor(object):
         with open(output_path, "w", encoding='utf-8-sig') as osu_file:
             osu_file.write(result)
 
-    def export_osz(self, output_path: str, osu_content: str, osu_filename: str, audio_path: str, background_path: str = None):
+    @staticmethod
+    def _mp3_has_priming_delay(audio_path: str) -> bool:
+        import subprocess
+        if not str(audio_path).lower().endswith(".mp3"):
+            return False
+        try:
+            out = subprocess.check_output(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=start_time",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            return float(out) > 0.002
+        except Exception:
+            return False
+
+    def export_osz(
+        self,
+        output_path: str,
+        osu_content: str,
+        osu_filename: str,
+        audio_path: str,
+        background_path: str = None,
+        zero_delay_ogg: Optional[bool] = None,
+    ):
+        import re
+        import subprocess
+        import tempfile
+
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        use_ogg = self.export_osz_zero_delay_ogg if zero_delay_ogg is None else bool(zero_delay_ogg)
+        pack_audio_path = audio_path
+        pack_audio_name = os.path.basename(audio_path)
+        pack_osu = osu_content
+        tmp_ogg = None
 
-        with zipfile.ZipFile(output_path, 'w') as zipf:
-            zipf.writestr(osu_filename, osu_content)
-            zipf.write(audio_path, os.path.basename(audio_path))
+        if use_ogg and self._mp3_has_priming_delay(audio_path):
+            try:
+                fd, tmp_ogg = tempfile.mkstemp(suffix=".ogg")
+                os.close(fd)
+                subprocess.check_call(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-i", str(audio_path),
+                        "-vn", "-c:a", "libvorbis", "-q:a", "7",
+                        tmp_ogg,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                pack_audio_path = tmp_ogg
+                pack_audio_name = os.path.splitext(pack_audio_name)[0] + ".ogg"
+                pack_osu = re.sub(
+                    r"(?m)^AudioFilename:\s*.*$",
+                    f"AudioFilename: {pack_audio_name}",
+                    osu_content,
+                    count=1,
+                )
+            except Exception:
+                if tmp_ogg and os.path.exists(tmp_ogg):
+                    os.unlink(tmp_ogg)
+                tmp_ogg = None
 
-            # Add background image if provided and exists
-            if background_path and os.path.exists(background_path):
-                zipf.write(background_path, os.path.basename(background_path))
+        try:
+            with zipfile.ZipFile(output_path, 'w') as zipf:
+                zipf.writestr(osu_filename, pack_osu)
+                zipf.write(pack_audio_path, pack_audio_name)
+
+                # Add background image if provided and exists
+                if background_path and os.path.exists(background_path):
+                    zipf.write(background_path, os.path.basename(background_path))
+        finally:
+            if tmp_ogg and os.path.exists(tmp_ogg):
+                os.unlink(tmp_ogg)
 
     @staticmethod
     def set_volume(time: timedelta, volume: int, timing: list[TimingPoint]) -> list[TimingPoint]:
@@ -562,6 +632,10 @@ class Postprocessor(object):
     @staticmethod
     def merge_redundant_redlines(timing_points, marker_times, **kwargs):
         return merge_redundant_redlines(timing_points, marker_times, **kwargs)
+
+    @staticmethod
+    def refine_timing_with_audio(timing_points, audio, sample_rate=16000, **kwargs):
+        return refine_timing_with_audio(timing_points, audio, sample_rate, **kwargs)
 
     @staticmethod
     def timing_point_at(time: timedelta, timing_points: list[TimingPoint]) -> TimingPoint:

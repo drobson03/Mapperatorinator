@@ -469,6 +469,9 @@ def generate(
             timing = postprocessor.merge_redundant_redlines(
                 timing, postprocessor.beat_marker_times(timing_events),
                 end_ms=len(audio) / args.train.data.sample_rate * 1000.0)
+        if getattr(args, "refine_timing_audio", True):
+            timing = postprocessor.refine_timing_with_audio(
+                timing, audio, sample_rate=args.train.data.sample_rate)
         extra_in_context[ContextType.TIMING] = timing
         if ContextType.TIMING in output_type:
             output_type.remove(ContextType.TIMING)
@@ -489,6 +492,9 @@ def generate(
             timing = postprocessor.merge_redundant_redlines(
                 timing, postprocessor.beat_marker_times(timing_events),
                 end_ms=len(audio) / args.train.data.sample_rate * 1000.0)
+        if getattr(args, "refine_timing_audio", True):
+            timing = postprocessor.refine_timing_with_audio(
+                timing, audio, sample_rate=args.train.data.sample_rate)
         extra_in_context[ContextType.TIMING] = timing
         if ContextType.TIMING in output_type:
             output_type.remove(ContextType.TIMING)

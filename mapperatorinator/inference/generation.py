@@ -4,7 +4,7 @@ Used directly by the processor and by the inference server process; compiled_dec
 import time
 import torch
 
-from transformers import LogitsProcessorList, ClassifierFreeGuidanceLogitsProcessor, TemperatureLogitsWarper
+from transformers import LogitsProcessor, LogitsProcessorList, ClassifierFreeGuidanceLogitsProcessor, TemperatureLogitsWarper
 from transformers.modeling_outputs import BaseModelOutput
 
 from mapperatorinator.event import EventType, ContextType, MILISECONDS_PER_STEP
@@ -180,6 +180,23 @@ def model_precompute_encoder(model, model_kwargs, *, audio_path: str | None = No
     return hidden, stats
 
 
+class _PlayabilityHFLogitsProcessor(LogitsProcessor):
+    """Adapter running PlayabilityGuardrail inside HF model.generate()."""
+
+    def __init__(self, guardrail):
+        self.guardrail = guardrail
+        self._initialized = False
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        if not self._initialized:
+            self.guardrail.init_from_prompt(input_ids)
+            self._initialized = True
+        else:
+            self.guardrail.update(input_ids[:, -1:])
+        out = scores.clone()
+        return self.guardrail.apply(out)
+
+
 @torch.no_grad()
 def model_generate(model, tokenizer, model_kwargs, generate_kwargs):
     # To device
@@ -204,11 +221,14 @@ def model_generate(model, tokenizer, model_kwargs, generate_kwargs):
     lookback_time = generate_kwargs.pop('lookback_time', 0.0)
     lookahead_time = generate_kwargs.pop('lookahead_time', 0.0)
     context_type = generate_kwargs.pop('context_type', None)
+    playability_guardrail = generate_kwargs.pop('playability_guardrail', None)
     if context_type is not None:
         context_type = ContextType(context_type)  # Convert to ContextType enum
 
     # Create the logits processors
     logits_processor_list = build_logits_processors(tokenizer, cfg_scale, timeshift_bias, temperature, lookback_time)
+    if playability_guardrail is not None:
+        logits_processor_list.append(_PlayabilityHFLogitsProcessor(playability_guardrail))
 
     # Prepare cache
     cache = get_cache(model, batch_size, generate_kwargs.get('num_beams', 1), cfg_scale)

@@ -14,4 +14,6 @@ snap_near_perfect_overlaps: false
 # Fast inference: confirmed working on this model
 fast_decoder_loop: true
 super_timing_fast_loop: false  # Batch all timing iterations together; true decodes them one by one (slower, less VRAM)
+window_candidates: 4           # Score 4 batched continuations per MAP window on playability before committing to lookback
+playability_guardrails: true   # Soft online physics guardrails against slider-tail teleports, OOB anchors, and buzz-sliders
 precision: 'bf16'

@@ -14,6 +14,11 @@ from tqdm import tqdm
 from mapperatorinator.inference.config import InferenceConfig
 from mapperatorinator.inference.compiled_decode import clear_decoder_cache, model_generate_compiled
 from mapperatorinator.inference.generation import model_generate, model_forward, precompute_encoder_outputs
+from mapperatorinator.inference.playability import (
+    PlayabilityGuardrail,
+    events_to_window_objects,
+    select_best_window_candidate,
+)
 from mapperatorinator.inference.server import InferenceClient
 from mapperatorinator.beatmap.parser import OsuParser
 from mapperatorinator.beatmap.events import update_event_times, get_hitsounded_status
@@ -110,6 +115,9 @@ class Processor(object):
         # inference.py disables it on other devices. When the model is an
         # InferenceClient this flag lives on the server instead.
         self.fast_decoder_loop = args.fast_decoder_loop
+        self.window_candidates = max(1, int(getattr(args, "window_candidates", 1) or 1))
+        self.playability_guardrails = bool(getattr(args, "playability_guardrails", False))
+        self.data_cfg = args.train.data
         self.last_generation_stats: dict[str, float | int] | None = None
 
     def _generate_kwargs(self, **generate_kwargs: Any) -> dict[str, Any]:
@@ -131,14 +139,23 @@ class Processor(object):
         if isinstance(self.model, InferenceClient):
             response = self.model.generate(model_kwargs, generate_kwargs2)
             return response, getattr(self.model, "last_generation_stats", None)
-        # Batch-1 requests with precomputed encoder outputs go through the fast
-        # decoder loop when enabled (it is captured for a fixed batch size and
-        # cannot do beam search). With an InferenceClient the equivalent dispatch
-        # happens on the server.
-        if (self.fast_decoder_loop
-                and isinstance(model_kwargs.get('encoder_outputs'), torch.Tensor)
-                and model_kwargs['encoder_outputs'].shape[0] == 1
-                and self.num_beams == 1):
+        # Precomputed encoder outputs go through the CUDA-graph fast decoder loop
+        # when enabled (fixed batch size, no beam search). Batched requests (e.g.
+        # window_candidates > 1) are supported when CFG is off and prompts are unpadded.
+        enc_out = model_kwargs.get('encoder_outputs')
+        dec_ids = model_kwargs.get('decoder_input_ids')
+        can_compiled_batch = (
+            isinstance(enc_out, torch.Tensor)
+            and (
+                enc_out.shape[0] == 1
+                or (
+                    self.cfg_scale <= 1.0
+                    and isinstance(dec_ids, torch.Tensor)
+                    and not dec_ids.eq(self.tokenizer.pad_id).any().item()
+                )
+            )
+        )
+        if self.fast_decoder_loop and can_compiled_batch and self.num_beams == 1:
             return model_generate_compiled(self.model, self.tokenizer, model_kwargs, generate_kwargs2)
         return model_generate(self.model, self.tokenizer, model_kwargs, generate_kwargs2)
 
@@ -194,6 +211,12 @@ class Processor(object):
             inputs["enc_hidden_cache"] = enc_hidden_cache
         if not self.parallel and audio_path is not None:
             inputs["audio_path"] = audio_path
+        if not self.parallel:
+            inputs["generation_config"] = generation_config
+            if extra_in_context is not None and ContextType.TIMING in extra_in_context and isinstance(extra_in_context[ContextType.TIMING], list):
+                inputs["timing_points"] = extra_in_context[ContextType.TIMING]
+            elif beatmap_path and ContextType.TIMING in (in_context or []):
+                inputs["timing_points"] = [tp for tp in Beatmap.from_path(Path(beatmap_path)).timing_points if tp.parent is None]
 
         generate_func = self.generate_parallel if self.parallel else self.generate_sequential
         self._reset_generation_stats()
@@ -442,6 +465,8 @@ class Processor(object):
             req_special_tokens: list[str],
             enc_hidden_cache: Optional[dict[str, torch.Tensor]] = None,
             audio_path: Optional[str] = None,
+            generation_config: Optional[GenerationConfig] = None,
+            timing_points: Optional[list[TimingPoint]] = None,
             verbose: bool = True,
     ):
         """Generate windows sequentially, reusing encoder outputs precomputed in a
@@ -490,12 +515,38 @@ class Processor(object):
                 print(f"Encoder precompute: {_time.perf_counter() - t0:.2f}s "
                       f"({(_time.perf_counter() - t0) / n_windows * 1000:.1f} ms/window)")
 
+        target_sr = generation_config.difficulty if generation_config is not None else None
+        circle_size = generation_config.circle_size if generation_config is not None else None
+
         for i, context in enumerate(out_context):
             if context["finished"]:
                 continue
 
+            is_map = context["context_type"] == ContextType.MAP
+            k_cands = (
+                self.window_candidates
+                if (is_map and self.window_candidates > 1 and self.cfg_scale <= 1.0 and self.do_sample)
+                else 1
+            )
+            guardrail = (
+                PlayabilityGuardrail(
+                    self.tokenizer,
+                    self.data_cfg,
+                    self.model.device,
+                    target_sr=target_sr,
+                    circle_size=circle_size,
+                )
+                if (is_map and self.playability_guardrails and not isinstance(self.model, InferenceClient))
+                else None
+            )
+
             if verbose:
-                print(f"Generating {context['context_type'].value}")
+                extra = f" (window_candidates={k_cands}" if k_cands > 1 else ""
+                if guardrail is not None:
+                    extra = (extra + ", guardrails=on)") if extra else " (guardrails=on)"
+                elif extra:
+                    extra += ")"
+                print(f"Generating {context['context_type'].value}{extra}")
             tokens_per_second_meter = self._create_tokens_per_second_meter()
             iterator = tqdm(list(zip(range(n_windows), frame_times)), dynamic_ncols=True) if verbose else zip(range(n_windows), frame_times)
             for sequence_index, (wi, frame_time) in enumerate(iterator):
@@ -511,24 +562,65 @@ class Processor(object):
 
                 [prompt, uncond_prompt], max_len = self.pad_prompts([cond_prompt, uncond_prompt])
 
-                result, generation_stats = self.model_generate(
-                    decode_kwargs | dict(
-                        encoder_outputs=enc_hidden[wi:wi + 1],
-                        decoder_input_ids=prompt,
-                        decoder_attention_mask=prompt.ne(self.tokenizer.pad_id),
-                        negative_prompt=uncond_prompt,
-                        negative_prompt_attention_mask=uncond_prompt.ne(self.tokenizer.pad_id) if uncond_prompt is not None else None,
-                    ),
+                if k_cands > 1:
+                    enc_in = enc_hidden[wi:wi + 1].expand(k_cands, -1, -1).contiguous()
+                    prompt_in = prompt.expand(k_cands, -1).contiguous()
+                    mask_in = prompt_in.ne(self.tokenizer.pad_id)
+                else:
+                    enc_in = enc_hidden[wi:wi + 1]
+                    prompt_in = prompt
+                    mask_in = prompt.ne(self.tokenizer.pad_id)
+
+                gen_call_kwargs = dict(
                     lookback_time=self.lookback_time if trim_lookback else 0,
                     lookahead_time=self.lookahead_time if trim_lookahead else 0,
                     context_type=context["context_type"].value,
+                )
+                if guardrail is not None:
+                    guardrail.set_window_timing(frame_time, timing_points)
+                    gen_call_kwargs["playability_guardrail"] = guardrail
+
+                result, generation_stats = self.model_generate(
+                    decode_kwargs | dict(
+                        encoder_outputs=enc_in,
+                        decoder_input_ids=prompt_in,
+                        decoder_attention_mask=mask_in,
+                        negative_prompt=uncond_prompt,
+                        negative_prompt_attention_mask=uncond_prompt.ne(self.tokenizer.pad_id) if uncond_prompt is not None else None,
+                    ),
+                    **gen_call_kwargs,
                 )
                 self._record_generation_stats(generation_stats)
                 if verbose:
                     self._update_tokens_per_second_meter(iterator, tokens_per_second_meter, generation_stats)
 
-                # Only support batch size 1
-                predicted_tokens = result[0, max_len:].cpu()
+                if k_cands > 1:
+                    # Score all K continuations against recent committed history before locking into lookback
+                    s_hist, e_hist = self._get_events_time_range(
+                        context["event_times"],
+                        max(0.0, frame_time - 1000.0),
+                        frame_time + self.miliseconds_per_sequence,
+                    )
+                    history_objs = events_to_window_objects(context["events"][s_hist:e_hist], self.data_cfg)
+                    cand_objs = []
+                    for cand_idx in range(k_cands):
+                        cand_events = self._decode_trimmed_candidate(
+                            result[cand_idx, max_len:].cpu(),
+                            context["context_type"],
+                            frame_time,
+                            trim_lookback,
+                            trim_lookahead,
+                        )
+                        cand_objs.append(events_to_window_objects(cand_events, self.data_cfg))
+                    best_idx, _ = select_best_window_candidate(
+                        history_objs,
+                        cand_objs,
+                        target_sr=target_sr,
+                        circle_size=circle_size,
+                    )
+                    predicted_tokens = result[best_idx, max_len:].cpu()
+                else:
+                    predicted_tokens = result[0, max_len:].cpu()
                 self.add_predicted_tokens_to_context(context, predicted_tokens, frame_time, trim_lookback, trim_lookahead)
 
     def generate_parallel(
@@ -948,6 +1040,50 @@ class Processor(object):
 
         return cond_tokens
 
+    def _trim_predicted_tokens(
+            self,
+            predicted_tokens,
+            context_type: ContextType,
+            trim_lookback: bool = False,
+            trim_lookahead: bool = False,
+    ):
+        # Truncate at pad_id for rows finished early in batched decoding
+        pad_id = getattr(self.tokenizer, "pad_id", None)
+        if pad_id is not None and len(predicted_tokens) > 0:
+            pad_pos = (predicted_tokens == pad_id).nonzero(as_tuple=False)
+            if len(pad_pos) > 0:
+                predicted_tokens = predicted_tokens[:int(pad_pos[0].item())]
+
+        # Trim prompt and eos tokens
+        while len(predicted_tokens) > 0 and (
+                predicted_tokens[-1] == self.tokenizer.eos_id or
+                (context_type in self.tokenizer.context_eos and
+                 predicted_tokens[-1] == self.tokenizer.context_eos[context_type])):
+            predicted_tokens = predicted_tokens[:-1]
+
+        if len(predicted_tokens) > 0 and ((trim_lookahead and predicted_tokens[-1] in self.lookahead_time_range) or
+                                          (trim_lookback and predicted_tokens[-1] in self.lookback_time_range)):
+            predicted_tokens = predicted_tokens[:-1]
+
+        return predicted_tokens
+
+    def _decode_trimmed_candidate(
+            self,
+            predicted_tokens,
+            context_type: ContextType,
+            frame_time: float,
+            trim_lookback: bool = False,
+            trim_lookahead: bool = False,
+    ) -> list[Event]:
+        trimmed = self._trim_predicted_tokens(predicted_tokens, context_type, trim_lookback, trim_lookahead)
+        events = self._decode(trimmed, frame_time)
+        event_times: list[int] = []
+        update_event_times(events, event_times, frame_time + self.eos_time)
+        if trim_lookahead:
+            lookahead_time = frame_time + self.lookahead_max_time
+            self._trim_events_after_time(events, event_times, lookahead_time)
+        return events
+
     def add_predicted_tokens_to_context(
             self,
             context: dict,
@@ -956,16 +1092,12 @@ class Processor(object):
             trim_lookback: bool = False,
             trim_lookahead: bool = False
     ):
-        # Trim prompt and eos tokens
-        while len(predicted_tokens) > 0 and (
-                predicted_tokens[-1] == self.tokenizer.eos_id or
-                (context["context_type"] in self.tokenizer.context_eos and
-                 predicted_tokens[-1] == self.tokenizer.context_eos[context["context_type"]])):
-            predicted_tokens = predicted_tokens[:-1]
-
-        if len(predicted_tokens) > 0 and ((trim_lookahead and predicted_tokens[-1] in self.lookahead_time_range) or
-                                          (trim_lookback and predicted_tokens[-1] in self.lookback_time_range)):
-            predicted_tokens = predicted_tokens[:-1]
+        predicted_tokens = self._trim_predicted_tokens(
+            predicted_tokens,
+            context["context_type"],
+            trim_lookback=trim_lookback,
+            trim_lookahead=trim_lookahead,
+        )
 
         result = self._decode(predicted_tokens, frame_time)
         context["events"] += result

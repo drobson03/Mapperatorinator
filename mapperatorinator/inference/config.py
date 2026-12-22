@@ -61,6 +61,8 @@ class InferenceConfig:
     num_beams: int = 1  # Number of beams for beam search
     super_timing: bool = True  # Use super timing generator (slow but accurate timing)
     merge_redundant_redlines: bool = True  # Drop generated red lines that don't move any beat (same/double/half BPM on the same grid)
+    refine_timing_audio: bool = True  # Phase-lock generated redlines directly to 2ms percussive / drum-stem audio onsets
+    export_osz_zero_delay_ogg: bool = True  # Transcode MP3s with LAME priming delay to zero-delay OGG inside exported .osz files
     add_breaks: bool = True  # Write break periods into gaps between objects
     break_min_gap_ms: float = 5000.0  # Minimum gap between objects (ms) that gets a break period
     timer_num_beams: int = 2  # Number of beams for beam search
@@ -74,6 +76,8 @@ class InferenceConfig:
     fast_decoder_loop: bool = False  # Replace HF generate with a CUDA-graph decode loop; ~2-6x faster decode (fp16/bf16 > fp32), quality-equivalent. Requires CUDA; falls back to the stock loop where unsupported.
     super_timing_fast_loop: bool = False  # Generate super timing one overlapping window at a time instead of batching all iterations; slower but uses less VRAM.
     sr_candidates: int = 1  # Generate N map candidates (reusing timing) and pick the one closest to target rosu-pp Star Rating
+    window_candidates: int = 1  # Batched Best-of-K continuations per MAP window scored by the playability verifier before committing to lookback
+    playability_guardrails: bool = False  # Online decode-time physics guardrails on TIME_SHIFT and POS logits during MAP generation
 
     # Metadata settings
     bpm: Optional[int] = None  # Beats per minute of input audio

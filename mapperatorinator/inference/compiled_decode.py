@@ -287,6 +287,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     top_p = generate_kwargs.pop('top_p', 0.95)
     top_k = generate_kwargs.pop('top_k', 0)
     max_length = generate_kwargs.pop('max_length', 2560)
+    playability_guardrail = generate_kwargs.pop('playability_guardrail', None)
     if context_type is not None:
         context_type = ContextType(context_type)
 
@@ -366,6 +367,8 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         decoder.set_encoder_hidden(enc_hidden)  # write this window's encoder state
         if mono_mask is not None and not use_scalar_mono:
             mono_mask.init_from_prompt(decoder_input_ids)  # reset per (re)attempt
+        if playability_guardrail is not None:
+            playability_guardrail.init_from_prompt(decoder_input_ids)
 
         # 1. PREFILL (eager) — process the whole prompt, fill the cache. Must use
         # the SAME cache object the graph references so decode steps see it.
@@ -402,7 +405,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             if inline_temperature != 1.0:
                 proc_logits = last_logits / inline_temperature
             else:
-                proc_logits = last_logits.clone() if use_scalar_mono else last_logits
+                proc_logits = last_logits.clone() if (use_scalar_mono or playability_guardrail is not None) else last_logits
             if use_scalar_mono:
                 if cur_mono_active and cur_ts > ts_start:
                     proc_logits[:, ts_start:cur_ts] = -float('inf')
@@ -415,12 +418,17 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
                 # already -inf, making LookbackBiasLogitsWarper an exact mathematical no-op.
                 if not (use_scalar_mono and cur_mono_active and cur_ts >= lb_end):
                     proc_logits = lookback_warper(id_buffer[:, :cur_len], proc_logits)
+            if playability_guardrail is not None:
+                proc_logits = playability_guardrail.apply(proc_logits)
             next_token = _sample(proc_logits, do_sample, top_p, top_k, 1.0)
             if b0 > 1:
                 next_token = next_token.masked_fill(done.unsqueeze(1), pad_token_id)
 
             id_buffer[:, cur_len] = next_token.reshape(b0)
             cur_len += 1
+
+            if playability_guardrail is not None:
+                playability_guardrail.update(next_token)
 
             if b0 == 1:
                 tok_id = int(next_token.item())
