@@ -85,7 +85,7 @@ def _parse_web_beatmap_entry(
     raw_sr = float(bm_meta.get("difficultyrating") or bm_meta.get("difficulty_rating") or 0.0)
     raw_aim = float(bm_meta.get("diff_aim") or 0.0)
     raw_speed = float(bm_meta.get("diff_speed") or 0.0)
-    # Quick coarse pre-filter before Rust rosu-pp / slider parsing
+    # Quick coarse pre-filter before rosu-pp / slider parsing
     if raw_sr > 0.0 and (raw_sr < min_sr - 0.75 or raw_sr > max_sr + 0.75):
         return None
 
