@@ -237,7 +237,7 @@ def compute_placement_loss(
         ) / 128.0
         oob_sum = (head_oob.pow(2) * valid_obj * clean_weight).sum()
 
-        scale = pixel_length.clamp(min=MIN_SLIDER_SCALE_PX).unsqueeze(-1)
+        scale = pixel_length.clamp(min=MIN_SLIDER_SCALE_PX, max=1024.0).unsqueeze(-1)
         slider_oob = x1_hat.new_tensor(0.0)
         for k_idx in (2, 4, 6):
             pt = head_hat_px + scale * x1_hat[..., k_idx : k_idx + 2]

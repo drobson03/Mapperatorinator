@@ -210,6 +210,43 @@ def _extract_single_shard(
     return shard_relpath, len(records), time.time() - t0
 
 
+_WORKER_TAGS_MAP: dict[int, np.ndarray] | None = None
+
+
+def _init_shard_worker() -> None:
+    global _WORKER_TAGS_MAP
+    _WORKER_TAGS_MAP = load_beatmapset_tags_map()
+
+
+def _extract_shard_worker(args_tuple: tuple) -> tuple[str, int, float]:
+    (
+        repo_id,
+        shard_relpath,
+        out_pt_str,
+        ranked_statuses,
+        min_year,
+        max_year,
+        min_sr,
+        max_sr,
+        min_objects,
+        use_rosu,
+    ) = args_tuple
+    tags_map = _WORKER_TAGS_MAP if _WORKER_TAGS_MAP is not None else load_beatmapset_tags_map()
+    return _extract_single_shard(
+        repo_id,
+        shard_relpath,
+        Path(out_pt_str),
+        ranked_statuses=ranked_statuses,
+        min_year=min_year,
+        max_year=max_year,
+        min_sr=min_sr,
+        max_sr=max_sr,
+        min_objects=min_objects,
+        use_rosu=use_rosu,
+        tags_map=tags_map,
+    )
+
+
 def extract_web_placement_shards(
     cache_dir: str | Path,
     *,
@@ -236,22 +273,22 @@ def extract_web_placement_shards(
     if not selected:
         raise ValueError(f"No shards found for {repo_id}/{prefix} in [{shard_start}:{shard_end}]")
 
-    tags_map = load_beatmapset_tags_map()
     status_set = set(int(s) for s in ranked_statuses)
     out_paths = [cache_dir / f"{subset}_{Path(s).stem}.pt" for s in selected]
     todo = [(s, p) for s, p in zip(selected, out_paths) if not p.is_file()]
     if todo:
+        workers = max(1, min(int(download_workers), len(todo)))
         print(
             f"Streaming {len(todo)}/{len(selected)} shards from {repo_id}/{subset} "
-            f"(min_year={min_year}, sr=[{min_sr},{max_sr}], rosu={use_rosu}, workers={download_workers})...",
+            f"(min_year={min_year}, sr=[{min_sr},{max_sr}], rosu={use_rosu}, procs={workers})...",
             flush=True,
         )
         done_maps = 0
         done_shards = 0
-        with ThreadPoolExecutor(max_workers=max(1, int(download_workers))) as pool:
-            futs = [
-                pool.submit(
-                    _extract_single_shard,
+        if workers == 1:
+            tags_map = load_beatmapset_tags_map()
+            for s, p in todo:
+                s_name, n_recs, dt = _extract_single_shard(
                     repo_id,
                     s,
                     p,
@@ -264,18 +301,30 @@ def extract_web_placement_shards(
                     use_rosu=use_rosu,
                     tags_map=tags_map,
                 )
-                for s, p in todo
-            ]
-            for fut in as_completed(futs):
-                s_name, n_recs, dt = fut.result()
                 done_shards += 1
                 done_maps += n_recs
-                if done_shards % 5 == 0 or done_shards == len(todo):
-                    print(
-                        f"  extracted {done_shards}/{len(todo)} shards "
-                        f"({s_name}: +{n_recs} maps in {dt:.1f}s, total +{done_maps} maps)",
-                        flush=True,
-                    )
+                print(
+                    f"  extracted {done_shards}/{len(todo)} shards "
+                    f"({s_name}: +{n_recs} maps in {dt:.1f}s, total +{done_maps} maps)",
+                    flush=True,
+                )
+        else:
+            job_args = [
+                (repo_id, s, str(p), status_set, min_year, max_year, min_sr, max_sr, min_objects, use_rosu)
+                for s, p in todo
+            ]
+            with ProcessPoolExecutor(max_workers=workers, initializer=_init_shard_worker) as pool:
+                futs = [pool.submit(_extract_shard_worker, a) for a in job_args]
+                for fut in as_completed(futs):
+                    s_name, n_recs, dt = fut.result()
+                    done_shards += 1
+                    done_maps += n_recs
+                    if done_shards % 3 == 0 or done_shards == len(todo):
+                        print(
+                            f"  extracted {done_shards}/{len(todo)} shards "
+                            f"({s_name}: +{n_recs} maps in {dt:.1f}s, total +{done_maps} maps)",
+                            flush=True,
+                        )
     return out_paths
 
 
