@@ -9,7 +9,7 @@ import torch
 from transformers import ParakeetEncoderConfig, ParakeetEncoder, ParakeetFeatureExtractor
 from muscriptor.transcription_model import TranscriptionModel, _build_model, _ModelConfig
 from muscriptor.tokenizer.mt3 import MT3Tokenizer
-from mapperatorinator.conditioning.auxiliary import Features, Fusion, SOURCES, load_fusion, music_states, parakeet, read_fusion_sources
+from mapperatorinator.conditioning.auxiliary import Features, Fusion, SOURCES, load_fusion, music_states, parakeet, read_fusion_sources, slice_song_track
 from mapperatorinator.model.configuration_mapperatorinator import MapperatorinatorConfig, VarWhisperConfig
 from mapperatorinator.model.modeling_mapperatorinator import Mapperatorinator
 
@@ -113,6 +113,63 @@ class AuxiliaryTests(unittest.TestCase):
             load_fusion(trainable_target, directory, trainable=True)
             self.assertTrue(all(p.requires_grad for p in trainable_target.audio_fusion.parameters()))
             torch.testing.assert_close(trainable_target.audio_fusion(hidden, inputs), both)
+
+    def test_song_windows_and_cache_layout(self):
+        module = "mapperatorinator.conditioning.auxiliary"
+        names = ["parakeet", "song_stems", "song_topline", "song_vocal", "muscriptor"]
+        tracks = {}
+
+        def extract(name, device, shared, path, speed):
+            key = (name, path)
+            if key in tracks:
+                raise AssertionError(f"extracted twice: {key}")
+            tracks[key] = torch.randn(600, SOURCES[name][2]).to(torch.bfloat16).float()
+            return tracks[key], 6000.0
+
+        with TemporaryDirectory() as tmp, patch(f"{module}._extract_song_feature_track", side_effect=extract):
+            songs = [str(Path(tmp).resolve() / f"{i}.mp3") for i in range(3)]
+            for i, song in enumerate(songs):
+                Path(song).write_bytes(bytes([i]) * 100)
+            frames = torch.zeros(1, 32000)
+            starts = [-500.0, 0.0, 2500.0, 5000.0, 9000.0]
+
+            def check(store):
+                for start in starts:
+                    for song in songs:
+                        out = store(frames, audio_paths=[song], window_starts_ms=[start])
+                        for name in names:
+                            expected = slice_song_track(tracks[name, song], 6000.0, start, 32000)
+                            self.assertTrue(torch.equal(out[name][0], expected))
+
+            # Without a directory, more encoders and interleaved songs than the old 4-entry limit still extract once.
+            check(Features(names))
+            tracks.clear()
+            # With one, windows are read from the file and nothing is kept in memory.
+            store = Features(names, Path(tmp) / "cache")
+            check(store)
+            cold = Features(names, Path(tmp) / "cache", require_cached=True)
+            check(cold)
+            self.assertFalse(store._song_lru or cold._song_lru)
+
+            # A tight memory budget still keeps every encoder of the current song.
+            tracks.clear()
+            tight = Features(names, song_cache_bytes=1)
+            for song in songs[:2]:
+                for start in starts:
+                    tight(frames, audio_paths=[song], window_starts_ms=[start])
+            self.assertEqual({key[1] for key in tight._song_lru}, {songs[1]})
+
+        # Per-window caches keep the folder used before full-song tracks existed; misplaced ones are still found.
+        with TemporaryDirectory() as tmp:
+            store = Features(["muscriptor"], tmp)
+            store.providers = {"muscriptor": lambda x: torch.randn(4, 768)}
+            value = store(frames)["muscriptor"]
+            revision = SOURCES["muscriptor"][1]
+            folder = Path(tmp) / f"v1-muscriptor-{revision}"
+            self.assertEqual(len(list(folder.glob("*.safetensors"))), 1)
+            folder.rename(Path(tmp) / f"v1-song-muscriptor-{revision}")
+            cold = Features(["muscriptor"], tmp, require_cached=True)
+            self.assertTrue(torch.equal(cold(frames)["muscriptor"], value))
 
     def test_temporal_fusion_and_mlp_upgrade(self):
         torch.manual_seed(7)

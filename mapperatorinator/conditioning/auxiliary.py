@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 from torch import nn
 from torch.nn import functional as F
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from mapperatorinator.atomic_io import atomic_write, load_weights, read_manifest, save_module
@@ -258,15 +259,18 @@ def _extract_song_feature_track(name: str, device, shared, audio_path: str, spee
 
 
 def slice_song_track(
-    track: torch.Tensor,
+    track,
     song_duration_ms: float,
     start_ms: float,
     window_samples: int,
     *,
     sample_rate: int = 16000,
 ) -> torch.Tensor:
-    """Slice a fixed-length window out of a full-song feature track `(T_song, D)`."""
-    t_song, dim = track.shape
+    """Slice a fixed-length window out of a full-song feature track `(T_song, D)`.
+
+    `track` is a tensor or a safetensors slice; only the window's frames are read from the latter.
+    """
+    t_song, dim = track.shape if isinstance(track, torch.Tensor) else track.get_shape()
     if t_song == 0 or song_duration_ms <= 0.0:
         return torch.zeros(1, dim, dtype=torch.float32)
     fps = t_song / (song_duration_ms / 1000.0)
@@ -281,7 +285,7 @@ def slice_song_track(
     hi = min(t_song, end_idx)
     if lo >= hi:
         return torch.zeros(expected, dim, dtype=torch.float32)
-    chunk = track[lo:hi]
+    chunk = track[lo:hi].float()
     if pad_left > 0 or pad_right > 0:
         chunk = F.pad(chunk, (0, 0, pad_left, pad_right))
     if chunk.shape[0] != expected:
@@ -310,68 +314,94 @@ def rms(x):
 
 class Features:
     """Load frozen models lazily. A warm cache needs no auxiliary model memory."""
-    def __init__(self, names, directory=None, *, require_cached=False, song_cache_size=4):
+    def __init__(self, names, directory=None, *, require_cached=False, song_cache_bytes=2 << 30):
         self.names = tuple(names)
         self.directory = Path(directory) if directory else None
         self.require_cached = require_cached
         self.providers = {}
         self._shared = {}
+        # Full-song tracks, held in memory only when there is no cache directory to read windows from.
         self._song_lru: OrderedDict[tuple[str, str, float], tuple[torch.Tensor, float]] = OrderedDict()
-        self._song_cache_size = max(1, int(song_cache_size))
+        self._song_cache_bytes = int(song_cache_bytes)
         self._file_digests: dict[tuple[str, float], str] = {}
 
-    def _get_song_track(self, name: str, audio_path: str, speed: float, device) -> tuple[torch.Tensor, float]:
-        resolved = str(Path(audio_path).resolve())
-        speed_f = round(float(speed), 5)
-        lru_key = (name, resolved, speed_f)
-        if lru_key in self._song_lru:
-            self._song_lru.move_to_end(lru_key)
-            return self._song_lru[lru_key]
+    def _song_path(self, name: str, digest: str) -> Path:
+        # Full-song tracks of window-level encoders get their own folder, apart from their per-window caches.
+        prefix = f"v{VERSION}" if name in SONG_SOURCES else f"v{VERSION}-song"
+        return self.directory / f"{prefix}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
 
-        path = None
-        if self.directory:
-            d_key = (resolved, speed_f)
-            digest = self._file_digests.get(d_key)
-            if digest is None:
-                digest = _file_digest(resolved, speed_f)
-                self._file_digests[d_key] = digest
-            path = self.directory / f"v{VERSION}-song-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors" if name not in SONG_SOURCES else self.directory / f"v{VERSION}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
+    def _window_path(self, name: str, digest: str) -> Path:
+        path = self.directory / f"v{VERSION}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
+        if not path.is_file():
+            # Per-window features were briefly written to the full-song folder; keep reading those.
+            misplaced = self._song_path(name, digest)
+            if misplaced.is_file():
+                return misplaced
+        return path
 
-        if path and path.is_file():
-            loaded = load_file(path)
-            track = loaded["features"].float()
-            duration_ms = float(loaded["duration_ms"].item())
-        else:
-            if self.require_cached:
-                raise FileNotFoundError(f"Missing {name} song features: {path}")
-            with torch.random.fork_rng(devices=[]):
-                with torch.autocast(device_type=device.type, enabled=False):
-                    track, duration_ms = _extract_song_feature_track(name, device, self._shared, resolved, speed_f)
-            if path:
-                track_bf16 = track.to(torch.bfloat16)
-                atomic_write(
-                    path,
-                    lambda temp: save_file(
-                        {"features": track_bf16, "duration_ms": torch.tensor([duration_ms], dtype=torch.float64)},
-                        temp,
-                    ),
-                )
-                track = track_bf16.float()
-
+    def _extract_song_track(self, name: str, audio_path: str, speed: float, device) -> tuple[torch.Tensor, float]:
+        with torch.random.fork_rng(devices=[]):
+            with torch.autocast(device_type=device.type, enabled=False):
+                track, duration_ms = _extract_song_feature_track(name, device, self._shared, audio_path, speed)
         if track.ndim != 2 or not len(track) or track.size(1) != SOURCES[name][2] or not track.isfinite().all():
             raise ValueError(f"Invalid {name} song features")
-
-        self._song_lru[lru_key] = (track, duration_ms)
-        while len(self._song_lru) > self._song_cache_size:
-            self._song_lru.popitem(last=False)
         return track, duration_ms
+
+    def _get_song_track(self, name: str, audio_path: str, speed: float, device) -> tuple[torch.Tensor, float]:
+        """Full-song track from memory, extracting it on a miss."""
+        key = (name, audio_path, speed)
+        if key in self._song_lru:
+            self._song_lru.move_to_end(key)
+            return self._song_lru[key]
+        if self.require_cached:
+            raise FileNotFoundError(f"Missing {name} song features: no cache directory")
+        self._song_lru[key] = self._extract_song_track(name, audio_path, speed, device)
+        # Always keep room for every encoder of the current song: re-extracting costs far more than the memory.
+        used = sum(track.nbytes for track, _ in self._song_lru.values())
+        while used > self._song_cache_bytes and len(self._song_lru) > len(self.names):
+            _, (evicted, _) = self._song_lru.popitem(last=False)
+            used -= evicted.nbytes
+        return self._song_lru[key]
+
+    def _song_window(self, name, audio_path, speed, start_ms, window_samples, sample_rate, device) -> torch.Tensor:
+        """One window of a full-song track, read straight from the cache file when there is one."""
+        resolved = str(Path(audio_path).resolve())
+        speed = round(float(speed), 5)
+        if self.directory is None:
+            track, duration_ms = self._get_song_track(name, resolved, speed, device)
+            return slice_song_track(track, duration_ms, start_ms, window_samples, sample_rate=sample_rate)
+
+        digest = self._file_digests.get((resolved, speed))
+        if digest is None:
+            digest = self._file_digests[resolved, speed] = _file_digest(resolved, speed)
+        path = self._song_path(name, digest)
+        if not path.is_file():
+            if self.require_cached:
+                raise FileNotFoundError(f"Missing {name} song features: {path}")
+            track, duration_ms = self._extract_song_track(name, resolved, speed, device)
+            tensors = {
+                "features": track.to(torch.bfloat16),
+                "duration_ms": torch.tensor([duration_ms], dtype=torch.float64),
+            }
+            atomic_write(path, lambda temp: save_file(tensors, temp))
+        with safe_open(path, "pt") as cached:
+            window = slice_song_track(
+                cached.get_slice("features"),
+                float(cached.get_tensor("duration_ms").item()),
+                start_ms,
+                window_samples,
+                sample_rate=sample_rate,
+            )
+        if window.size(1) != SOURCES[name][2] or not window.isfinite().all():
+            raise ValueError(f"Invalid {name} song features: {path}")
+        return window
 
     @torch.no_grad()
     def one(self, name, wave, device):
         path = None
         if self.directory:
             digest = hashlib.sha256(wave.numpy().tobytes()).hexdigest()
-            path = self.directory / f"v{VERSION}-song-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors" if name not in SONG_SOURCES else self.directory / f"v{VERSION}-{name}-{SOURCES[name][1]}" / f"{digest}.safetensors"
+            path = self._window_path(name, digest)
         if path and path.is_file():
             value = load_file(path)["features"].float()
         else:
@@ -439,9 +469,10 @@ class Features:
             has_song_file = bool(apath) and Path(apath).is_file() and starts is not None and idx < len(starts)
             for name in stem_first:
                 if has_song_file and name not in self.providers:
-                    track, song_dur_ms = self._get_song_track(name, apath, speeds[idx], frames.device)
                     per_name[name].append(
-                        slice_song_track(track, song_dur_ms, starts[idx], wave.numel(), sample_rate=sample_rate)
+                        self._song_window(
+                            name, apath, speeds[idx], starts[idx], wave.numel(), sample_rate, frames.device
+                        )
                     )
                 else:
                     per_name[name].append(self.one(name, wave, frames.device))

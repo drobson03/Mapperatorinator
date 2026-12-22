@@ -1,9 +1,12 @@
 """Offline CPU tests. No pretrained weights or dataset required."""
+from contextlib import redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pandas as pd
 import torch
@@ -12,6 +15,8 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from mapperatorinator.rl.checkpoint import load_or_init_model, restore_optimizer, save_checkpoint, unwrap_base_model
 from mapperatorinator.rl.data import load_config, parse_ranked_statuses, resolve_ranked_statuses, resolve_track_splits
 from mapperatorinator.conditioning.auxiliary import Fusion
+from mapperatorinator.inference.cache_utils import get_cache
+from mapperatorinator.rl import grpo
 from mapperatorinator.rl.grpo import (
     Hit,
     _clip_param_groups,
@@ -621,6 +626,45 @@ class Tests(unittest.TestCase):
                 if 5 <= tok < 9:
                     self.assertGreaterEqual(tok, last_ts)
                     last_ts = tok
+
+    def test_graph_sampling_failure_warns_and_restarts_cleanly(self):
+        class MonoTokens(Tokens):
+            sos_id = 1
+            event_start = {E.TIME_SHIFT: 5}
+            event_end = {E.TIME_SHIFT: 9}
+
+        base = tiny_base().eval()
+        with torch.no_grad():
+            base.proj_out.weight.zero_()  # uniform logits: the graph attempt below decides which tokens it picks
+        prefix = torch.tensor([[1, 3, 5]])
+        encoded = base.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+        cond = {"encoder_outputs": encoded}
+
+        class FailingDecoder:
+            static_enc_hidden = encoded.last_hidden_state.detach().expand(16, -1, -1)
+
+            def set_encoder_hidden(self, hidden):
+                pass
+
+            def replay(self, token, step_pos):
+                raise RuntimeError("replay failed")
+
+        cache = get_cache(base, 16, 1, 1.0, max_cache_len=16)
+        output = StringIO()
+        with patch.object(grpo, "_can_use_grpo_graph", return_value=True), \
+                patch.object(grpo, "_get_grpo_graph_decoder", return_value=(FailingDecoder(), cache)), \
+                patch.object(grpo, "_grpo_graph_unsupported", False), redirect_stdout(output):
+            draws = sample(base, prefix, cond, MonoTokens(), 16, 1 + 1, torch.Generator().manual_seed(0),
+                           temperature=1.0, top_p=1.0)
+            self.assertTrue(grpo._grpo_graph_unsupported)
+        self.assertIn("RuntimeError: replay failed", output.getvalue())
+
+        # The first attempt consumed one draw. The eager retry must match a fresh run from that generator state,
+        # i.e. it must not inherit TIME_SHIFT positions from the abandoned attempt.
+        generator = torch.Generator().manual_seed(0)
+        torch.multinomial(torch.ones(16, 9), 1, generator=generator)
+        fresh = sample(base, prefix, cond, MonoTokens(), 16, 2, generator, temperature=1.0, top_p=1.0)
+        self.assertEqual([r.tolist() for r in draws], [r.tolist() for r in fresh])
 
     def test_grpo_noise_floor_and_persistent_anchor(self):
         from mapperatorinator.rl.grpo import REF_ANCHOR_FILENAME, RefPolicySnapshot
