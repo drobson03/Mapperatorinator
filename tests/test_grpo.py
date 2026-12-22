@@ -742,6 +742,37 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(r1["base"]["nll"], r2["base"]["nll"], places=6)
         self.assertAlmostEqual(r1["full"]["nll"], r2["full"]["nll"], places=6)
 
+    def test_batched_sft_step_matches_sequential(self):
+        torch.manual_seed(202)
+        args = load_config(Path("."), 1, "cpu")
+        args.lora.update(r=2, lora_alpha=4)
+        base1 = tiny_base()
+        model1, _, _ = load_or_init_model(base1, args, names=["parakeet"], decoder_only=False, device="cpu")
+        with torch.no_grad():
+            model1.audio_fusion.gates["parakeet"].fill_(0.2)
+        model2 = deepcopy(model1)
+
+        with torch.no_grad():
+            enc1 = base1.get_encoder()(input_features=torch.ones(1, 4, 16), return_dict=True)
+            enc2 = base1.get_encoder()(input_features=torch.full((1, 4, 16), 0.5), return_dict=True)
+        examples = [
+            (torch.tensor([[1, 3, 5, 6, 7, 8]]), torch.tensor([[-100, -100, 5, 6, 7, 4]]),
+             {"encoder_outputs": enc1, "aux_features": {"parakeet": torch.randn(1, 3, 1024)}}),
+            (torch.tensor([[1, 3, 4]]), torch.tensor([[-100, 4, -100]]),
+             {"encoder_outputs": enc2, "aux_features": {"parakeet": torch.randn(1, 4, 1024)}}),
+            (torch.tensor([[1, 3, 5, 6]]), torch.tensor([[-100, -100, 5, 8]]),
+             {"encoder_outputs": enc1, "aux_features": {"parakeet": torch.randn(1, 3, 1024)}}),
+        ]
+        opts1, _ = build_sft_optimizers(model1, target="all", optim="adamw", lr=1e-3, proj_lr=1e-3, gate_lr=1e-3)
+        opts2, _ = build_sft_optimizers(model2, target="all", optim="adamw", lr=1e-3, proj_lr=1e-3, gate_lr=1e-3)
+        m_seq = sft_step(model1, opts1, examples, 0, microbatch_size=1)
+        m_bat = sft_step(model2, opts2, examples, 0, microbatch_size=4)
+        self.assertAlmostEqual(m_seq.loss, m_bat.loss, places=5)
+        self.assertEqual(m_seq.tokens, m_bat.tokens)
+        for (_, p1), (_, p2) in zip(model1.named_parameters(), model2.named_parameters()):
+            if p1.requires_grad:
+                torch.testing.assert_close(p1, p2, atol=1e-5, rtol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

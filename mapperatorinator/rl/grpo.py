@@ -833,12 +833,14 @@ def sft_step(
     rhythm_weight=1.0,
     rhythm_token_range=None,
     soft_targets: SoftTargetSpec | None = None,
+    microbatch_size=4,
 ):
     """Run one gradient-accumulated supervised teacher-forced step.
 
     Normalizes loss by total valid tokens (or total token weights) across the accumulated
     batch rather than averaging per-example means, so 1-token rest windows (``MAP_EOS``)
     cannot receive ~500x per-token gradient weight relative to densely mapped windows.
+    Groups frozen-encoder examples by length into padded microbatches for ~2x faster GPU throughput.
     """
     if not examples:
         raise ValueError("No SFT examples provided")
@@ -861,9 +863,7 @@ def sft_step(
     else:
         denom = float(total_tokens)
 
-    total_loss = 0.0
-    for decoder_input_ids, labels, conditions in examples:
-        logits = forward(model, decoder_input_ids, conditions, pad).logits
+    def _compute_loss(logits, labels):
         flat_logits = logits.float().reshape(-1, logits.size(-1))
         flat_labels = labels.reshape(-1)
         if use_rhythm_weight:
@@ -875,13 +875,54 @@ def sft_step(
                 torch.full_like(per_tok, float(rhythm_weight)),
                 valid_mask.to(per_tok.dtype),
             )
-            loss = (per_tok * weights).sum() / denom
-        elif soft_targets is not None:
-            loss = _per_token_sft_nll(flat_logits, flat_labels, soft_targets=soft_targets).sum() / denom
-        else:
-            loss = F.cross_entropy(flat_logits, flat_labels, ignore_index=-100, reduction="sum") / denom
-        loss.backward()
-        total_loss += loss.item()
+            return (per_tok * weights).sum() / denom
+        if soft_targets is not None:
+            return _per_token_sft_nll(flat_logits, flat_labels, soft_targets=soft_targets).sum() / denom
+        return F.cross_entropy(flat_logits, flat_labels, ignore_index=-100, reduction="sum") / denom
+
+    mb = max(1, int(microbatch_size))
+    can_batch = (
+        mb > 1
+        and len(examples) > 1
+        and all("encoder_outputs" in cond and dec_in.size(0) == 1 for dec_in, _, cond in examples)
+    )
+    if can_batch:
+        enc_shapes = {cond["encoder_outputs"].last_hidden_state.shape for _, _, cond in examples}
+        can_batch = len(enc_shapes) == 1
+
+    total_loss = 0.0
+    if can_batch:
+        ordered = sorted(examples, key=lambda ex: ex[0].size(1))
+        for start in range(0, len(ordered), mb):
+            chunk = ordered[start:start + mb]
+            if len(chunk) == 1:
+                dec_in, labels, cond = chunk[0]
+                loss = _compute_loss(forward(model, dec_in, cond, pad).logits, labels)
+            else:
+                bsz = len(chunk)
+                max_t = max(ex[0].size(1) for ex in chunk)
+                device = chunk[0][0].device
+                ids = torch.full((bsz, max_t), pad, device=device, dtype=chunk[0][0].dtype)
+                lbls = torch.full((bsz, max_t), -100, device=device, dtype=chunk[0][1].dtype)
+                mask = torch.zeros((bsz, max_t), device=device, dtype=torch.bool)
+                hiddens = []
+                for bi, (dec_in, labels, cond) in enumerate(chunk):
+                    t_len = dec_in.size(1)
+                    ids[bi, :t_len] = dec_in[0]
+                    lbls[bi, :t_len] = labels[0]
+                    mask[bi, :t_len] = dec_in[0].ne(pad)
+                    hiddens.append(_apply_conditioning(model, cond))
+                b_cond = {"encoder_outputs": BaseModelOutput(last_hidden_state=torch.cat(hiddens, dim=0))}
+                logits = forward(model, ids, b_cond, pad, attention_mask=mask).logits
+                loss = _compute_loss(logits, lbls)
+            loss.backward()
+            total_loss += loss.item()
+    else:
+        for decoder_input_ids, labels, conditions in examples:
+            logits = forward(model, decoder_input_ids, conditions, pad).logits
+            loss = _compute_loss(logits, labels)
+            loss.backward()
+            total_loss += loss.item()
     clipped = clip_grads(*groups, max_norm=max_grad_norm)
     for opt in optimizers:
         opt.step()
