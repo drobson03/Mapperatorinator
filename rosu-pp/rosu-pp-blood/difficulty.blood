@@ -1,0 +1,263 @@
+/// Difficulty objects: what each object looks like coming from the ones before it.
+///
+/// Distances are scaled so that a circle has radius 50, and times are divided by the clock
+/// rate, except where a name says `raw`.
+namespace rosu
+
+const RADIUS: f64 = 50.0
+const DIAMETER: f64 = 100.0
+const MIN_DELTA: f64 = 25.0
+const MAX_SLIDER_RADIUS: f32 = 120.0
+const ASSUMED_SLIDER_RADIUS: f32 = 90.0
+
+@derive(Copy)
+pub struct DiffObject {
+    pub kind: HitKind
+    pub raw_start: f64
+    pub start_time: f64
+    pub end_time: f64
+    /// Since the previous object started; `adjusted_delta` is the same but at least 25 ms.
+    pub delta: f64
+    pub adjusted_delta: f64
+    /// Since the previous object ended.
+    pub since_last_end: f64
+    /// Both sides of the 300 window together; 0 for spinners.
+    pub hit_window: f64
+    pub stacked_pos: Pos
+    /// Where a player who moves as little as possible has the cursor at the end.
+    pub cursor_end: Pos
+    pub jump_dist: f64
+    pub min_jump_time: f64
+    pub travel_dist: f64
+    pub travel_time: f64
+    pub lazy_travel_dist: f64
+    pub lazy_travel_time: f64
+    /// The two angles only exist from the third object of a run on.
+    pub has_angle: bool
+    pub angle: f64
+    pub vector_angle: f64
+}
+
+/// The settings of one calculation, with the values that are the same for every object.
+@derive(Copy)
+pub struct Setup {
+    pub clock_rate: f64
+    pub hidden: bool
+    pub great_window: f64
+    pub ok_window: f64
+    pub meh_window: f64
+    pub overall_difficulty: f64
+    pub raw_preempt: f64
+    pub preempt: f64
+    pub scale: f32
+    pub radius: f64
+    pub small_circle_bonus: f64
+    /// `small_circle_bonus` as flow aim and agility use it.
+    pub flow_bonus: f64
+    pub agility_bonus: f64
+    /// How long an object takes to fade in, in map time.
+    pub fade_in: f64
+    /// The parts of reading that only depend on the approach rate.
+    pub approach_reading: f64
+    pub hidden_reading: f64
+}
+
+/// Maps a 0 to 10 difficulty setting to a value: `min` at 0, `mid` at 5 and `max` at 10.
+priv fn difficulty_range(difficulty: f64, min: f64, mid: f64, max: f64) -> f64 {
+    let t = (difficulty - 5.0) / 5.0
+    if difficulty > 5.0 { mid + (max - mid) * t } else if difficulty < 5.0 { mid + (mid - min) * t } else { mid }
+}
+
+pub fn Setup.new(map: Beatmap, clock_rate: f64, hidden: bool) -> Setup {
+    let od = map.od.to_f64()
+    let great = (std.f64.floor(difficulty_range(od, 80.0, 50.0, 20.0)) - 0.5) / clock_rate
+    let ok = (std.f64.floor(difficulty_range(od, 140.0, 100.0, 60.0)) - 0.5) / clock_rate
+    let meh = (std.f64.floor(difficulty_range(od, 200.0, 150.0, 100.0)) - 0.5) / clock_rate
+    let visible = difficulty_range(map.ar.to_f64(), 1800.0, 1200.0, 450.0) / clock_rate
+    let raw_preempt = (visible * clock_rate).to_f32().to_f64()
+
+    let seven_tenths: f32 = 0.7
+    let shrink = 1.0 - seven_tenths.to_f64() * ((map.cs.to_f64() - 5.0) / 5.0)
+    let scale: f32 = shrink.to_f32() / 2.0 * 1.00041
+    let radius = (64.0 * scale).to_f64()
+    let small_circle_bonus = fmax(1.0 + (30.0 - radius) / 70.0, 1.0)
+    let preempt = raw_preempt / clock_rate
+    let short = (500.0 - preempt + (preempt - 500.0).abs()) / 2.0
+    Setup {
+        clock_rate
+        hidden
+        great_window: great
+        ok_window: ok
+        meh_window: meh
+        overall_difficulty: (79.5 - great) / 6.0
+        raw_preempt
+        preempt
+        scale
+        radius
+        small_circle_bonus
+        flow_bonus: small_circle_bonus.sqrt()
+        agility_bonus: std.f64.pow(small_circle_bonus, 1.5)
+        fade_in: 400.0 * fmin(raw_preempt / 450.0, 1.0)
+        approach_reading: std.f64.pow(short, 2.5) / 140000.0
+        hidden_reading: std.f64.pow(preempt, 2.2) * 0.01
+    }
+}
+
+/// One entry per object from the second on. `objs` must already be stacked.
+pub fn build_diff_objects(objs: Objects, setup: Setup) -> Vec<DiffObject> {
+    let n = objs.items.len()
+    let out = Vec.with_capacity<DiffObject>(n)
+    for i in 1..n { out.push(diff_object(objs, i, setup, out)) }
+    out
+}
+
+/// `prev` holds the difficulty objects made so far. The first hit object has none, so
+/// `prev[k]` belongs to object `k + 1`.
+priv fn diff_object(objs: Objects, i: u64, setup: Setup, prev: Vec<DiffObject>) -> DiffObject {
+    let rate = setup.clock_rate
+    let base = objs.items[i]
+    let last = objs.items[i - 1]
+    let start_time = base.start_time / rate
+    let delta = (base.start_time - last.start_time) / rate
+    let adjusted = fmax(delta, MIN_DELTA)
+    let here = base.stacked_pos()
+
+    let d = DiffObject {
+        kind: base.kind
+        raw_start: base.start_time
+        start_time
+        end_time: base.end_time / rate
+        delta
+        adjusted_delta: adjusted
+        since_last_end: if i >= 2 { fmax(start_time - prev[i - 2].end_time, MIN_DELTA) } else { adjusted }
+        hit_window: if base.is_spinner() { 0.0 } else { 2.0 * setup.great_window }
+        stacked_pos: here
+        cursor_end: here
+        jump_dist: 0.0
+        min_jump_time: adjusted
+        travel_dist: 0.0
+        travel_time: 0.0
+        lazy_travel_dist: 0.0
+        lazy_travel_time: 0.0
+        has_angle: false
+        angle: 0.0
+        vector_angle: 0.0
+    }
+
+    if base.is_slider() {
+        follow_slider(objs, base, setup, mut d)
+        // Repeats count for more than the bare distance.
+        d.travel_dist = d.lazy_travel_dist * fmax(std.f64.pow(base.repeat_count.to_f64(), 0.3), 1.0)
+        d.travel_time = fmax(d.lazy_travel_time / rate, MIN_DELTA)
+    }
+    if base.is_spinner() || last.is_spinner() { return d }
+
+    let to_unit = 50.0 / setup.radius.to_f32()
+    let cursor = if i >= 2 { prev[i - 2].cursor_end } else { last.stacked_pos() }
+    d.jump_dist = (here.sub(cursor).length() * to_unit).to_f64()
+    if i < 2 { return d }
+
+    let last_diff = prev[i - 2]
+    if last.is_slider() {
+        let last_travel = fmax(last_diff.lazy_travel_time / rate, MIN_DELTA)
+        d.min_jump_time = fmax(adjusted - last_travel, MIN_DELTA)
+    }
+    if i < 3 || prev[i - 3].kind == .Spinner { return d }
+
+    let from_slider = last_diff.kind == .Slider && last_diff.travel_dist > 0.0
+    let before = prev[i - 3].cursor_end
+    // Two readings of the angle: from the slider's head, and from where the cursor leaves it.
+    let pivot = if from_slider { last_diff.stacked_pos } else { cursor }
+    let head_angle = angle_between(here, pivot, before)
+    let approach = if from_slider {
+        if last.nested_hi - last.nested_lo >= 2 {
+            last.before_last_pos.add(last.stack_offset)
+        } else {
+            last_diff.stacked_pos
+        }
+    } else {
+        before
+    }
+    let tail_angle = angle_between(here, last_diff.cursor_end, approach)
+    let v = here.sub(pivot)
+    d.vector_angle = std.f64.atan2(v.y.abs().to_f64(), v.x.abs().to_f64())
+    d.angle = fmin(head_angle, tail_angle)
+    d.has_angle = true
+    d
+}
+
+/// The angle at `pivot` between where the cursor came from and where it goes, 0 to pi.
+priv fn angle_between(to: Pos, pivot: Pos, from: Pos) -> f64 {
+    let v1 = from.sub(pivot)
+    let v2 = to.sub(pivot)
+    let det = v1.x * v2.y - v1.y * v2.x
+    std.f64.atan2(det.to_f64(), v1.dot(v2).to_f64()).abs()
+}
+
+/// Follows a slider with a cursor that only moves when the ball would leave it behind.
+priv fn follow_slider(objs: Objects, o: Object, setup: Setup, mut d: DiffObject) {
+    let lo = o.nested_lo
+    let n = o.nested_hi - lo
+    let duration = o.end_time - o.start_time
+    let tracking_end = fmax(o.start_time + duration + -TAIL_LENIENCY, o.start_time + duration / 2.0)
+
+    // A last tick past the end of tracking is moved behind the tail.
+    let moved = n
+    for k in 0..n {
+        let at = n - 1 - k
+        if objs.nested[lo + at].kind == .Tick {
+            if objs.nested[lo + at].start_time > tracking_end {
+                tracking_end = objs.nested[lo + at].start_time
+                moved = at
+            }
+            break
+        }
+    }
+    d.lazy_travel_time = tracking_end - o.start_time
+
+    let progress = d.lazy_travel_time / (duration / o.span_count)
+    if progress % 2.0 >= 1.0 { progress = 1.0 - progress % 1.0 } else { progress = progress % 1.0 }
+    let head = o.stacked_pos()
+    let lazy_end = head.add(position_at(
+        objs.path[o.path_lo..o.path_hi],
+        objs.lengths[o.lengths_lo..o.lengths_hi],
+        progress,
+    ))
+
+    let cursor = head
+    let unit = RADIUS / setup.radius
+    for k in 0..n {
+        let is_last = k + 1 == n
+        let at = if k < moved { k } else if is_last { moved } else { k + 1 }
+        let nested = objs.nested[lo + at]
+        let movement = nested.pos.add(o.stack_offset).sub(cursor)
+        let allowed = ASSUMED_SLIDER_RADIUS.to_f64()
+        if is_last {
+            // The slider can be left early, so take whichever end is nearer.
+            let lazy = lazy_end.sub(cursor)
+            if lazy.length() < movement.length() { movement = lazy }
+        } else if nested.kind == .Repeat {
+            allowed = RADIUS
+        }
+        let length = unit * movement.length().to_f64()
+        if length > allowed {
+            let part = (length - allowed) / length
+            cursor = cursor.add(movement.scale(part.to_f32()))
+            d.lazy_travel_dist += length * part
+        }
+    }
+    d.cursor_end = cursor
+}
+
+/// How likely `cur` and `next` can be hit as one double tap: 0 not at all, 1 fully.
+priv fn double_tap_feasibility(cur: DiffObject, next: DiffObject) -> f64 {
+    let delta = fmax(cur.delta, 1.0)
+    let next_delta = fmax(next.delta, 1.0)
+    let speed_ratio = delta / fmax(delta, (next_delta - delta).abs())
+    let w = fmin(delta / cur.hit_window, 1.0)
+    let window_ratio = w * square(square(w))
+    // Circles that do not touch cannot be double tapped.
+    let distance_factor = square(reverse_lerp(cur.jump_dist, DIAMETER, RADIUS))
+    let slack = distance_factor * (1.0 - window_ratio)
+    if speed_ratio == 1.0 || slack == 0.0 { 0.0 } else { 1.0 - std.f64.pow(speed_ratio, slack) }
+}

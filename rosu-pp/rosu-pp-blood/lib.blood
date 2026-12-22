@@ -1,0 +1,75 @@
+/// osu!standard star rating and performance points, ported from the Rust rosu-pp next door.
+///
+/// The library has one C function. `mapperatorinator/beatmap/rosu_blood.py` is its caller, and
+/// `FIELDS` there must match `write_fields` here.
+namespace rosu
+
+const FIELDS: u64 = 20
+
+const OK: i32 = 1
+const UNSUPPORTED_MODE: i32 = 2
+const BAD_ARGUMENTS: i32 = 3
+
+/// Rates the `.osu` file in `text` once per clock rate in `rates`, and writes `FIELDS`
+/// numbers for each to `out`. A nonzero `lazer` scores by osu!lazer rules, otherwise
+/// osu!stable; a nonzero `hidden` applies the HD mod.
+///
+/// Never returns 0 itself: a trap in a Blood library makes the call return 0, so that is how
+/// the caller tells a crash from a result.
+@export("rosu_blood_calculate")
+pub fn rosu_blood_calculate(text: [u8], lazer: i32, hidden: i32, rates: [f64], mut out: [f64]) -> i32 {
+    calculate(text, lazer != 0, hidden != 0, rates, mut out)
+}
+
+/// Blood code cannot call an exported function, so the tests call this.
+fn calculate(text: [u8], lazer: bool, hidden: bool, rates: [f64], mut out: [f64]) -> i32 {
+    if out.len() != rates.len() * FIELDS { return BAD_ARGUMENTS }
+    for r in rates { if std.f64.is_nan(r) { return BAD_ARGUMENTS } }
+
+    let map = decode(text)
+    if map.mode != 0 { return UNSUPPORTED_MODE }
+    let objs = build_objects(map)
+    for i in 0..rates.len() {
+        let setup = Setup.new(map, fclamp(rates[i], 0.01, 100.0), hidden)
+        stack_objects(mut objs, map.version, setup.raw_preempt * map.stack_leniency.to_f64(), setup.scale)
+        let ratings = rate(build_diff_objects(objs, setup), setup)
+        let pp = if objs.items.len() == 0 {
+            Performance { total: 0.0, aim: 0.0, speed: 0.0, accuracy: 0.0, reading: 0.0 }
+        } else {
+            perfect_play(ratings, setup, objs, lazer)
+        }
+        write_fields(objs, setup, ratings, pp, i * FIELDS, mut out)
+    }
+    OK
+}
+
+/// `FIELDS`, so that the caller can check it was built against the same layout.
+@export("rosu_blood_fields")
+pub fn rosu_blood_fields() -> u64 { FIELDS }
+
+priv fn mean(xs: Vec<f64>) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}
+
+/// A few degenerate maps have objects with NaN strain, in rosu-pp too.
+priv fn finite(xs: Vec<f64>) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(xs.len())
+    for x in xs { if !std.f64.is_nan(x) && !std.f64.is_infinite(x) { out.push(x) } }
+    out
+}
+
+priv fn write_fields(objs: Objects, setup: Setup, r: Ratings, pp: Performance, at: u64, mut out: [f64]) {
+    let aim = finite(r.aim_strains)
+    let speed = finite(r.speed_strains)
+    let fields: [f64; 20] = [
+        r.stars, r.aim, r.speed, r.reading,
+        objs.n_circles.to_f64(), objs.n_sliders.to_f64(), objs.n_spinners.to_f64(), objs.max_combo.to_f64(),
+        pp.total, pp.aim, pp.speed, pp.accuracy, pp.reading,
+        highest(aim), mean(aim), highest(speed), mean(speed),
+        r.speed_note_count, r.reading_note_count, r.aim_difficult_sliders,
+    ]
+    for i in 0..FIELDS { out[at + i] = fields[i] }
+}

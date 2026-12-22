@@ -37,6 +37,15 @@ uv sync
 uv run python -m mapperatorinator --help
 ```
 
+Star ratings and PP also need the library in `rosu-pp/rosu-pp-blood`, which uv
+does not build. Without it they are left out, with a warning. To build it,
+install [Blood](https://blood-lang.org/) 0.0.19, Clang and lld, then run:
+
+```sh
+(cd rosu-pp/rosu-pp-blood && blood build . --emit cdylib -o librosu_blood.so)
+export ROSU_BLOOD_LIB="$PWD/rosu-pp/rosu-pp-blood/librosu_blood.so"
+```
+
 Model weights are not bundled. The first generation downloads the selected
 model from Hugging Face.
 

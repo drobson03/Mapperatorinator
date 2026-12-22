@@ -1,0 +1,72 @@
+/// Performance points for a perfect play (SS, full combo).
+///
+/// Everything rosu-pp does for misses, dropped combo and imperfect hits is left out: with
+/// neither, those factors are exactly 1.
+namespace rosu
+
+@derive(Copy)
+pub struct Performance {
+    pub total: f64
+    pub aim: f64
+    pub speed: f64
+    pub accuracy: f64
+    pub reading: f64
+}
+
+pub fn perfect_play(r: Ratings, setup: Setup, objs: Objects, lazer: bool) -> Performance {
+    let hits = objs.items.len().to_f64()
+
+    let aim = rating_to_performance(r.aim)
+    aim *= 0.95 + 0.35 * fmin(hits / 2000.0, 1.0)
+        + (if hits > 2000.0 { std.f64.log10(hits / 2000.0) * 0.5 } else { 0.0 })
+
+    // osu!stable has no accuracy on slider heads.
+    let judged = objs.n_circles + (if lazer { objs.n_sliders } else { 0 })
+    let accuracy: f64 = 0.0
+    if judged > 0 {
+        let count = judged.to_f64() / 1000.0
+        accuracy = std.f64.pow(1.52163, setup.overall_difficulty) * 2.83
+        accuracy *= std.f64.pow(count, if judged < 1000 { 0.3 } else { 0.1 })
+    }
+
+    let speed = speed_value(r, setup, hits)
+    let reading = rating_to_performance(r.reading)
+    let total = norm4(1.1, aim, speed, accuracy, reading) * 1.12
+    Performance { total, aim, speed, accuracy, reading }
+}
+
+priv fn speed_value(r: Ratings, setup: Setup, hits: f64) -> f64 {
+    let value = rating_to_performance(r.speed)
+    let deviation = perfect_deviation(r.speed_note_count + (hits - r.speed_note_count) * 0.1, setup)
+
+    // Too fast for how precisely it was tapped, as when mashing.
+    let cutoff = 100.0 + 220.0 * std.f64.pow(22.0 / deviation, 6.5)
+    if value > cutoff {
+        let reduced = 50.0 * (std.f64.ln((value - cutoff) / 50.0 + 1.0) + cutoff / 50.0)
+        value = lerp(reduced, value, 1.0 - reverse_lerp(deviation, 22.0, 27.0))
+    }
+
+    let window = 20.0 * std.f64.pow(4.0 / r.speed, 0.35)
+    value * square(erf(window / deviation))
+}
+
+/// The tapping deviation (ms) that hitting `notes` 300s in a row is still consistent with,
+/// at 99% confidence.
+priv fn perfect_deviation(notes: f64, setup: Setup) -> f64 {
+    let n = fmax(1.0, notes)
+    let p = notes / n
+    let z: f64 = 2.32634787404
+    let lower = fmin(
+        (n * p + z * z / 2.0) / (n + z * z)
+            - z / (n + z * z) * (n * p * (1.0 - p) + z * z / 4.0).sqrt(),
+        p,
+    )
+    if !(lower > 0.01) { return setup.ok_window / (3.0f64).sqrt() }
+    let root2 = (2.0f64).sqrt()
+    let deviation = setup.great_window / (root2 * erf_inv(lower))
+    // Leave out what would have fallen outside the 100 window.
+    let ratio = setup.ok_window / deviation
+    let tail = (2.0 / std.f64.PI).sqrt() * setup.ok_window * std.f64.exp(-0.5 * square(ratio))
+        / (deviation * erf(setup.ok_window / (root2 * deviation)))
+    deviation * (1.0 - tail).sqrt()
+}

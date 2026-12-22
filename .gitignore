@@ -12,3 +12,5 @@ test_inference_mai_mod.py
 .env
 .vscode
 rosu-pp/*/target/
+/rosu-pp/rosu-pp-blood/.blood/
+/rosu-pp/rosu-pp-blood/*.so

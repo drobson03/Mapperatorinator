@@ -424,7 +424,7 @@ def reward_breakdown(
     use_rosu=True,
     truncated=False,
 ):
-    """Bounded proxies + exact rosu_pp_py SR/PP/strain calibration relative to the reference window."""
+    """Bounded proxies + exact rosu-pp SR/PP/strain calibration relative to the reference window."""
     result = dict.fromkeys(REWARD_KEYS, 0.0)
     if not notes or not target:
         return result | {"total": -1.0, "penalty": 1.0}
@@ -501,7 +501,7 @@ def reward_breakdown(
 
 
 def reward(notes, errors, target, **kwargs):
-    """Bounded proxies + exact rosu_pp_py SR/PP calibration relative to the same window."""
+    """Bounded proxies + exact rosu-pp SR/PP calibration relative to the same window."""
     return reward_breakdown(notes, errors, target, **kwargs)["total"]
 
 

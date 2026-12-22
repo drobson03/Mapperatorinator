@@ -38,6 +38,21 @@ To update Python dependencies, edit `pyproject.toml`, run `uv lock` in the
 development shell and rebuild with `nix build`.
 Slider is pinned to the upstream author's fork.
 
+Star ratings and PP come from `rosu-pp/rosu-pp-blood`, a port of the osu!standard
+part of rosu-pp to [Blood](https://blood-lang.org/). It rates a perfect play with
+no mods or HD, at any clock rate. The flake builds it with a pinned Blood 0.0.19
+and passes the library to Python in `ROSU_BLOOD_LIB`. To try a change to it,
+build it inside `nix develop` and point the variable at your copy:
+
+```sh
+(cd rosu-pp/rosu-pp-blood && blood test && blood build . --emit cdylib -o librosu_blood.so)
+export ROSU_BLOOD_LIB="$PWD/rosu-pp/rosu-pp-blood/librosu_blood.so"
+python -m unittest discover -s tests -p "test_rosu*.py"
+```
+
+The Rust original in `rosu-pp/rosu-pp` and `rosu-pp/rosu-pp-py` is only used by
+`tests/test_rosu_parity.py`, which checks that both give the same numbers.
+
 ## Training from osu!lazer
 
 Close lazer first. Point `--lazer` at the directory containing `client.realm` and
