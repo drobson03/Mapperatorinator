@@ -10,11 +10,11 @@ from typing import Any, Iterator, Sequence
 
 import numpy as np
 import pandas as pd
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 import torch
 from torch.utils.data import Dataset
 
-from mapperatorinator.conditioning.auxiliary import SOURCES, VERSION, _file_digest
+from mapperatorinator.conditioning.auxiliary import SOURCES, VERSION, _file_digest, atomic_write
 from mapperatorinator.placement.data import SONG_STEM_DIM, resolve_lazer_index_dir
 from mapperatorinator.placement.packed import build_doc_block_mask
 from mapperatorinator.placement.schema import GLOBAL_COND_DIM
@@ -23,6 +23,13 @@ from mapperatorinator.placement.styles import (
     TAG_DIM,
     hash_mapper_id,
     load_beatmapset_tags_map,
+)
+from mapperatorinator.rhythm.audio_spec import (
+    AUDIO_SPEC_DIM,
+    SPEC_INT8_SCALE,
+    dequantize_spec_int8,
+    extract_stereo_hpss_spec,
+    sample_spec_3tap_int8,
 )
 from mapperatorinator.rhythm.grid import (
     GRID_COND_DIM,
@@ -44,25 +51,112 @@ class SongFeatureStore:
         self,
         feature_dir: str | Path | None,
         *,
+        use_spec: bool = False,
         use_stems: bool = True,
         use_topline: bool = False,
         preload_digests: Sequence[str] | None = None,
+        preload_audio_paths: dict[str, str] | None = None,
+        spec_workers: int = 6,
         max_cache_items: int = 600,
     ):
         self.feature_dir = Path(feature_dir) if feature_dir else None
+        self.use_spec = bool(use_spec and self.feature_dir is not None)
         self.use_stems = bool(use_stems and self.feature_dir is not None)
         self.use_topline = bool(use_topline and self.feature_dir is not None)
         self.max_cache_items = int(max_cache_items)
+        self._spec_cache: OrderedDict[str, tuple[torch.Tensor, float] | None] = OrderedDict()
         self._stems_cache: OrderedDict[str, tuple[torch.Tensor, float] | None] = OrderedDict()
         self._topline_cache: OrderedDict[str, tuple[torch.Tensor, float] | None] = OrderedDict()
+
+        if self.use_spec and preload_audio_paths:
+            self.ensure_spec_cached(preload_audio_paths, num_workers=spec_workers)
 
         if preload_digests:
             unique = sorted({d for d in preload_digests if d})
             for dig in unique:
+                if self.use_spec:
+                    self._get_spec_track(dig)
                 if self.use_stems:
                     self._get_track("song_stems", dig, self._stems_cache)
                 if self.use_topline:
                     self._get_track("song_topline", dig, self._topline_cache)
+
+    def _spec_path(self, digest: str) -> Path:
+        assert self.feature_dir is not None
+        return self.feature_dir / "v1-song_spec-hpss128" / f"{digest}.safetensors"
+
+    def ensure_spec_cached(self, digest_to_audio: dict[str, str], *, num_workers: int = 6) -> int:
+        """Ensure 128-dim stereo HPSS-Mel+Flux `.safetensors` exist for all `(digest -> audio_path)` pairs."""
+        if not self.use_spec or self.feature_dir is None:
+            return 0
+        missing: list[tuple[str, str, str]] = []
+        for dig, ap in digest_to_audio.items():
+            if not dig or not ap:
+                continue
+            p = self._spec_path(dig)
+            if not p.is_file() and Path(ap).is_file():
+                missing.append((dig, ap, str(p)))
+        if not missing:
+            return 0
+
+        def _extract_one(item: tuple[str, str, str]) -> bool:
+            _dig, ap, out_s = item
+            try:
+                spec_i8, dur_ms = extract_stereo_hpss_spec(ap, device="cpu", quantize_int8=True)
+                tensors = {
+                    "features": spec_i8.contiguous(),
+                    "duration_ms": torch.tensor([float(dur_ms)], dtype=torch.float64),
+                }
+                atomic_write(Path(out_s), lambda tmp, _t=tensors: save_file(_t, tmp))
+                return True
+            except Exception:
+                return False
+
+        n_ok = 0
+        workers = max(1, min(int(num_workers), len(missing)))
+        if workers == 1:
+            for item in missing:
+                n_ok += int(_extract_one(item))
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for ok in pool.map(_extract_one, missing):
+                    n_ok += int(ok)
+        return n_ok
+
+    def _get_spec_track(self, digest: str, audio_path: str = "") -> tuple[torch.Tensor, float] | None:
+        if not digest or self.feature_dir is None:
+            return None
+        if digest in self._spec_cache:
+            self._spec_cache.move_to_end(digest)
+            return self._spec_cache[digest]
+        path = self._spec_path(digest)
+        if not path.is_file() and audio_path and Path(audio_path).is_file():
+            self.ensure_spec_cached({digest: audio_path}, num_workers=1)
+        val: tuple[torch.Tensor, float] | None = None
+        if path.is_file():
+            try:
+                data = load_file(str(path))
+                feat = data["features"].to(torch.int8).contiguous()
+                dur_ms = float(data["duration_ms"].item())
+                if feat.ndim == 2 and feat.shape[0] >= 2 and feat.shape[1] == AUDIO_SPEC_DIM and dur_ms > 0.0:
+                    val = (feat, dur_ms)
+            except Exception:
+                val = None
+        self._spec_cache[digest] = val
+        while len(self._spec_cache) > self.max_cache_items:
+            self._spec_cache.popitem(last=False)
+        return val
+
+    def sample_spec(self, digest: str, slot_time_ms: np.ndarray, *, audio_path: str = "") -> torch.Tensor | None:
+        if not self.use_spec:
+            return None
+        entry = self._get_spec_track(digest, audio_path=audio_path)
+        if entry is None:
+            return torch.zeros((len(slot_time_ms), AUDIO_SPEC_DIM), dtype=torch.bfloat16)
+        q = sample_spec_3tap_int8(entry[0], entry[1], slot_time_ms)
+        return dequantize_spec_int8(torch.from_numpy(q), dtype=torch.bfloat16)
 
     def _track_path(self, name: str, digest: str) -> Path:
         assert self.feature_dir is not None
@@ -293,23 +387,31 @@ class PackedRhythmBatcher:
     def __init__(
         self,
         records: Sequence[dict[str, Any]],
-        feature_store: SongFeatureStore,
+        feature_store: SongFeatureStore | None = None,
         *,
+        song_spec_map: dict[str, tuple[torch.Tensor, float]] | None = None,
+        use_spec: bool = False,
         pack_tokens: int = 16384,
         max_slots: int = 8192,
         max_docs_per_pack: int = 16,
         augment: bool = True,
         drop_aim_speed_prob: float = 0.30,
+        drop_stems_prob: float = 0.0,
         drop_topline_prob: float = 0.20,
         device: torch.device | str = "cuda",
     ):
         self.records = list(records)
         self.store = feature_store
+        self.song_spec_map = song_spec_map
+        self.use_spec = bool(use_spec or song_spec_map is not None or (feature_store is not None and feature_store.use_spec))
+        self.use_stems = bool(feature_store is not None and feature_store.use_stems)
+        self.use_topline = bool(feature_store is not None and feature_store.use_topline)
         self.pack_tokens = int(((pack_tokens + 127) // 128) * 128)
         self.max_slots = int(min(max_slots, self.pack_tokens))
         self.max_docs_per_pack = int(max_docs_per_pack)
         self.augment = bool(augment)
         self.drop_aim_speed_prob = float(drop_aim_speed_prob)
+        self.drop_stems_prob = float(drop_stems_prob)
         self.drop_topline_prob = float(drop_topline_prob)
         self.device = torch.device(device)
 
@@ -368,8 +470,9 @@ class PackedRhythmBatcher:
             pad_doc = M_max - 1
             doc_id = torch.full((1, T), pad_doc, dtype=torch.long)
 
-            stems = torch.zeros((1, T, SONG_STEM_DIM), dtype=torch.bfloat16) if self.store.use_stems else None
-            topline = torch.zeros((1, T, SONG_TOPLINE_DIM), dtype=torch.bfloat16) if self.store.use_topline else None
+            spec = torch.zeros((1, T, AUDIO_SPEC_DIM), dtype=torch.bfloat16) if self.use_spec else None
+            stems = torch.zeros((1, T, SONG_STEM_DIM), dtype=torch.bfloat16) if self.use_stems else None
+            topline = torch.zeros((1, T, SONG_TOPLINE_DIM), dtype=torch.bfloat16) if self.use_topline else None
 
             global_cond = torch.zeros((M_max, GLOBAL_COND_DIM), dtype=torch.float32)
             mapper_id = torch.zeros((M_max,), dtype=torch.long)
@@ -403,12 +506,28 @@ class PackedRhythmBatcher:
                 mask[0, sl] = True
                 doc_id[0, sl] = d_i
 
-                s_feat, top_feat = self.store.sample_features(rec["audio_digest"], slot_t)
-                if stems is not None and s_feat is not None:
-                    stems[0, sl] = s_feat
-                if topline is not None and top_feat is not None:
-                    if not (self.augment and rng.random() < self.drop_topline_prob):
-                        topline[0, sl] = top_feat
+                if spec is not None:
+                    pre_spec = rec.get("audio_spec")
+                    if pre_spec is not None:
+                        spec_slice = torch.from_numpy(pre_spec[start:end])
+                        spec[0, sl] = dequantize_spec_int8(spec_slice, dtype=torch.bfloat16)
+                    elif self.song_spec_map is not None and rec.get("song_key") in self.song_spec_map:
+                        song_tensor, song_dur = self.song_spec_map[rec["song_key"]]
+                        q_np = sample_spec_3tap_int8(song_tensor, song_dur, slot_t)
+                        spec[0, sl] = dequantize_spec_int8(torch.from_numpy(q_np), dtype=torch.bfloat16)
+                    elif self.store is not None:
+                        sp_feat = self.store.sample_spec(rec.get("audio_digest", ""), slot_t, audio_path=rec.get("audio_path", ""))
+                        if sp_feat is not None:
+                            spec[0, sl] = sp_feat
+
+                if self.store is not None and (stems is not None or topline is not None):
+                    s_feat, top_feat = self.store.sample_features(rec.get("audio_digest", ""), slot_t)
+                    if stems is not None and s_feat is not None:
+                        if not (self.augment and self.drop_stems_prob > 0.0 and rng.random() < self.drop_stems_prob):
+                            stems[0, sl] = s_feat
+                    if topline is not None and top_feat is not None:
+                        if not (self.augment and rng.random() < self.drop_topline_prob):
+                            topline[0, sl] = top_feat
 
                 gc = torch.from_numpy(rec["global_cond"].astype(np.float32).copy())
                 if self.augment and rng.random() < self.drop_aim_speed_prob:
@@ -447,6 +566,8 @@ class PackedRhythmBatcher:
                 "n_real_tokens": n_real_tokens,
                 "n_real_songs": n_docs,
             }
+            if spec is not None:
+                batch["audio_spec"] = _to_dev(spec)
             if stems is not None:
                 batch["audio_stems"] = _to_dev(stems)
             if topline is not None:

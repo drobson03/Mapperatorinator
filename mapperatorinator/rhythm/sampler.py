@@ -25,6 +25,7 @@ def sample_rhythm_batch(
     grid_cond: np.ndarray,
     global_cond: np.ndarray,
     *,
+    audio_spec: np.ndarray | torch.Tensor | None = None,
     audio_stems: np.ndarray | torch.Tensor | None = None,
     audio_topline: np.ndarray | torch.Tensor | None = None,
     num_candidates: int = 4,
@@ -52,6 +53,13 @@ def sample_rhythm_batch(
     bp_t = torch.from_numpy((beat_pos - beat_pos[0]).astype(np.float32)).to(dev).unsqueeze(0).expand(k, t_len)
     g_cond_t = torch.from_numpy(global_cond.astype(np.float32)).to(dev).unsqueeze(0).expand(k, -1)
     mask_t = torch.ones((k, t_len), dtype=torch.bool, device=dev)
+
+    spec_t: torch.Tensor | None = None
+    if audio_spec is not None and getattr(model.cfg, "spec_dim", 0) > 0:
+        sp = torch.as_tensor(audio_spec, dtype=torch.float32, device=dev)
+        if sp.ndim == 2:
+            sp = sp.unsqueeze(0).expand(k, t_len, -1)
+        spec_t = sp
 
     stems_t: torch.Tensor | None = None
     if audio_stems is not None and getattr(model.cfg, "stems_dim", 0) > 0:
@@ -109,6 +117,7 @@ def sample_rhythm_batch(
                 bp2 = torch.cat([bp_t, bp_t], dim=0)
                 gc2 = torch.cat([g_cond_t, g_cond_t], dim=0)
                 m2 = torch.cat([mask_t, mask_t], dim=0)
+                sp2 = torch.cat([spec_t, spec_t], dim=0) if spec_t is not None else None
                 st2 = torch.cat([stems_t, stems_t], dim=0) if stems_t is not None else None
                 tp2 = torch.cat([top_t, top_t], dim=0) if top_t is not None else None
                 mid2 = torch.cat([mapper_t, mapper_zero], dim=0) if mapper_t is not None else None
@@ -126,7 +135,7 @@ def sample_rhythm_batch(
                 )
                 rl2, nc2, sv2 = model(
                     tok2, p2, sub2, gcg2, bp2, gc2,
-                    mask=m2, audio_stems=st2, audio_topline=tp2,
+                    mask=m2, audio_spec=sp2, audio_stems=st2, audio_topline=tp2,
                     mapper_id=mid2, tag_vec=tag2,
                     cond_drop_mask=cd2, style_drop_mask=sd2,
                 )
@@ -137,7 +146,7 @@ def sample_rhythm_batch(
                 return rl.float(), nc_pos.float(), sv_pos.float()
             rl, nc, sv = model(
                 cur_tokens, p_vec, sub_t, gc_grid_t, bp_t, g_cond_t,
-                mask=mask_t, audio_stems=stems_t, audio_topline=top_t,
+                mask=mask_t, audio_spec=spec_t, audio_stems=stems_t, audio_topline=top_t,
                 mapper_id=mapper_t, tag_vec=pos_tag_t,
             )
             return rl.float(), nc.float(), sv.float()

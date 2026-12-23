@@ -112,6 +112,7 @@ def compute_rhythm_loss(
         batch["beat_pos"],
         batch["global_cond"],
         mask=valid_mask,
+        audio_spec=batch.get("audio_spec"),
         audio_stems=batch.get("audio_stems"),
         audio_topline=batch.get("audio_topline"),
         mapper_id=batch.get("mapper_id"),

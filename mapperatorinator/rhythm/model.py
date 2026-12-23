@@ -44,7 +44,8 @@ class RhythmConformerConfig:
     dropout: float = 0.05
     grid_cond_dim: int = GRID_COND_DIM
     global_cond_dim: int = GLOBAL_COND_DIM
-    stems_dim: int = SONG_STEM_DIM  # 260
+    spec_dim: int = 0               # 0 or AUDIO_SPEC_DIM (128) fast stereo HPSS-Mel + Onset Flux
+    stems_dim: int = SONG_STEM_DIM  # 260 (zero-init residual adapter when spec_dim > 0)
     topline_dim: int = 0            # 0 or SONG_TOPLINE_DIM (768)
     mapper_vocab_size: int = MAPPER_VOCAB_SIZE
     tag_dim: int = TAG_DIM
@@ -201,6 +202,17 @@ class RhythmConformer(nn.Module):
             nn.Linear(d, d),
         )
 
+        if cfg.spec_dim > 0:
+            self.spec_norm = nn.LayerNorm(cfg.spec_dim)
+            self.spec_proj = nn.Sequential(
+                nn.Linear(cfg.spec_dim, d),
+                nn.SiLU(),
+                nn.Linear(d, d),
+            )
+        else:
+            self.spec_norm = None
+            self.spec_proj = None
+
         if cfg.stems_dim > 0:
             self.stems_norm = nn.LayerNorm(cfg.stems_dim)
             self.stems_proj = nn.Sequential(
@@ -208,6 +220,10 @@ class RhythmConformer(nn.Module):
                 nn.SiLU(),
                 nn.Linear(d, d),
             )
+            if cfg.spec_dim > 0:
+                # Zero-init residual adapter so fine-tuning from spec-pretrained checkpoints starts identically
+                nn.init.zeros_(self.stems_proj[2].weight)
+                nn.init.zeros_(self.stems_proj[2].bias)
         else:
             self.stems_norm = None
             self.stems_proj = None
@@ -280,6 +296,7 @@ class RhythmConformer(nn.Module):
         global_cond: torch.Tensor,
         *,
         mask: torch.Tensor | None = None,
+        audio_spec: torch.Tensor | None = None,
         audio_stems: torch.Tensor | None = None,
         audio_topline: torch.Tensor | None = None,
         mapper_id: torch.Tensor | None = None,
@@ -292,6 +309,9 @@ class RhythmConformer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return `(rhythm_logits [B, T, 7], nc_logits [B, T], sv_log_pred [B, T])`."""
         h = self.tok_embed(masked_tokens) + self.subdiv_embed(subdiv) + self.grid_cond_mlp(grid_cond)
+
+        if self.spec_proj is not None and audio_spec is not None:
+            h = h + self.spec_proj(self.spec_norm(audio_spec.to(h.dtype)))
 
         if self.stems_proj is not None and audio_stems is not None:
             h = h + self.stems_proj(self.stems_norm(audio_stems.to(h.dtype)))

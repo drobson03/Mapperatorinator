@@ -99,12 +99,21 @@ def generate_gen2_beatmap(
 
     r_model = load_rhythm_checkpoint(rhythm_ckpt, device=device, use_ema=True)
     p_model = load_placement_checkpoint(placement_ckpt, device=device, use_ema=True)
+    need_spec = bool(getattr(r_model.cfg, "spec_dim", 0) > 0)
+    need_stems = bool(getattr(r_model.cfg, "stems_dim", 0) > 0 or getattr(p_model.cfg, "audio_dim", 0) > 0)
     need_topline = bool(getattr(r_model.cfg, "topline_dim", 0) > 0)
 
     digest, song_dur_ms = _ensure_cached_song_features(
         audio_path, feature_dir, need_topline=need_topline, device=device
     )
-    store = SongFeatureStore(feature_dir, use_stems=True, use_topline=need_topline)
+    store = SongFeatureStore(
+        feature_dir,
+        use_spec=need_spec,
+        use_stems=need_stems,
+        use_topline=need_topline,
+    )
+    if need_spec:
+        store.ensure_spec_cached({digest: str(audio_path.resolve())}, num_workers=1)
 
     all_tps = None
     extra_bg: list[Path] = []
@@ -146,8 +155,11 @@ def generate_gen2_beatmap(
         redlines, start_ms, end_ms, all_tps=all_tps
     )
 
+    spec_grid = store.sample_spec(digest, slot_time, audio_path=str(audio_path)) if need_spec else None
     stems_grid, topline_grid = store.sample_features(digest, slot_time)
-    if stems_grid is None or float(stems_grid.float().abs().sum().item()) <= 0.0:
+    if need_spec and (spec_grid is None or float(spec_grid.float().abs().sum().item()) <= 0.0):
+        raise RuntimeError(f"Failed to load non-zero song_spec for {audio_path} (digest={digest})")
+    if need_stems and (stems_grid is None or float(stems_grid.float().abs().sum().item()) <= 0.0):
         raise RuntimeError(f"Failed to load non-zero song_stems for {audio_path} (digest={digest})")
     if need_topline and (topline_grid is None or float(topline_grid.float().abs().sum().item()) <= 0.0):
         raise RuntimeError(f"Failed to load non-zero song_topline for {audio_path} (digest={digest})")
@@ -170,7 +182,8 @@ def generate_gen2_beatmap(
         subdiv,
         grid_cond,
         g_cond,
-        audio_stems=stems_grid,
+        audio_spec=spec_grid,
+        audio_stems=stems_grid if getattr(r_model.cfg, "stems_dim", 0) > 0 else None,
         audio_topline=topline_grid,
         num_candidates=rhythm_candidates,
         num_steps=rhythm_steps,

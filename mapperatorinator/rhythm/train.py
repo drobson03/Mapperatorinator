@@ -15,6 +15,7 @@ from torch.optim import AdamW, Muon
 from mapperatorinator.placement.data import SONG_STEM_DIM, split_records_by_song
 from mapperatorinator.placement.model import ensure_triton_libcuda_env
 from mapperatorinator.placement.styles import DEFAULT_NEG_TAGS, DEFAULT_POS_TAGS, MAPPER_VOCAB_SIZE, TAG_DIM
+from mapperatorinator.rhythm.audio_spec import AUDIO_SPEC_DIM
 from mapperatorinator.rhythm.data import (
     SONG_TOPLINE_DIM,
     PackedRhythmBatcher,
@@ -174,6 +175,7 @@ def evaluate_rhythm_generation(
     for idx in picks:
         rec = elig[int(idx)]
         slot_t = rec["slot_time_ms"]
+        spec = store.sample_spec(rec.get("audio_digest", ""), slot_t, audio_path=rec.get("audio_path", "")) if store.use_spec else None
         stems, topline = store.sample_features(rec["audio_digest"], slot_t)
         toks_gen, nc_gen, sv_gen = sample_rhythm_batch(
             model,
@@ -181,6 +183,7 @@ def evaluate_rhythm_generation(
             rec["subdiv"],
             rec["grid_cond"],
             rec["global_cond"],
+            audio_spec=spec,
             audio_stems=stems,
             audio_topline=topline,
             num_candidates=1,
@@ -228,15 +231,29 @@ def train_rhythm_conformer(args: argparse.Namespace) -> Path:
     train_recs, val_recs = split_records_by_song(records, val_fraction=args.val_fraction, seed=args.seed)
 
     all_digests = [r["audio_digest"] for r in records if r.get("audio_digest")]
+    audio_map = {r["audio_digest"]: r["audio_path"] for r in records if r.get("audio_digest") and r.get("audio_path")}
+    use_spec = bool(getattr(args, "use_spec", False))
+    use_stems = bool(getattr(args, "use_stems", True))
+
+    init_ckpt_data = None
+    if getattr(args, "init_ckpt", None):
+        init_ckpt_data = torch.load(str(args.init_ckpt), map_location="cpu", weights_only=False)
+        init_cfg = RhythmConformerConfig.from_dict(init_ckpt_data["cfg"])
+        if init_cfg.spec_dim > 0:
+            use_spec = True
+
     store = SongFeatureStore(
         args.feature_dir,
-        use_stems=True,
+        use_spec=use_spec,
+        use_stems=use_stems,
         use_topline=args.use_topline,
         preload_digests=all_digests if args.preload_features else None,
+        preload_audio_paths=audio_map if use_spec else None,
+        spec_workers=max(1, min(6, int(args.parse_workers))),
     )
     print(
         f"Loaded {len(records)} beat-grid maps ({len(train_recs)} train / {len(val_recs)} val, "
-        f"stems={store.use_stems}, topline={store.use_topline}) in {time.time() - t0:.1f}s",
+        f"spec={store.use_spec}, stems={store.use_stems}, topline={store.use_topline}) in {time.time() - t0:.1f}s",
         flush=True,
     )
 
@@ -260,19 +277,45 @@ def train_rhythm_conformer(args: argparse.Namespace) -> Path:
     )
     micros_per_epoch = train_batcher.num_packs_approx()
 
-    cfg = RhythmConformerConfig(
-        d_model=args.d_model,
-        n_layers=args.n_layers,
-        n_heads=args.n_heads,
-        mlp_ratio=args.mlp_ratio,
-        conv_kernel=args.conv_kernel,
-        dropout=args.dropout,
-        stems_dim=SONG_STEM_DIM if store.use_stems else 0,
-        topline_dim=SONG_TOPLINE_DIM if store.use_topline else 0,
-        mapper_vocab_size=MAPPER_VOCAB_SIZE if args.use_style_cond else 0,
-        tag_dim=TAG_DIM if args.use_style_cond else 0,
-    )
-    raw_model = RhythmConformer(cfg).to(device)
+    if init_ckpt_data is not None:
+        base_cfg = RhythmConformerConfig.from_dict(init_ckpt_data["cfg"])
+        cfg = RhythmConformerConfig(
+            d_model=base_cfg.d_model,
+            n_layers=base_cfg.n_layers,
+            n_heads=base_cfg.n_heads,
+            mlp_ratio=base_cfg.mlp_ratio,
+            conv_kernel=base_cfg.conv_kernel,
+            dropout=args.dropout,
+            spec_dim=AUDIO_SPEC_DIM if store.use_spec else base_cfg.spec_dim,
+            stems_dim=SONG_STEM_DIM if store.use_stems else 0,
+            topline_dim=SONG_TOPLINE_DIM if store.use_topline else 0,
+            mapper_vocab_size=base_cfg.mapper_vocab_size,
+            tag_dim=base_cfg.tag_dim,
+            rope_theta=base_cfg.rope_theta,
+            beat_rope_scale=base_cfg.beat_rope_scale,
+        )
+        raw_model = RhythmConformer(cfg).to(device)
+        src_state = init_ckpt_data.get("ema") or init_ckpt_data["model"]
+        missing, unexpected = raw_model.load_state_dict(src_state, strict=False)
+        print(
+            f"Initialized from {args.init_ckpt} (missing={len(missing)}, unexpected={len(unexpected)})",
+            flush=True,
+        )
+    else:
+        cfg = RhythmConformerConfig(
+            d_model=args.d_model,
+            n_layers=args.n_layers,
+            n_heads=args.n_heads,
+            mlp_ratio=args.mlp_ratio,
+            conv_kernel=args.conv_kernel,
+            dropout=args.dropout,
+            spec_dim=AUDIO_SPEC_DIM if store.use_spec else 0,
+            stems_dim=SONG_STEM_DIM if store.use_stems else 0,
+            topline_dim=SONG_TOPLINE_DIM if store.use_topline else 0,
+            mapper_vocab_size=MAPPER_VOCAB_SIZE if args.use_style_cond else 0,
+            tag_dim=TAG_DIM if args.use_style_cond else 0,
+        )
+        raw_model = RhythmConformer(cfg).to(device)
     ema_model = copy.deepcopy(raw_model).eval()
     for p in ema_model.parameters():
         p.requires_grad_(False)
@@ -313,7 +356,7 @@ def train_rhythm_conformer(args: argparse.Namespace) -> Path:
     print(
         f"RhythmConformer: {raw_model.param_count() / 1e6:.2f}M params "
         f"(d={cfg.d_model}, L={cfg.n_layers}, H={cfg.n_heads}, k={cfg.conv_kernel}, "
-        f"stems={cfg.stems_dim}, topline={cfg.topline_dim}) | "
+        f"spec={cfg.spec_dim}, stems={cfg.stems_dim}, topline={cfg.topline_dim}) | "
         f"optim={args.optimizer} T={args.pack_tokens} (~{micros_per_epoch} packs/ep, ga={args.grad_acc}) "
         f"compile={use_compile} on {device}",
         flush=True,
@@ -408,6 +451,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lazer", required=True)
     p.add_argument("--output-dir", required=True)
     p.add_argument("--feature-dir", required=True)
+    p.add_argument("--init-ckpt", default=None, help="Optional pretrained RhythmConformer checkpoint for fine-tuning")
+    p.add_argument("--use-spec", action="store_true", help="Condition on 128d stereo HPSS-Mel + Onset Flux")
+    p.add_argument("--use-stems", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--use-topline", action="store_true", help="Also condition on cached MuScriptor song_topline (768d)")
     p.add_argument("--preload-features", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--d-model", type=int, default=384)

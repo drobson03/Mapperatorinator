@@ -202,6 +202,71 @@ class RhythmConformerTests(unittest.TestCase):
             )
             self.assertIn("[HitObjects]", osu_gen)
 
+    def test_stereo_hpss_spec_and_zero_init_transfer(self):
+        from mapperatorinator.rhythm.audio_spec import (
+            AUDIO_SPEC_DIM,
+            SPEC_SAMPLE_RATE,
+            compute_stereo_hpss_spec,
+            dequantize_spec_int8,
+            sample_spec_3tap_int8,
+        )
+
+        # Synthetic 2-second stereo audio (harmonic sine in L+R + panned transient click in R)
+        n_samp = SPEC_SAMPLE_RATE * 2
+        t = np.arange(n_samp, dtype=np.float32) / float(SPEC_SAMPLE_RATE)
+        left = 0.4 * np.sin(2.0 * np.pi * 440.0 * t)
+        right = 0.4 * np.sin(2.0 * np.pi * 440.0 * t)
+        right[11025 : 11025 + 64] += 0.9  # transient click on right channel
+        stereo = np.stack([left, right], axis=0)
+
+        spec_i8 = compute_stereo_hpss_spec(stereo, quantize_int8=True)
+        self.assertEqual(spec_i8.dtype, torch.int8)
+        self.assertEqual(spec_i8.shape[1], AUDIO_SPEC_DIM)
+        self.assertGreater(spec_i8.shape[0], 180)
+        self.assertGreater(int(spec_i8.abs().sum().item()), 0)
+
+        slot_times = np.linspace(0.0, 1900.0, 48, dtype=np.float32)
+        sampled = sample_spec_3tap_int8(spec_i8, 2000.0, slot_times)
+        self.assertEqual(sampled.shape, (48, AUDIO_SPEC_DIM))
+        self.assertEqual(sampled.dtype, np.int8)
+
+        # Verify spec-only pretrained model transfers with exact step-0 parity when stems+topline adapters are added
+        torch.manual_seed(0)
+        cfg_pre = RhythmConformerConfig(
+            d_model=64, n_layers=2, n_heads=4, conv_kernel=7,
+            spec_dim=AUDIO_SPEC_DIM, stems_dim=0, topline_dim=0,
+        )
+        m_pre = RhythmConformer(cfg_pre).eval()
+
+        cfg_ft = RhythmConformerConfig(
+            d_model=64, n_layers=2, n_heads=4, conv_kernel=7,
+            spec_dim=AUDIO_SPEC_DIM, stems_dim=32, topline_dim=48,
+        )
+        m_ft = RhythmConformer(cfg_ft).eval()
+        missing, unexpected = m_ft.load_state_dict(m_pre.state_dict(), strict=False)
+        self.assertEqual(len(unexpected), 0)
+        self.assertGreater(len(missing), 0)
+
+        toks = torch.zeros((1, 48), dtype=torch.long)
+        p_vec = torch.tensor([0.5])
+        sub = torch.arange(48, dtype=torch.long).unsqueeze(0) % 12
+        gcg = torch.zeros((1, 48, 13))
+        bp = torch.linspace(0.0, 4.0, 48).unsqueeze(0)
+        g_cond = torch.zeros((1, 9))
+        sp_f = dequantize_spec_int8(torch.from_numpy(sampled), dtype=torch.float32).unsqueeze(0)
+        fake_stems = torch.randn(1, 48, 32)
+        fake_top = torch.randn(1, 48, 48)
+
+        with torch.no_grad():
+            rl_pre, nc_pre, sv_pre = m_pre(toks, p_vec, sub, gcg, bp, g_cond, audio_spec=sp_f)
+            rl_ft, nc_ft, sv_ft = m_ft(
+                toks, p_vec, sub, gcg, bp, g_cond,
+                audio_spec=sp_f, audio_stems=fake_stems, audio_topline=fake_top,
+            )
+        self.assertLess((rl_pre - rl_ft).abs().max().item(), 1e-5)
+        self.assertLess((nc_pre - nc_ft).abs().max().item(), 1e-5)
+        self.assertLess((sv_pre - sv_ft).abs().max().item(), 1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()
