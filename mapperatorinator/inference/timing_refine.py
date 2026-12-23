@@ -519,7 +519,10 @@ def refine_timing_with_audio(
     )
     if single_locks_all_windows or single_beats_grid:
         best_reds = single_reds
-    elif m_pct >= o_pct - 1.0 and m_med <= o_med + 1.5:
+    elif (
+        (m_pct >= o_pct - 1.0 and m_med <= o_med + 1.5)
+        or (len(multi_reds) < len(red) and m_pct >= o_pct - 3.5 and m_med <= o_med + 2.5)
+    ):
         best_reds = multi_reds
     else:
         # Candidate C: live-band / unquantized gradual tempo drift fallback (10 s phase-locked windows)

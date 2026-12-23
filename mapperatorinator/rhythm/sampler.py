@@ -11,7 +11,10 @@ from torch.nn import functional as F
 from mapperatorinator.placement.styles import TAG_DIM, encode_tag_names
 from mapperatorinator.rhythm.grid import (
     NUM_RHYTHM_CLASSES,
+    TOK_CIRCLE,
     TOK_MASK,
+    TOK_SLIDER_HEAD,
+    TOK_SPINNER,
     BeatGridMap,
     grid_to_osu_text,
 )
@@ -30,9 +33,11 @@ def sample_rhythm_batch(
     audio_topline: np.ndarray | torch.Tensor | None = None,
     num_candidates: int = 4,
     num_steps: int = 24,
-    temperature: float = 0.95,
+    temperature: float = 0.88,
     cfg_scale: float = 1.35,
     unmask_mode: str = "mdlm",
+    off_halfbeat_penalty: float = 1.0,
+    suppress_mid_spinners: bool = True,
     mapper_id: int = 0,
     pos_tags: Iterable[str] | np.ndarray | None = None,
     neg_tags: Iterable[str] | np.ndarray | None = None,
@@ -154,6 +159,8 @@ def sample_rhythm_batch(
 
     temp = max(0.05, float(temperature))
     steps = max(1, int(num_steps))
+    off_half_mask = ((sub_t % 6) != 0).float()  # (K, T): 1 on 1/4, 1/3, 1/6, 1/12 off-halfbeat slots
+    mid_spin_end = int(0.90 * t_len)
 
     for s in range(steps):
         cur_mask = tokens == TOK_MASK
@@ -162,6 +169,11 @@ def sample_rhythm_batch(
             break
         p_now = float(n_masked_now) / float(max(1, t_len))
         logits, _nc, _sv = _forward_cfg(tokens, p_now)
+        if off_halfbeat_penalty != 0.0:
+            logits[..., TOK_CIRCLE] = logits[..., TOK_CIRCLE] - float(off_halfbeat_penalty) * off_half_mask
+            logits[..., TOK_SLIDER_HEAD] = logits[..., TOK_SLIDER_HEAD] - float(off_halfbeat_penalty) * off_half_mask
+        if suppress_mid_spinners and mid_spin_end > 0:
+            logits[:, :mid_spin_end, TOK_SPINNER] = logits[:, :mid_spin_end, TOK_SPINNER] - 6.0
 
         # Sample candidate tokens on masked slots
         probs = F.softmax(logits / temp, dim=-1)

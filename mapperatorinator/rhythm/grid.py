@@ -478,7 +478,7 @@ def grid_to_osu_text(
                 j += 1
             end_idx = j - 1
             t1 = float(slot_time_ms[end_idx])
-            if t1 - t0 >= 300.0:
+            if t1 - t0 >= 1000.0:
                 t1_i = int(round(t1))
                 hit_lines.append(f"256,192,{t0_i},12,0,{t1_i},0:0:0:0:")
                 obj_intervals.append((t0_i, t1_i))

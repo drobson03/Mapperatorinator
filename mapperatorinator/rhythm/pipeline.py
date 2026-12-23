@@ -86,8 +86,9 @@ def generate_gen2_beatmap(
     placement_candidates: int = 4,
     rhythm_steps: int = 24,
     placement_steps: int = 25,
-    rhythm_temp: float = 0.95,
+    rhythm_temp: float = 0.88,
     cfg_scale: float = 1.35,
+    off_halfbeat_penalty: float = 1.0,
     seed: int = 42,
 ) -> dict:
     """Run complete Stage 1 (Rhythm Conformer) -> Stage 2 (Placement DiT) generation with zero V32 map decoding."""
@@ -192,6 +193,7 @@ def generate_gen2_beatmap(
         num_steps=rhythm_steps,
         temperature=rhythm_temp,
         cfg_scale=cfg_scale,
+        off_halfbeat_penalty=off_halfbeat_penalty,
         pos_tags=rhythm_pos_tags,
         neg_tags=rhythm_neg_tags,
         device=device,
@@ -309,8 +311,9 @@ def main() -> None:
     p.add_argument("--placement-candidates", type=int, default=4)
     p.add_argument("--rhythm-steps", type=int, default=24)
     p.add_argument("--placement-steps", type=int, default=25)
-    p.add_argument("--temp", type=float, default=0.95)
+    p.add_argument("--temp", type=float, default=0.88)
     p.add_argument("--cfg-scale", type=float, default=1.35)
+    p.add_argument("--burst-penalty", type=float, default=1.0, help="Off-halfbeat logit penalty (higher = cleaner, fewer 1/4 bursts)")
     p.add_argument("--version", default="Gen2 Stage1+2 5.5")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
@@ -330,6 +333,7 @@ def main() -> None:
         placement_steps=args.placement_steps,
         rhythm_temp=args.temp,
         cfg_scale=args.cfg_scale,
+        off_halfbeat_penalty=args.burst_penalty,
         version=args.version,
         seed=args.seed,
     )
