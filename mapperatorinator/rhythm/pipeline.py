@@ -84,10 +84,10 @@ def generate_gen2_beatmap(
     background_path: str | Path | None = None,
     rhythm_candidates: int = 6,
     placement_candidates: int = 4,
-    rhythm_steps: int = 20,
+    rhythm_steps: int = 24,
     placement_steps: int = 25,
-    rhythm_temp: float = 0.90,
-    cfg_scale: float = 1.65,
+    rhythm_temp: float = 0.95,
+    cfg_scale: float = 1.35,
     seed: int = 42,
 ) -> dict:
     """Run complete Stage 1 (Rhythm Conformer) -> Stage 2 (Placement DiT) generation with zero V32 map decoding."""
@@ -129,12 +129,12 @@ def generate_gen2_beatmap(
                 with zipfile.ZipFile(ref, "r") as zf:
                     zf.extractall(tdir)
                 osu_p = sorted(tdir.glob("*.osu"))[0]
-                bm = Beatmap.from_path(str(osu_p))
+                bm = Beatmap.parse(osu_p.read_text(encoding="utf-8-sig").lstrip("\ufeff"))
                 redlines, all_tps = _extract_timing_tables(bm)
                 title = bm.title or title
                 artist = bm.artist or artist
         else:
-            bm = Beatmap.from_path(str(ref))
+            bm = Beatmap.parse(ref.read_text(encoding="utf-8-sig").lstrip("\ufeff"))
             redlines, all_tps = _extract_timing_tables(bm)
             title = bm.title or title
             artist = bm.artist or artist
@@ -174,8 +174,11 @@ def generate_gen2_beatmap(
         has_aim_speed=False,
     )
 
-    # Stage 1: Sample K full-song rhythm skeletons in one batched pass
+    # Stage 1: Sample K full-song rhythm skeletons via exact MDLM reverse unmasking
+    # Note: Do NOT pass "streams/flow aim" to Stage 1 (only style/clean), reserving flow-aim tags for Stage 2.
     use_r_style = bool(getattr(r_model.cfg, "tag_dim", 0) > 0)
+    rhythm_pos_tags = ("style/clean",) if use_r_style else None
+    rhythm_neg_tags = ("style/messy", "expression/chaotic") if use_r_style else None
     toks_k, nc_k, sv_k = sample_rhythm_batch(
         r_model,
         beat_pos,
@@ -189,8 +192,8 @@ def generate_gen2_beatmap(
         num_steps=rhythm_steps,
         temperature=rhythm_temp,
         cfg_scale=cfg_scale,
-        pos_tags=DEFAULT_POS_TAGS if use_r_style else None,
-        neg_tags=DEFAULT_NEG_TAGS if use_r_style else None,
+        pos_tags=rhythm_pos_tags,
+        neg_tags=rhythm_neg_tags,
         device=device,
         seed=seed,
     )
@@ -304,10 +307,10 @@ def main() -> None:
     p.add_argument("--background", default=None)
     p.add_argument("--rhythm-candidates", type=int, default=6)
     p.add_argument("--placement-candidates", type=int, default=4)
-    p.add_argument("--rhythm-steps", type=int, default=20)
+    p.add_argument("--rhythm-steps", type=int, default=24)
     p.add_argument("--placement-steps", type=int, default=25)
-    p.add_argument("--temp", type=float, default=0.90)
-    p.add_argument("--cfg-scale", type=float, default=1.65)
+    p.add_argument("--temp", type=float, default=0.95)
+    p.add_argument("--cfg-scale", type=float, default=1.35)
     p.add_argument("--version", default="Gen2 Stage1+2 5.5")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()

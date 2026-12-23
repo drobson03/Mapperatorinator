@@ -29,9 +29,10 @@ def sample_rhythm_batch(
     audio_stems: np.ndarray | torch.Tensor | None = None,
     audio_topline: np.ndarray | torch.Tensor | None = None,
     num_candidates: int = 4,
-    num_steps: int = 20,
-    temperature: float = 0.90,
-    cfg_scale: float = 1.60,
+    num_steps: int = 24,
+    temperature: float = 0.95,
+    cfg_scale: float = 1.35,
+    unmask_mode: str = "mdlm",
     mapper_id: int = 0,
     pos_tags: Iterable[str] | np.ndarray | None = None,
     neg_tags: Iterable[str] | np.ndarray | None = None,
@@ -168,8 +169,13 @@ def sample_rhythm_batch(
         sampled = torch.multinomial(flat_probs, num_samples=1, generator=gen).reshape(k, t_len)
         sampled_logp = torch.log(probs.gather(-1, sampled.unsqueeze(-1)).squeeze(-1).clamp(min=1e-7))
 
-        # Cosine schedule: how many slots remain masked after step s
-        next_ratio = math.cos(0.5 * math.pi * float(s + 1) / float(steps))
+        # Exact MDLM reverse process: linear uniform-random unmasking matches the training
+        # mask distribution (avoiding MaskGIT confidence bias that commits EMPTY/CIRCLE before
+        # multi-slot sliders and causes runaway 1/4 deathstreams).
+        if unmask_mode == "mdlm":
+            next_ratio = 1.0 - float(s + 1) / float(steps)
+        else:
+            next_ratio = math.cos(0.5 * math.pi * float(s + 1) / float(steps))
         n_keep_masked = 0 if (s == steps - 1) else int(round(next_ratio * t_len))
         n_keep_masked = max(0, min(n_keep_masked, n_masked_now - 1))
 
@@ -177,16 +183,20 @@ def sample_rhythm_batch(
             tokens = torch.where(cur_mask, sampled, tokens)
             break
 
-        # MaskGIT confidence + annealed Gumbel jitter (highest confidence slots commit first)
-        gumbel_scale = max(0.0, 1.0 - float(s + 1) / float(steps)) * temp
-        u = torch.empty_like(sampled_logp).uniform_(1e-6, 1.0 - 1e-6, generator=gen)
-        gumbel = -torch.log(-torch.log(u))
-        conf = sampled_logp + gumbel_scale * gumbel
-        # Already-unmasked tokens get +inf so they never get re-masked
-        conf = torch.where(cur_mask, conf, torch.full_like(conf, 1e9))
+        if unmask_mode == "mdlm":
+            # Uniform random unmasking order (exact MDLM ancestral reverse transition)
+            score = torch.rand(sampled_logp.shape, device=dev, dtype=torch.float32, generator=gen)
+            score = torch.where(cur_mask, score, torch.full_like(score, 1e9))
+        else:
+            # Legacy MaskGIT confidence + annealed Gumbel jitter
+            gumbel_scale = max(0.0, 1.0 - float(s + 1) / float(steps)) * temp
+            u = torch.empty_like(sampled_logp).uniform_(1e-6, 1.0 - 1e-6, generator=gen)
+            gumbel = -torch.log(-torch.log(u))
+            score = sampled_logp + gumbel_scale * gumbel
+            score = torch.where(cur_mask, score, torch.full_like(score, 1e9))
 
-        # Keep the lowest-confidence n_keep_masked slots masked; commit the rest!
-        _vals, low_idx = torch.topk(conf, k=n_keep_masked, dim=-1, largest=False)
+        # Keep the lowest-scoring n_keep_masked slots masked; commit the rest!
+        _vals, low_idx = torch.topk(score, k=n_keep_masked, dim=-1, largest=False)
         still_masked = torch.zeros_like(cur_mask)
         still_masked.scatter_(1, low_idx, True)
         commit = cur_mask & (~still_masked)
