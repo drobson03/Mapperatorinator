@@ -156,6 +156,7 @@ def audit_placement_prediction(
         + sloppy_stacks * 0.15
         + oob_points * 0.3
         + max(0.0, ov_pct - 16.0) * 0.12
+        + max(0.0, stream_jitter - 35.0) * 0.08
     )
     return PlacementAudit(
         stars=stars,

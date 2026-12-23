@@ -430,6 +430,7 @@ def grid_to_osu_text(
     greenlines: list[tuple[float, float]] = []  # (time_ms, sv_mult)
     last_sv_mult = 1.0
     last_end_t = -1e9
+    combo_len = 0
 
     i = 0
     while i < n:
@@ -444,7 +445,18 @@ def grid_to_osu_text(
             i += 1
             continue
 
-        is_nc = bool(new_combo[i] > 0) or (not hit_lines) or (t0 - last_end_t >= 2000.0)
+        gap_ms = t0 - last_end_t
+        # Clean osu! combo phrasing: never split a fast 1/4 stream mid-burst (<=155 ms)
+        # and avoid back-to-back 1->1 combos unless separated by a clear phrase gap (>=650 ms).
+        raw_nc = bool(new_combo[i] > 0)
+        if not hit_lines or gap_ms >= 2000.0:
+            is_nc = True
+        elif gap_ms <= 155.0:
+            is_nc = False
+        elif raw_nc and (combo_len >= 3 or gap_ms >= 650.0):
+            is_nc = True
+        else:
+            is_nc = False
         t0_i = int(round(t0))
 
         if tok == TOK_CIRCLE or tok in (TOK_SLIDER_BODY, TOK_SLIDER_REPEAT, TOK_SLIDER_TAIL):
@@ -456,6 +468,7 @@ def grid_to_osu_text(
             hit_lines.append(f"256,192,{t0_i},{type_flag},0,0:0:0:0:")
             obj_intervals.append((t0_i, t0_i))
             last_end_t = t0
+            combo_len = 1 if is_nc else combo_len + 1
             i += 1
             continue
 
@@ -470,6 +483,7 @@ def grid_to_osu_text(
                 hit_lines.append(f"256,192,{t0_i},12,0,{t1_i},0:0:0:0:")
                 obj_intervals.append((t0_i, t1_i))
                 last_end_t = t1
+                combo_len = 0
             i = j
             continue
 
@@ -503,6 +517,7 @@ def grid_to_osu_text(
                 hit_lines.append(f"256,192,{t0_i},{type_flag},0,0:0:0:0:")
                 obj_intervals.append((t0_i, t0_i))
                 last_end_t = t0
+                combo_len = 1 if is_nc else combo_len + 1
                 i += 1
                 continue
 
@@ -533,6 +548,7 @@ def grid_to_osu_text(
             actual_end_t = t0 + span_beats * mpb * repeats
             obj_intervals.append((t0_i, int(round(actual_end_t))))
             last_end_t = actual_end_t
+            combo_len = 1 if is_nc else combo_len + 1
             i = tail_idx + 1
             continue
 

@@ -350,6 +350,32 @@ class PlacementDiTTests(unittest.TestCase):
         self.assertEqual(len(rec["obj_type"]), 8)
         self.assertGreater(rec["target_sr"], 0.0)
 
+    def test_snap_near_stacks_preserves_tight_streams(self):
+        from mapperatorinator.placement.export import _snap_near_stacks
+
+        # Tight 1/4 stream curving near an earlier note (dt to i-2 is 172ms > 145ms):
+        # must NEVER snap i back onto i-2 to create 180-deg ping-pong blobs.
+        heads = np.array(
+            [
+                [236.0, 44.0],
+                [251.0, 37.0],
+                [245.0, 46.0],  # 9.2 px from [0] (dt=172ms), 10.8 px from [1] (dt=86ms)
+                [260.0, 52.0],
+            ],
+            dtype=np.float32,
+        )
+        times = np.array([1000.0, 1086.0, 1172.0, 1258.0], dtype=np.float32)
+        otypes = np.array([OBJ_CIRCLE, OBJ_CIRCLE, OBJ_CIRCLE, OBJ_CIRCLE], dtype=np.int64)
+        snapped = _snap_near_stacks(heads, times, otypes)
+        # Note [2] must remain at (245, 46), NOT snapped back to [0] (236, 44)
+        self.assertEqual((int(snapped[2, 0]), int(snapped[2, 1])), (245, 46))
+
+        # Meanwhile, a true non-stream jump (dt=350ms) 9 px off-center MUST still snap cleanly to [0]
+        jump_heads = np.array([[200.0, 200.0], [208.0, 204.0]], dtype=np.float32)
+        jump_times = np.array([1000.0, 1350.0], dtype=np.float32)
+        jump_snapped = _snap_near_stacks(jump_heads, jump_times, np.array([OBJ_CIRCLE, OBJ_CIRCLE]))
+        self.assertEqual((int(jump_snapped[1, 0]), int(jump_snapped[1, 1])), (200, 200))
+
 
 if __name__ == "__main__":
     unittest.main()

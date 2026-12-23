@@ -156,6 +156,89 @@ def reconstruct_slider_curve(
     return "B", cleaned
 
 
+def _smooth_moving_streams(
+    heads_px: np.ndarray,
+    time_ms: np.ndarray,
+    obj_type: np.ndarray,
+    *,
+    stream_dt_ms: float = 130.0,
+    stack_radius_px: float = 16.0,
+    smooth_iters: int = 2,
+    smooth_alpha: float = 0.35,
+) -> np.ndarray:
+    """Clean high-frequency diffusion jitter inside contiguous fast 1/4 circle streams/bursts.
+
+    - If a fast circle run (L >= 2) stays inside `stack_radius_px` (an intended stacked burst),
+      align every note cleanly onto the first note so osu!'s native stack leniency renders a
+      crisp, in-order direct stack.
+    - If a fast circle run (L >= 3) is a moving stream/burst, keep the exact start & end anchors,
+      gently relax interior diffusion jitter (eliminating backward 180-deg kinks and <18 px clumps)
+      without shrinking curved stream arcs, and resample at uniform arc-length spacing.
+    """
+    out = heads_px.copy()
+    n = len(out)
+    i = 0
+    while i < n:
+        if int(obj_type[i]) != OBJ_CIRCLE:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and int(obj_type[j]) == OBJ_CIRCLE and 0.0 < float(time_ms[j] - time_ms[j - 1]) <= stream_dt_ms:
+            j += 1
+        run_len = j - i
+        if run_len >= 2:
+            pts = out[i:j].astype(np.float64).copy()
+            max_disp = float(np.max(np.linalg.norm(pts - pts[0], axis=-1)))
+            if max_disp <= stack_radius_px:
+                hx, hy = _clamp_head(float(pts[0, 0]), float(pts[0, 1]))
+                out[i:j, 0] = float(int(round(hx)))
+                out[i:j, 1] = float(int(round(hy)))
+            elif run_len >= 3:
+                orig_segs = np.linalg.norm(np.diff(pts, axis=0), axis=-1)
+                orig_med_step = float(np.median(orig_segs))
+                sm = pts.copy()
+                for _ in range(smooth_iters):
+                    nxt = sm.copy()
+                    for k in range(1, run_len - 1):
+                        mid = 0.5 * (sm[k - 1] + sm[k + 1])
+                        nxt[k] = (1.0 - smooth_alpha) * sm[k] + smooth_alpha * mid
+                    sm = nxt
+
+                # Prevent Laplacian smoothing from shrinking curved arcs inward
+                segs = np.linalg.norm(np.diff(sm, axis=0), axis=-1)
+                total_len = float(segs.sum())
+                target_min_len = min(max(orig_med_step, 22.0), 38.0) * float(run_len - 1)
+                if 12.0 <= total_len < target_min_len:
+                    chord_mid = 0.5 * (sm[0] + sm[-1])
+                    dev = sm[1:-1] - chord_mid
+                    dev_norm = float(np.linalg.norm(dev, axis=-1).max())
+                    if dev_norm > 4.0:
+                        boost = min(1.5, target_min_len / max(total_len, 1e-3))
+                        sm[1:-1] = chord_mid + dev * boost
+                        segs = np.linalg.norm(np.diff(sm, axis=0), axis=-1)
+                        total_len = float(segs.sum())
+
+                cum = np.concatenate([[0.0], np.cumsum(segs)])
+                if total_len >= 12.0:
+                    target_s = np.linspace(0.0, total_len, run_len)
+                    resamp = np.empty_like(sm)
+                    resamp[0] = sm[0]
+                    resamp[-1] = sm[-1]
+                    for k in range(1, run_len - 1):
+                        s = float(target_s[k])
+                        idx = int(np.searchsorted(cum, s, side="right")) - 1
+                        idx = max(0, min(run_len - 2, idx))
+                        seg_l = max(1e-6, float(cum[idx + 1] - cum[idx]))
+                        frac = (s - float(cum[idx])) / seg_l
+                        resamp[k] = sm[idx] + frac * (sm[idx + 1] - sm[idx])
+                    for k in range(run_len):
+                        cx, cy = _clamp_head(float(resamp[k, 0]), float(resamp[k, 1]))
+                        out[i + k, 0] = float(int(round(cx)))
+                        out[i + k, 1] = float(int(round(cy)))
+        i = j
+    return out
+
+
 def _snap_near_stacks(
     heads_px: np.ndarray,
     time_ms: np.ndarray,
@@ -169,32 +252,47 @@ def _snap_near_stacks(
     """Snap near-overlapping heads to exact integer (x, y) so osu!'s native stack leniency
     renders clean, in-order direct stacks.
 
-    In ranked osu! maps, non-stream notes (dt > 145 ms) almost never sit 3-16 px apart
+    In ranked osu! maps, non-stream notes (dt_prev > 145 ms) almost never sit 3-14 px apart
     (human rate ~0.1/map) — anything in that dead zone is an intended direct stack.
-    Fast stream/burst notes (dt <= 145 ms) keep tight spacing and only snap within <= snap_px.
+    Fast stream/burst notes (dt_prev <= 145 ms) MUST NEVER snap backward onto earlier notes
+    (i-2, i-3, ... whose gap > 145 ms would otherwise trigger non_stream_snap_px and create
+    180-deg ping-pong blobs!); inside streams we only snap an exact consecutive stack (i-1)
+    within <= snap_px.
     """
     out = heads_px.copy()
-    recent: list[tuple[float, float, float]] = []  # (time_ms, x, y)
+    recent: list[tuple[int, float, float, float]] = []  # (idx, time_ms, x, y)
+    prev_t: float | None = None
     for i in range(len(out)):
         if int(obj_type[i]) not in (OBJ_CIRCLE, OBJ_SLIDER):
+            prev_t = None
             continue
         t = float(time_ms[i])
+        dt_prev = (t - prev_t) if prev_t is not None else 9999.0
+        in_fast_stream = dt_prev <= stream_dt_ms
         hx, hy = _clamp_head(float(out[i, 0]), float(out[i, 1]))
-        recent = [r for r in recent if (t - r[0]) <= max_dt_ms]
+        recent = [r for r in recent if (t - r[1]) <= max_dt_ms]
         snapped_xy = None
-        for rt, rx, ry in reversed(recent):
-            dt = t - rt
-            thresh = non_stream_snap_px if dt > stream_dt_ms else snap_px
-            if math.hypot(hx - rx, hy - ry) <= thresh:
-                snapped_xy = (rx, ry)
-                break
+        if in_fast_stream:
+            # Inside a 1/4 stream/burst: only allow direct consecutive stack (i-1) within snap_px
+            if recent and recent[-1][0] == i - 1:
+                _ri, _rt, rx, ry = recent[-1]
+                if math.hypot(hx - rx, hy - ry) <= snap_px:
+                    snapped_xy = (rx, ry)
+        else:
+            for _ri, rt, rx, ry in reversed(recent):
+                dt = t - rt
+                thresh = non_stream_snap_px if dt > stream_dt_ms else snap_px
+                if math.hypot(hx - rx, hy - ry) <= thresh:
+                    snapped_xy = (rx, ry)
+                    break
         if snapped_xy is not None:
             hx, hy = snapped_xy
         else:
             hx, hy = float(int(round(hx))), float(int(round(hy)))
         out[i, 0] = hx
         out[i, 1] = hy
-        recent.append((t, hx, hy))
+        recent.append((i, t, hx, hy))
+        prev_t = t
     return out
 
 
@@ -206,6 +304,7 @@ def replace_osu_hit_objects(
     version_suffix: str | None = None,
     creator_override: str | None = None,
     audio_filename_override: str | None = None,
+    smooth_streams: bool = True,
     snap_near_stacks: bool = True,
     stack_snap_px: float = 5.0,
 ) -> str:
@@ -240,6 +339,12 @@ def replace_osu_hit_objects(
     order = sorted(range(len(raw_ho_entries)), key=lambda i: raw_ho_entries[i][0])
     n_pred = min(len(target_pred), placement_map.n_objects, len(order))
     heads_px = denormalize_head_xy(np.asarray(target_pred[:n_pred, 0:2], dtype=np.float32))
+    if smooth_streams and n_pred > 2:
+        heads_px = _smooth_moving_streams(
+            heads_px,
+            placement_map.time_ms[:n_pred],
+            placement_map.obj_type[:n_pred],
+        )
     if snap_near_stacks and n_pred > 1:
         heads_px = _snap_near_stacks(
             heads_px,
