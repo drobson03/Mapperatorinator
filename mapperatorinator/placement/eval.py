@@ -246,6 +246,7 @@ def replace_osz_with_dit(
             seed=seed,
         )
 
+        bg_files = [p for p in tmp_dir.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")]
         export_replaced_osz(
             osu_path,
             audio_path,
@@ -254,6 +255,7 @@ def replace_osz_with_dit(
             output_osz,
             version_suffix=version_suffix,
             zero_delay_ogg=True,
+            extra_files=bg_files,
         )
         return {
             "input_osz": str(input_osz),

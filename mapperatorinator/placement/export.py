@@ -333,6 +333,7 @@ def export_replaced_osz(
     version_suffix: str = "(Placement DiT)",
     creator_override: str = "Mapperatorinator-DiT",
     zero_delay_ogg: bool = True,
+    extra_files: list[Path] | None = None,
 ) -> tuple[Path, str]:
     """Export a Placement DiT re-placed beatmap as a ready-to-import .osz (with zero-delay .ogg)."""
     source_osu_path = Path(source_osu_path)
@@ -375,6 +376,9 @@ def export_replaced_osz(
             zf.writestr(osu_arc_name, osu_text.encode("utf-8"))
             if audio_to_pack.is_file():
                 zf.write(audio_to_pack, arcname=arc_audio_name)
+            for ef in (extra_files or []):
+                if ef.is_file():
+                    zf.write(ef, arcname=ef.name)
     finally:
         if tmp_ogg is not None and tmp_ogg.exists():
             tmp_ogg.unlink()
