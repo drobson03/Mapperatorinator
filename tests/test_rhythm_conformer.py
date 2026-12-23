@@ -267,6 +267,20 @@ class RhythmConformerTests(unittest.TestCase):
         self.assertLess((nc_pre - nc_ft).abs().max().item(), 1e-5)
         self.assertLess((sv_pre - sv_ft).abs().max().item(), 1e-5)
 
+    def test_canonical_12_snap_union_represents_exact_1_8_and_1_3(self):
+        from mapperatorinator.rhythm.grid import build_beat_grid_from_redlines
+
+        # 115 BPM: 1 beat = 521.73913 ms -> 1/8 = 65.217 ms, 1/3 = 173.913 ms
+        mpb = 60000.0 / 115.0
+        reds = [(0.0, mpb, 4)]
+        slot_t, _bp, sub, _gc = build_beat_grid_from_redlines(reds, 0.0, mpb * 4.0)
+
+        # Verify every 1/8 beat (0..7/8) AND every 1/3 beat (1/3, 2/3) exists with < 0.2 ms error
+        for frac in (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0 / 3.0, 2.0 / 3.0, 1.0 / 6.0, 5.0 / 6.0):
+            target_t = frac * mpb
+            err = float(np.min(np.abs(slot_t - target_t)))
+            self.assertLess(err, 0.2, f"Missing exact snap {frac:.4f} (min err={err:.2f}ms)")
+
 
 if __name__ == "__main__":
     unittest.main()

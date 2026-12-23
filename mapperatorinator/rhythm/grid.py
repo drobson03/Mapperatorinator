@@ -15,8 +15,11 @@ from mapperatorinator.placement.schema import (
     build_global_cond,
 )
 
-# 1/12 beat = exact LCM of 1/1, 1/2, 1/3, 1/4, 1/6, 1/12 subdivisions
-SLOTS_PER_BEAT = 12
+# Canonical osu! 12-snap union per beat: exact union of {1/1, 1/2, 1/3, 1/4, 1/6, 1/8} in 1/24-beat ticks!
+# Beat fractions: 0, 1/8, 1/6, 1/4, 1/3, 3/8, 1/2, 5/8, 2/3, 3/4, 5/6, 7/8
+BEAT_SNAP_TICKS_24: tuple[int, ...] = (0, 3, 4, 6, 8, 9, 12, 15, 16, 18, 20, 21)
+BEAT_SNAP_FRACS: np.ndarray = np.asarray([t / 24.0 for t in BEAT_SNAP_TICKS_24], dtype=np.float64)
+SLOTS_PER_BEAT = len(BEAT_SNAP_TICKS_24)  # 12 slots/beat (zero extra compute vs 1/12, adds full 1/8 support!)
 
 TOK_EMPTY = 0
 TOK_CIRCLE = 1
@@ -108,43 +111,45 @@ def build_beat_grid_from_redlines(
     for r_idx, (r_off, mpb, meter) in enumerate(rls):
         next_off = rls[r_idx + 1][0] if r_idx + 1 < len(rls) else end_limit
         sec_end = min(next_off - 0.5, end_limit)
-        slot_ms = mpb / float(SLOTS_PER_BEAT)
         bpm = 60000.0 / mpb
 
-        # First integer slot >= max(start_ms, r_off) (or starting before r_off for section 0)
+        # First integer beat covering max(start_ms, r_off) (or starting before r_off for section 0)
         sec_start = float(start_ms) if r_idx == 0 else max(float(start_ms), r_off)
         if sec_start >= sec_end:
             if r_idx + 1 < len(rls):
                 cum_beats += max(0.0, next_off - r_off) / mpb
             continue
 
-        k0 = int(math.ceil((sec_start - r_off - 1e-4) / slot_ms))
-        if r_idx > 0 and k0 < 0:
-            k0 = 0
-        k1 = int(math.floor((sec_end - r_off + 1e-4) / slot_ms))
-        if k1 < k0:
-            if r_idx + 1 < len(rls):
-                cum_beats += max(0.0, next_off - r_off) / mpb
-            continue
+        b0 = int(math.floor((sec_start - r_off - 1e-4) / mpb))
+        if r_idx > 0 and b0 < 0:
+            b0 = 0
+        b1 = int(math.ceil((sec_end - r_off + 1e-4) / mpb))
 
-        for k in range(k0, k1 + 1):
-            t = r_off + k * slot_ms
-            if times_list and t <= times_list[-1] + 2.0:
-                continue
-            while k_ptr < len(kiai_pts) and kiai_pts[k_ptr][0] <= t + 1.0:
-                cur_kiai = 1.0 if kiai_pts[k_ptr][1] else 0.0
-                k_ptr += 1
+        for b in range(b0, b1 + 1):
+            for sub in range(SLOTS_PER_BEAT):
+                b_in_sec = float(b) + float(BEAT_SNAP_FRACS[sub])
+                if r_idx > 0 and b_in_sec < -1e-6:
+                    continue
+                t = r_off + b_in_sec * mpb
+                if t < sec_start - 1e-4 or t > sec_end + 1e-4:
+                    continue
+                if times_list and t <= times_list[-1] + 2.0:
+                    continue
+                while k_ptr < len(kiai_pts) and kiai_pts[k_ptr][0] <= t + 1.0:
+                    cur_kiai = 1.0 if kiai_pts[k_ptr][1] else 0.0
+                    k_ptr += 1
 
-            sub = k % SLOTS_PER_BEAT
-            b_in_sec = k / float(SLOTS_PER_BEAT)
-            times_list.append(t)
-            beat_pos_list.append(cum_beats + b_in_sec)
-            subdiv_list.append(sub)
-            bar_frac_list.append((b_in_sec / float(meter)) % 1.0)
-            bpm_list.append(bpm)
-            slot_dt_list.append(slot_ms)
-            kiai_list.append(cur_kiai)
+                dt_here = (t - times_list[-1]) if times_list else (mpb / 8.0)
+                times_list.append(t)
+                beat_pos_list.append(cum_beats + b_in_sec)
+                subdiv_list.append(sub)
+                bar_frac_list.append((b_in_sec / float(meter)) % 1.0)
+                bpm_list.append(bpm)
+                slot_dt_list.append(dt_here)
+                kiai_list.append(cur_kiai)
 
+                if max_slots is not None and len(times_list) >= max_slots:
+                    break
             if max_slots is not None and len(times_list) >= max_slots:
                 break
         if max_slots is not None and len(times_list) >= max_slots:
@@ -170,15 +175,16 @@ def build_beat_grid_from_redlines(
     slot_dt = np.asarray(slot_dt_list, dtype=np.float32)
     kiai_arr = np.asarray(kiai_list, dtype=np.float32)
 
-    beat_frac = subdiv.astype(np.float32) / float(SLOTS_PER_BEAT)
+    ticks24 = np.asarray(BEAT_SNAP_TICKS_24, dtype=np.int32)[subdiv]
+    beat_frac = BEAT_SNAP_FRACS[subdiv].astype(np.float32)
     span = max(1.0, float(slot_time[-1] - slot_time[0]))
     prog = np.clip((slot_time - slot_time[0]) / span, 0.0, 1.0)
 
-    is_downbeat = (subdiv == 0).astype(np.float32)
-    is_half = ((subdiv % 6) == 0).astype(np.float32)
-    is_quarter = ((subdiv % 3) == 0).astype(np.float32)
-    is_triplet = ((subdiv % 4) == 0).astype(np.float32)
-    is_sixth = ((subdiv % 2) == 0).astype(np.float32)
+    is_downbeat = (ticks24 == 0).astype(np.float32)
+    is_half = ((ticks24 % 12) == 0).astype(np.float32)
+    is_quarter = ((ticks24 % 6) == 0).astype(np.float32)
+    is_triplet = ((ticks24 % 8) == 0).astype(np.float32)
+    is_eighth = ((ticks24 % 3) == 0).astype(np.float32)
 
     grid_cond = np.stack(
         [
@@ -193,7 +199,7 @@ def build_beat_grid_from_redlines(
             is_half,
             is_quarter,
             is_triplet,
-            is_sixth,
+            is_eighth,
             kiai_arr,
         ],
         axis=-1,
@@ -408,7 +414,7 @@ def grid_to_osu_text(
     slider_multiplier: float = 1.6,
     slider_tick_rate: float = 1.0,
     max_slider_span_beats: float = 4.0,
-    min_obj_gap_ms: float = 55.0,
+    min_obj_gap_ms: float = 45.0,
 ) -> tuple[str, int]:
     """Deterministic FSM converting predicted 1/12-beat grid tokens into a 100% valid .osu skeleton.
 
@@ -523,7 +529,7 @@ def grid_to_osu_text(
 
             repeats = int(np.clip(1 + n_repeats, 1, 6))
             t1 = float(slot_time_ms[tail_idx])
-            total_beats = max(1.0 / SLOTS_PER_BEAT, float(beat_pos[tail_idx] - beat_pos[i]))
+            total_beats = max(1.0 / 24.0, float(beat_pos[tail_idx] - beat_pos[i]))
             span_beats = min(max_slider_span_beats, total_beats / float(repeats))
             # Reconcile actual end time if capped
             mpb = _active_beat_len(t0, rls)

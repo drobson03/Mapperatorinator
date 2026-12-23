@@ -169,6 +169,7 @@ def _extract_single_rhythm_shard(
     min_slots: int,
     use_rosu: bool,
     tags_map: dict[int, np.ndarray],
+    reuse_songs_dir: Path | None = None,
 ) -> tuple[str, int, int, float]:
     """Stream one stereo `original/` tar shard, pair `.json` with deduplicated per-song audio, save `.pt`."""
     t0 = time.time()
@@ -176,9 +177,20 @@ def _extract_single_rhythm_shard(
         obj = torch.load(out_pt, map_location="cpu", weights_only=False)
         if isinstance(obj, dict) and "records" in obj and "songs" in obj:
             return shard_relpath, len(obj["records"]), len(obj["songs"]), 0.0
-        # Legacy list format fallback
         n_songs = len({r.get("beatmap_set_id", i) for i, r in enumerate(obj)})
         return shard_relpath, len(obj), n_songs, 0.0
+
+    # Optional: reuse already-extracted 100 Hz stereo HPSS-128 song tensors from a previous grid-version shard!
+    reused_songs: dict[str, tuple[torch.Tensor, float]] = {}
+    if reuse_songs_dir is not None:
+        legacy_pt = reuse_songs_dir / out_pt.name
+        if legacy_pt.is_file():
+            try:
+                legacy_obj = torch.load(legacy_pt, map_location="cpu", weights_only=False)
+                if isinstance(legacy_obj, dict) and isinstance(legacy_obj.get("songs"), dict):
+                    reused_songs = legacy_obj["songs"]
+            except Exception:
+                reused_songs = {}
 
     url = hf_hub_url(repo_id=repo_id, filename=shard_relpath, repo_type="dataset")
     zero_tags = np.zeros((TAG_DIM,), dtype=np.float32)
@@ -231,6 +243,15 @@ def _extract_single_rhythm_shard(
                         if rec is not None:
                             pending_recs.append(rec)
 
+                    # Fast path: if audio for this song is already in reused_songs, attach immediately (skip MP3 decode!)
+                    song_key = f"{shard_prefix}:{stem}"
+                    if pending_recs and song_key in reused_songs:
+                        songs[song_key] = reused_songs[song_key]
+                        for rec in pending_recs:
+                            rec["song_key"] = song_key
+                            records.append(rec)
+                        pending_recs = []
+
                 elif ext in _AUDIO_EXTS and pending_stem == stem and pending_recs:
                     fh = tf.extractfile(member)
                     if fh is None:
@@ -277,6 +298,7 @@ def _extract_rhythm_shard_worker(args_tuple: tuple) -> tuple[str, int, int, floa
         max_sr,
         min_slots,
         use_rosu,
+        reuse_songs_dir_str,
     ) = args_tuple
     tags_map = _WORKER_TAGS_MAP if _WORKER_TAGS_MAP is not None else load_beatmapset_tags_map()
     return _extract_single_rhythm_shard(
@@ -291,6 +313,7 @@ def _extract_rhythm_shard_worker(args_tuple: tuple) -> tuple[str, int, int, floa
         min_slots=min_slots,
         use_rosu=use_rosu,
         tags_map=tags_map,
+        reuse_songs_dir=Path(reuse_songs_dir_str) if reuse_songs_dir_str else None,
     )
 
 
@@ -309,6 +332,7 @@ def extract_web_rhythm_shards(
     min_slots: int = 128,
     use_rosu: bool = True,
     workers: int = 4,
+    reuse_songs_dir: str | Path | None = None,
 ) -> list[Path]:
     """Download/stream stereo `original/` shards in parallel and return cached `.pt` paths."""
     if subset != "original":
@@ -353,6 +377,7 @@ def extract_web_rhythm_shards(
                 float(max_sr),
                 int(min_slots),
                 bool(use_rosu),
+                str(reuse_songs_dir) if reuse_songs_dir else "",
             )
             for rel, out_pt in todo
         ]
@@ -423,6 +448,7 @@ def pretrain_web_rhythm_conformer(args: argparse.Namespace) -> Path:
         min_slots=args.min_slots,
         use_rosu=args.use_rosu,
         workers=args.extract_workers,
+        reuse_songs_dir=args.reuse_songs_dir,
     )
     if args.extract_only:
         print(f"Extraction complete ({len(shard_paths)} shards). Exiting due to --extract-only.", flush=True)
@@ -691,7 +717,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--shard-end", type=int, default=30)
     p.add_argument(
         "--shard-cache-dir",
-        default=str(Path.home() / ".cache" / "mapperatorinator" / "rhythm" / "web_shards"),
+        default=str(Path.home() / ".cache" / "mapperatorinator" / "rhythm" / "web_shards_v2_snap24"),
+    )
+    p.add_argument(
+        "--reuse-songs-dir",
+        default=None,
+        help="Optional legacy shard dir whose precomputed 100 Hz stereo song_spec tensors can be reused without re-decoding audio",
     )
     p.add_argument("--val-lazer", required=True)
     p.add_argument("--feature-dir", required=True)

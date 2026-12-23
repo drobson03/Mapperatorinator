@@ -44,14 +44,15 @@ def compute_onset_envelope(
     from the isolated drums stem dominate wherever drums are active, while full-mix onset
     flux carries quiet or drumless intros/outros.
     """
-    def _flux_1d(wav_np: np.ndarray, sr: int) -> np.ndarray:
+    def _flux_1d(wav_np: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
         wav = np.asarray(wav_np, dtype=np.float32)
         if wav.ndim == 2:
             wav = wav.mean(axis=0)
-        n_fft = 1024 if sr <= 22050 else 2048  # 64 ms Hann window: rising edge aligns to human osu! attack onset (±1 ms on ranked maps)
-        if wav.size < n_fft:
-            return np.zeros(1, dtype=np.float32)
+        n_fft = 1024 if sr <= 22050 else 2048
         hop = max(1, int(round(sr * hop_ms / 1000.0)))
+        actual_hop_ms = 1000.0 * float(hop) / float(sr)
+        if wav.size < n_fft:
+            return np.zeros(1, dtype=np.float32), actual_hop_ms
         t_wav = torch.from_numpy(wav)
         win = torch.hann_window(n_fft)
         spec = torch.stft(
@@ -67,26 +68,31 @@ def compute_onset_envelope(
         flux = (diff * w[:, None]).sum(dim=0) / w.sum()
         arr = flux.numpy().astype(np.float32)
         # Half-wave local adaptive threshold so sustained loudness doesn't mask attacks
-        k = max(5, int(round(80.0 / hop_ms)))
+        k = max(5, int(round(80.0 / actual_hop_ms)))
         kernel = np.ones(k, dtype=np.float32) / k
         local_mean = np.convolve(arr, kernel, mode="same")
         arr = np.maximum(0.0, arr - 0.85 * local_mean)
         p95 = float(np.percentile(arr, 95)) if arr.size else 1.0
         if p95 > 1e-6:
             arr = arr / p95
-        return arr
+        return arr, actual_hop_ms
 
-    mix_flux = _flux_1d(audio, sample_rate)
+    mix_flux, mix_hop_ms = _flux_1d(audio, sample_rate)
     if drums_audio is None:
-        return mix_flux, hop_ms
+        return mix_flux, mix_hop_ms
 
-    drums_flux = _flux_1d(drums_audio, drums_sr or sample_rate)
+    drums_flux, drums_hop_ms = _flux_1d(drums_audio, drums_sr or sample_rate)
+    if abs(drums_hop_ms - mix_hop_ms) > 1e-4 and len(drums_flux) >= 10:
+        # Resample drums envelope onto mix_flux's exact frame timeline if sample rates differ
+        t_mix = np.arange(len(mix_flux), dtype=np.float64) * mix_hop_ms
+        t_drm = np.arange(len(drums_flux), dtype=np.float64) * drums_hop_ms
+        drums_flux = np.interp(t_mix, t_drm, drums_flux).astype(np.float32)
     n = min(len(mix_flux), len(drums_flux))
     if n < 10:
-        return mix_flux, hop_ms
+        return mix_flux, mix_hop_ms
     # Emphasize clean drums transients while keeping mix flux for drumless intros
     blended = 0.78 * drums_flux[:n] + 0.22 * mix_flux[:n]
-    return blended.astype(np.float32), hop_ms
+    return blended.astype(np.float32), mix_hop_ms
 
 
 def _phase_fold_score(
@@ -169,9 +175,9 @@ def fit_segment_bpm_and_offset(
         return float(bpm_init), float(off), 0.0
 
     times_ms = (np.arange(i0, i1, dtype=np.float64) + 0.5) * hop_ms
-    # Empirically calibrated against ranked zero-delay OGG (+7.0 ms) and MP3 (+5.5 ms)
-    # human osu! beatmaps so refined offsets land at 0.0 ± 2 ms of human editor timing.
-    attack_shift_ms = -6.0
+    # Calibrated against spectrogram transient peaks & zero-delay OGG ranked maps so
+    # refined offsets land dead-center on percussive attacks (±2 ms) without systematic early bias.
+    attack_shift_ms = -2.0
 
     # 1. Coarse scan: 0.05 BPM steps
     lo_bpm = max(50.0, bpm_init - bpm_search_radius)

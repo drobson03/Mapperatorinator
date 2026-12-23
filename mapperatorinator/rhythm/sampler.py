@@ -159,7 +159,9 @@ def sample_rhythm_batch(
 
     temp = max(0.05, float(temperature))
     steps = max(1, int(num_steps))
-    off_half_mask = ((sub_t % 6) != 0).float()  # (K, T): 1 on 1/4, 1/3, 1/6, 1/12 off-halfbeat slots
+    # Penalize only 1/4 (subdiv 3, 9) and 1/8 (subdiv 1, 5, 7, 11) off-halfbeat bursts,
+    # leaving 1/3 triplets (4, 8) and 1/6 (2, 10) unpenalized so triplet bridges stay locked!
+    off_half_mask = ((sub_t % 2) == 1).float()  # (K, T): odd subdivs = {1, 3, 5, 7, 9, 11} = off-halfbeat 1/4 & 1/8!
     mid_spin_end = int(0.90 * t_len)
 
     for s in range(steps):

@@ -287,7 +287,7 @@ def load_lazer_rhythm_records(
 
     if cache_path is None:
         key_src = (
-            f"rhythm_v1:{meta_path}:{meta_path.stat().st_mtime_ns}:"
+            f"rhythm_v2_snap24:{meta_path}:{meta_path.stat().st_mtime_ns}:"
             f"{tuple(sorted(ranked_statuses))}:{min_slots}:{min_sr}:{max_sr}"
         )
         key = hashlib.sha256(key_src.encode()).hexdigest()[:16]
