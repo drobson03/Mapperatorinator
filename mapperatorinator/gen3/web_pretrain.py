@@ -710,11 +710,20 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
 
     train_model: nn.Module = torch.compile(model) if (args.compile and device.type == "cuda") else model
 
-    # Estimate exact maps/epoch from the val shard density
-    val_avg_per_shard = max(100.0, len(val_recs_raw) / max(1, len(val_shard_paths)))
+    # Estimate maps/epoch from a quick sample of train shards (fallback to val density)
+    sample_idx = sorted({int(i * (len(train_shard_paths) - 1) / 3) for i in range(min(4, len(train_shard_paths)))})
+    sample_counts: list[int] = []
+    for si in sample_idx:
+        try:
+            d_s = torch.load(train_shard_paths[si], map_location="cpu", weights_only=False)
+            sample_counts.append(len(d_s.get("records", [])))
+            del d_s
+        except Exception:
+            pass
+    avg_per_shard = float(np.mean(sample_counts)) if sample_counts else max(100.0, len(val_recs_raw) / max(1, len(val_shard_paths)))
     high_sr_frac = float(np.mean([float(r.get("target_sr", 0.0)) >= args.high_sr_threshold for r in val_recs]))
     mult = 1.0 + max(0, int(args.high_sr_repeat) - 1) * high_sr_frac
-    est_maps_per_ep = int(len(train_shard_paths) * val_avg_per_shard * mult)
+    est_maps_per_ep = int(len(train_shard_paths) * avg_per_shard * mult)
     est_steps_per_ep = max(1, est_maps_per_ep // max(1, args.batch_size * args.grad_accum))
     total_opt_steps = max(100, est_steps_per_ep * args.epochs)
     print(
@@ -794,6 +803,9 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
                         style_drop_prob=args.style_drop,
                     )
                     loss, stats = compute_gen3_loss(preds, batch_dev, label_smoothing=args.label_smoothing)
+                    if not torch.isfinite(loss):
+                        print(f"  [WARN] Non-finite loss at ep {epoch:02d} step {global_step:05d}; skipping microbatch", flush=True)
+                        continue
                     loss_scaled = loss / float(args.grad_accum)
 
                 loss_scaled.backward()
@@ -806,7 +818,13 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
                 if accum_count >= args.grad_accum:
                     lr_scale = _cosine_lr_scale(global_step, args.warmup_steps, total_opt_steps)
                     _set_lr(optimizers, base_lrs, lr_scale)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    if not torch.isfinite(grad_norm):
+                        print(f"  [WARN] Non-finite grad_norm at ep {epoch:02d} step {global_step:05d}; skipping opt.step()", flush=True)
+                        for opt in optimizers:
+                            opt.zero_grad(set_to_none=True)
+                        accum_count = 0
+                        continue
                     for opt in optimizers:
                         opt.step()
                         opt.zero_grad(set_to_none=True)
@@ -843,12 +861,16 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
         if accum_count > 0:
             lr_scale = _cosine_lr_scale(global_step, args.warmup_steps, total_opt_steps)
             _set_lr(optimizers, base_lrs, lr_scale)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            for opt in optimizers:
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-            _update_ema(ema_params, model_params, decay=args.ema_decay)
-            global_step += 1
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            if torch.isfinite(grad_norm):
+                for opt in optimizers:
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                _update_ema(ema_params, model_params, decay=args.ema_decay)
+                global_step += 1
+            else:
+                for opt in optimizers:
+                    opt.zero_grad(set_to_none=True)
 
         train_avg = {f"train_{k}": round(v / max(1, ep_batches), 4) for k, v in ep_sums.items()}
         val_stats = evaluate_gen3_val(ema_model, val_loader, device)

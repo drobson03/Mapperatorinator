@@ -430,14 +430,22 @@ class Gen3Dataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, Any]:
         rec = self.records[idx]
         slot_time = np.asarray(rec["slot_time_ms"], dtype=np.float32)
-        beat_pos = np.asarray(rec["beat_pos"], dtype=np.float32)
-        grid_cond = np.asarray(rec["grid_cond"], dtype=np.float32)
+        beat_pos = np.nan_to_num(np.asarray(rec["beat_pos"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        grid_cond = np.clip(
+            np.nan_to_num(np.asarray(rec["grid_cond"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0),
+            -50.0,
+            50.0,
+        )
         T_full = len(slot_time)
 
         prev_end = np.asarray(rec["prev_end_slot"], dtype=np.int32)
         cur_start = np.asarray(rec["cur_start_slot"], dtype=np.int32)
-        step_bp = np.asarray(rec["step_beat_pos"], dtype=np.float32)
-        cursor = np.asarray(rec["cursor_state"], dtype=np.float32)
+        step_bp = np.nan_to_num(np.asarray(rec["step_beat_pos"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        cursor = np.clip(
+            np.nan_to_num(np.asarray(rec["cursor_state"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0),
+            -50.0,
+            50.0,
+        )
 
         delta_tok = np.asarray(rec["delta_tok"], dtype=np.int64)
         type_nc = np.asarray(rec["type_nc"], dtype=np.int64)
