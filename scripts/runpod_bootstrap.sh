@@ -15,15 +15,35 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg git >/dev/null
 fi
 
-pip install --break-system-packages -q \
-  "numpy" \
-  "pandas" \
-  "pyarrow" \
-  "requests" \
-  "huggingface-hub>=0.30" \
-  "hf-xet" \
-  "einops" \
+export UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv-cache}"
+export UV_LINK_MODE=copy
+if [ ! -d "$UV_CACHE_DIR" ] && [ -f /workspace/uv-cache.tar ]; then
+  mkdir -p "$(dirname "$UV_CACHE_DIR")"
+  tar -xf /workspace/uv-cache.tar -C "$(dirname "$UV_CACHE_DIR")"
+fi
+
+PKGS=(
+  "numpy"
+  "scipy"
+  "pandas"
+  "requests"
+  "huggingface-hub>=0.30"
+  "hf-xet"
+  "einops"
+  "omegaconf"
+  "hydra-core"
+  "transformers"
+  "tqdm"
+  "PyYAML"
+  "pydub"
   "slider @ https://github.com/OliBomby/slider/archive/ea28c484a0a542d6e094e25aa02e1529ff2c8313.tar.gz"
+)
+
+if command -v uv >/dev/null 2>&1; then
+  uv pip install --system --break-system-packages -q "${PKGS[@]}"
+else
+  pip install --break-system-packages -q "${PKGS[@]}"
+fi
 
 PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
 import shutil, torch
