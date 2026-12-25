@@ -9,6 +9,7 @@ import ctypes
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Sequence
 
 _OK, _UNSUPPORTED_MODE = 1, 2
@@ -50,15 +51,29 @@ class Rating:
 _N_FIELDS = len(Rating.__dataclass_fields__)
 
 
+_BUNDLED_LIB = Path(__file__).with_name("librosu_blood.so")
+
+
+def resolve_library_path() -> str:
+    """Return ROSU_BLOOD_LIB if set, otherwise fall back to the bundled generic x86_64 librosu_blood.so."""
+    env_path = os.environ.get("ROSU_BLOOD_LIB", "").strip()
+    if env_path:
+        return env_path
+    if _BUNDLED_LIB.is_file():
+        return str(_BUNDLED_LIB)
+    raise ImportError(
+        "ROSU_BLOOD_LIB is not set and bundled librosu_blood.so is missing; "
+        "run inside `nix develop` or build rosu-pp/rosu-pp-blood"
+    )
+
+
 @lru_cache(maxsize=1)
 def _library() -> ctypes.CDLL:
-    path = os.environ.get("ROSU_BLOOD_LIB")
-    if not path:
-        raise ImportError("ROSU_BLOOD_LIB is not set; run inside `nix develop` or build rosu-pp/rosu-pp-blood")
+    path = resolve_library_path()
     try:
         lib = ctypes.CDLL(path)
     except OSError as e:
-        raise ImportError(f"Cannot load the rosu-pp library: {e}") from e
+        raise ImportError(f"Cannot load the rosu-pp library ({path}): {e}") from e
     doubles = ctypes.POINTER(ctypes.c_double)
     lib.rosu_blood_calculate.argtypes = [
         ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int32,

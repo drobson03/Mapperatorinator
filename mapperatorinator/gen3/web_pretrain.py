@@ -32,6 +32,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from mapperatorinator.beatmap import rosu_blood
 from mapperatorinator.beatmap.metrics import compute_beatmap_metrics
 from mapperatorinator.dataset.metadata import get_web_submitted_date
 from mapperatorinator.gen3.data import (
@@ -67,8 +68,11 @@ _AUDIO_EXTS = (".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus")
 
 
 def _rosu_available() -> bool:
-    lib = os.environ.get("ROSU_BLOOD_LIB", "")
-    return bool(lib and Path(lib).is_file())
+    try:
+        rosu_blood._library()
+        return True
+    except ImportError:
+        return False
 
 
 def _parse_web_gen3_entry(
@@ -307,7 +311,7 @@ def extract_web_gen3_shards(
     min_sr: float = 3.0,
     max_sr: float = 10.5,
     min_steps: int = 20,
-    use_rosu: bool = False,
+    use_rosu: bool = True,
     workers: int = 8,
 ) -> list[Path]:
     """Stream stereo `original/` shards in parallel into self-contained resumable Gen-3 `.pt` files."""
@@ -315,8 +319,11 @@ def extract_web_gen3_shards(
         raise ValueError(f"Gen-3 requires stereo subset='original', got {subset!r}")
 
     if use_rosu and not _rosu_available():
-        print("[Gen3-Web] ROSU_BLOOD_LIB not set; using dataset metadata SR/aim/speed.", flush=True)
-        use_rosu = False
+        raise RuntimeError(
+            "Blood rosu-pp (librosu_blood.so) failed to load; refusing to fall back to stale HF metadata. "
+            "Ensure mapperatorinator/beatmap/librosu_blood.so is present or set ROSU_BLOOD_LIB "
+            "(or pass --no-use-rosu explicitly)."
+        )
 
     shard_dir = Path(shard_dir)
     shard_dir.mkdir(parents=True, exist_ok=True)
@@ -926,7 +933,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-sr", type=float, default=3.0)
     p.add_argument("--max-sr", type=float, default=10.5)
     p.add_argument("--min-steps", type=int, default=20)
-    p.add_argument("--use-rosu", action="store_true")
+    p.add_argument(
+        "--use-rosu",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Rate every beatmap with exact current-rework Blood rosu-pp (default: on).",
+    )
     p.add_argument("--workers", type=int, default=8)
 
     # Training data & split
