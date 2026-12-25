@@ -157,7 +157,6 @@ def generate_gen3_beatmap(
         circle_size=circle_size,
         approach_rate=approach_rate,
         overall_difficulty=overall_difficulty,
-        hp_drain_rate=hp_drain_rate,
         slider_multiplier=slider_multiplier,
         year=year,
     )
