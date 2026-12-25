@@ -16,6 +16,7 @@ from mapperatorinator.gen3.model import Gen3Config, Gen3Model
 from mapperatorinator.gen3.sampler import sample_gen3_candidates, select_best_gen3_candidate
 from mapperatorinator.inference.postprocessor import Postprocessor
 from mapperatorinator.inference.timing_refine import refine_timing_with_audio
+from mapperatorinator.placement.model import ensure_triton_libcuda_env
 from mapperatorinator.placement.schema import _extract_timing_tables, build_global_cond
 from mapperatorinator.placement.styles import encode_tag_names
 from mapperatorinator.rhythm.data import SongFeatureStore
@@ -26,6 +27,7 @@ DEFAULT_FEATURE_DIR = Path("/home/drobson03/projects/Mapperatorinator/features")
 
 
 def load_gen3_checkpoint(ckpt_path: str | Path, *, device: torch.device | str = "cuda", use_ema: bool = True) -> Gen3Model:
+    ensure_triton_libcuda_env()
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = Gen3Config.from_dict(ckpt["config"])
     model = Gen3Model(cfg)
