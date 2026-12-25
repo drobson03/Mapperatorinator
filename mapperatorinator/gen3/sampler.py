@@ -133,8 +133,8 @@ def sample_gen3_candidates(
     T = int(((raw_T + SLOTS_PER_BEAT - 1) // SLOTS_PER_BEAT) * SLOTS_PER_BEAT)
     pad = T - raw_T
 
-    def _pad_arr(arr: np.ndarray) -> torch.Tensor:
-        t = torch.from_numpy(np.asarray(arr, dtype=np.float32))
+    def _pad_arr(arr: np.ndarray | torch.Tensor) -> torch.Tensor:
+        t = arr.float().cpu() if isinstance(arr, torch.Tensor) else torch.from_numpy(np.asarray(arr, dtype=np.float32))
         if pad > 0:
             if t.ndim == 1:
                 t = F.pad(t, (0, pad), value=float(t[-1]) if len(t) else 0.0)

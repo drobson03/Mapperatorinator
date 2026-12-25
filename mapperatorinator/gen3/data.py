@@ -208,11 +208,21 @@ def _parse_one_lazer_row(row_dict: dict[str, Any]) -> dict[str, Any] | None:
     return _seq_to_compact_dict(seq)
 
 
+def _resolve_default_lazer_dir(lazer_dir: str | Path | None) -> Path:
+    if lazer_dir is not None:
+        return resolve_lazer_index_dir(lazer_dir)
+    base = Path.home() / ".cache" / "mapperatorinator" / "lazer"
+    cands = sorted(base.glob("*/metadata.parquet"))
+    if not cands:
+        raise FileNotFoundError(f"No osu!lazer metadata.parquet found under {base}")
+    return cands[-1].parent
+
+
 def load_lazer_gen3_records(
     lazer_dir: str | Path | None = None,
     *,
     cache_path: str | Path | None = DEFAULT_GEN3_LAZER_CACHE,
-    statuses: Sequence[str] = ("Ranked", "Qualified", "Loved"),
+    ranked_statuses: Sequence[int] = (1, 2, 3, 4),
     min_sr: float = 2.0,
     max_sr: float = 9.5,
     workers: int = 6,
@@ -224,38 +234,50 @@ def load_lazer_gen3_records(
         print(f"[Gen3] Loaded {len(records):,} cached local RQL records from {cpath}", flush=True)
         return records
 
-    idx_dir = resolve_lazer_index_dir(lazer_dir)
+    idx_dir = _resolve_default_lazer_dir(lazer_dir)
     meta_path = idx_dir / "metadata.parquet"
     df = pd.read_parquet(meta_path)
-    if "Mode" in df.columns:
-        df = df[df["Mode"] == 0]
-    if statuses and "Status" in df.columns:
-        df = df[df["Status"].isin(list(statuses))]
+    if "ModeInt" in df.columns:
+        df = df[df["ModeInt"] == 0]
+    if ranked_statuses and "Ranked" in df.columns:
+        df = df[df["Ranked"].isin(list(ranked_statuses))]
 
-    sr_col = "StarRating" if "StarRating" in df.columns else "DifficultyRating"
-    df = df[(df[sr_col] >= min_sr) & (df[sr_col] <= max_sr)]
+    sr_col = "DifficultyRating" if "DifficultyRating" in df.columns else "StarRating"
+    if sr_col in df.columns:
+        df = df[(df[sr_col] >= min_sr) & (df[sr_col] <= max_sr)]
     tags_map = load_beatmapset_tags_map()
+    zero_tags = np.zeros((TAG_DIM,), dtype=np.float16)
 
     rows: list[dict[str, Any]] = []
-    for _, row in df.iterrows():
-        set_id = int(row.get("BeatmapSetId", 0) or 0)
-        uid = int(row.get("UserId", 0) or 0)
-        bp = str(row.get("BeatmapPath") or row.get("BeatmapFile") or "")
-        ap = str(row.get("AudioPath") or row.get("AudioFile") or "")
-        if not bp or not ap:
+    for row in df.itertuples():
+        folder = str(getattr(row, "BeatmapSetFolder", "") or "")
+        bm_file = str(getattr(row, "BeatmapFile", "") or "")
+        au_file = str(getattr(row, "AudioFile", "") or "")
+        bm_path = idx_dir / "data" / folder / bm_file if folder else Path(bm_file)
+        au_path = idx_dir / "data" / folder / au_file if (folder and au_file) else Path(au_file)
+        if not bm_path.is_file() or not au_path.is_file():
             continue
+        sub = getattr(row, "SubmittedDate", None)
+        year = 2022.0
+        if sub is not None and pd.notna(sub):
+            try:
+                year = float(pd.Timestamp(sub).year)
+            except Exception:
+                year = 2022.0
+        set_id = int(getattr(row, "BeatmapSetId", 0) or 0)
+        uid = int(getattr(row, "UserId", 0) or 0)
         rows.append({
-            "beatmap_path": bp,
-            "audio_path": ap,
-            "sr": float(row[sr_col]),
-            "aim_sr": float(row.get("AimDifficulty", 0.0) or 0.0),
-            "speed_sr": float(row.get("SpeedDifficulty", 0.0) or 0.0),
-            "year": float(row.get("Year", 2022.0) or 2022.0),
-            "beatmap_id": int(row.get("BeatmapId", 0) or 0),
+            "beatmap_path": str(bm_path),
+            "audio_path": str(au_path),
+            "sr": float(getattr(row, sr_col, 5.0) or 5.0),
+            "aim_sr": float(getattr(row, "AimRating", 0.0) or 0.0),
+            "speed_sr": float(getattr(row, "SpeedRating", 0.0) or 0.0),
+            "year": year,
+            "beatmap_id": int(getattr(row, "BeatmapId", 0) or 0),
             "beatmap_set_id": set_id,
             "user_id": uid,
             "mapper_id": hash_mapper_id(uid),
-            "tag_vec": tags_map.get(set_id, np.zeros(TAG_DIM, dtype=np.float16)),
+            "tag_vec": tags_map.get(set_id, zero_tags),
         })
 
     records: list[dict[str, Any]] = []
@@ -397,6 +419,12 @@ class Gen3Dataset(Dataset):
 
         if spec_arr is None:
             spec_arr = np.zeros((T, AUDIO_SPEC_DIM), dtype=np.float32)
+        elif isinstance(spec_arr, torch.Tensor):
+            spec_arr = spec_arr.float().cpu().numpy()
+        if isinstance(stems_arr, torch.Tensor):
+            stems_arr = stems_arr.float().cpu().numpy()
+        if isinstance(topline_arr, torch.Tensor):
+            topline_arr = topline_arr.float().cpu().numpy()
         return spec_arr, stems_arr, topline_arr
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
