@@ -447,6 +447,8 @@ def main() -> None:
     ema_model = copy.deepcopy(model).eval()
     for p_ema in ema_model.parameters():
         p_ema.requires_grad_(False)
+    ema_params = tuple(ema_model.parameters())
+    model_params = tuple(model.parameters())
 
     optimizers = build_gen3_optimizer(model, lr_muon=args.lr_muon, lr_adam=args.lr_adam)
     base_lrs = [o.param_groups[0]["lr"] for o in optimizers]
@@ -560,11 +562,11 @@ def main() -> None:
                     for opt in optimizers:
                         opt.step()
                         opt.zero_grad(set_to_none=True)
-                    _update_ema(ema_model, model, decay=args.ema_decay)
+                    _update_ema(ema_params, model_params, decay=args.ema_decay)
                     global_step += 1
                     accum_count = 0
 
-                    if global_step % 50 == 0:
+                    if global_step % 25 == 0:
                         avg_l = ep_sums["loss"] / max(1, ep_batches)
                         print(
                             f"  ep {epoch:02d} step {global_step:05d} | "
@@ -585,7 +587,7 @@ def main() -> None:
             for opt in optimizers:
                 opt.step()
                 opt.zero_grad(set_to_none=True)
-            _update_ema(ema_model, model, decay=args.ema_decay)
+            _update_ema(ema_params, model_params, decay=args.ema_decay)
             global_step += 1
 
         train_avg = {f"train_{k}": round(v / max(1, ep_batches), 4) for k, v in ep_sums.items()}
