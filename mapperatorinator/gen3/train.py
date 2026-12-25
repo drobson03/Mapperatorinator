@@ -382,7 +382,7 @@ def main() -> None:
 
     # Always prepare held-out local osu!lazer RQL validation split for apples-to-apples tracking
     lazer_records = load_lazer_gen3_records(cache_path=args.lazer_cache, workers=max(1, args.workers))
-    lazer_train, lazer_val = split_records_by_song(lazer_records, val_frac=0.08, seed=args.seed)
+    lazer_train, lazer_val = split_records_by_song(lazer_records, val_fraction=0.08, seed=args.seed)
 
     need_stems = bool(args.use_stems)
     need_topline = bool(args.use_topline)
