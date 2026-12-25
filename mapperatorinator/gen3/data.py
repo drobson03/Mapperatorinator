@@ -659,16 +659,19 @@ def collate_gen3_batch(items: Sequence[dict[str, Any]]) -> dict[str, torch.Tenso
 
 
 def load_shard_chunk(shard_paths: Sequence[Path]) -> tuple[list[dict[str, Any]], dict[str, tuple[torch.Tensor, float]]]:
-    """Load a chunk of Gen-3 shard files + their referenced stereo 100 Hz audio specs."""
+    """Load a chunk of Gen-3 shard files + their stereo 100 Hz audio specs (self-contained or joined)."""
     records: list[dict[str, Any]] = []
     songs: dict[str, tuple[torch.Tensor, float]] = {}
     for sp in shard_paths:
         d = torch.load(sp, weights_only=False)
         records.extend(d["records"])
-        src = Path(d["songs_source"])
-        if src.is_file():
-            d1 = torch.load(src, weights_only=False)
-            songs.update(d1["songs"])
+        if "songs" in d and isinstance(d["songs"], dict):
+            songs.update(d["songs"])
+        elif d.get("songs_source"):
+            src = Path(d["songs_source"])
+            if src.is_file():
+                d1 = torch.load(src, weights_only=False)
+                songs.update(d1["songs"])
     return records, songs
 
 
