@@ -856,6 +856,8 @@ class Gen3Model(nn.Module):
 def compute_gen3_loss(
     preds: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
+    *,
+    label_smoothing: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Exact factorized chain-rule Negative Log-Likelihood + smooth Huber sub-bin residual loss."""
     step_mask = batch["step_mask"]
@@ -867,7 +869,12 @@ def compute_gen3_loss(
 
     def _masked_ce(logits: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         V = logits.shape[-1]
-        loss_raw = F.cross_entropy(logits.reshape(-1, V), target.reshape(-1), reduction="none").view_as(target)
+        loss_raw = F.cross_entropy(
+            logits.reshape(-1, V),
+            target.reshape(-1),
+            reduction="none",
+            label_smoothing=float(label_smoothing),
+        ).view_as(target)
         m = mask.to(loss_raw.dtype)
         denom = m.sum().clamp_min(1.0)
         return (loss_raw * m).sum() / denom

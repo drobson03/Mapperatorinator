@@ -114,9 +114,10 @@ def sample_gen3_candidates(
     pos_tag_vec: np.ndarray | None = None,
     neg_tag_vec: np.ndarray | None = None,
     num_candidates: int = 4,
-    temperature: float = 0.88,
-    top_p: float = 0.92,
+    temperature: float = 0.90,
+    top_p: float = 0.93,
     cfg_scale: float = 1.25,
+    rhythm_cfg_scale: float = 1.0,
     apply_physics: bool = True,
     max_steps: int = 2048,
     seed: int = 42,
@@ -255,7 +256,7 @@ def sample_gen3_candidates(
             # ---- Micro-step 0: delta_tok ----
             s0 = mh.z_proj(z).unsqueeze(1)  # (B_eff, 1, d_inner)
             h0 = mh.run_prefix(s0)[:, -1]
-            delta_logits = _apply_cfg(mh.head_delta(h0), cfg_scale, K)
+            delta_logits = _apply_cfg(mh.head_delta(h0), rhythm_cfg_scale if use_cfg else 1.0, K)
 
             delta_mask = torch.ones(K, DELTA_VOCAB, dtype=torch.bool, device=device)
             for k in range(K):
@@ -303,7 +304,7 @@ def sample_gen3_candidates(
             s1 = (mh.emb_delta(dtok_eff) + mh.cur_audio_proj(ca_eff)).unsqueeze(1)
             seq = torch.cat([s0, s1], dim=1)
             h1 = mh.run_prefix(seq)[:, -1]
-            type_logits = _apply_cfg(mh.head_type_nc(h1), cfg_scale, K)
+            type_logits = _apply_cfg(mh.head_type_nc(h1), rhythm_cfg_scale if use_cfg else 1.0, K)
             # Suppress mid-song spinners outside final 10% of track
             for k in range(K):
                 if start_slots[k] < int(0.90 * raw_T):

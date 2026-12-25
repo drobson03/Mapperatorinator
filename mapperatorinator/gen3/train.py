@@ -339,8 +339,11 @@ def main() -> None:
     p.add_argument("--shards-per-chunk", type=int, default=10)
     p.add_argument("--feature-dir", default="/home/drobson03/projects/Mapperatorinator/features")
     p.add_argument("--lazer-cache", default=str(DEFAULT_GEN3_LAZER_CACHE))
+    p.add_argument("--min-sr", type=float, default=2.0)
     p.add_argument("--use-stems", action="store_true")
     p.add_argument("--use-topline", action="store_true")
+    p.add_argument("--dropout", type=float, default=0.05)
+    p.add_argument("--label-smoothing", type=float, default=0.0)
 
     # Model size
     p.add_argument("--d-model", type=int, default=512)
@@ -382,6 +385,9 @@ def main() -> None:
 
     # Always prepare held-out local osu!lazer RQL validation split for apples-to-apples tracking
     lazer_records = load_lazer_gen3_records(cache_path=args.lazer_cache, workers=max(1, args.workers))
+    if args.min_sr > 2.0:
+        lazer_records = [r for r in lazer_records if float(r["target_sr"]) >= args.min_sr]
+        print(f"[Gen3] Filtered local RQL records to SR >= {args.min_sr}: {len(lazer_records):,} maps", flush=True)
     lazer_train, lazer_val = split_records_by_song(lazer_records, val_fraction=0.08, seed=args.seed)
 
     need_stems = bool(args.use_stems)
@@ -431,6 +437,7 @@ def main() -> None:
         dec_layers=args.dec_layers,
         d_inner=args.d_inner,
         inner_layers=args.inner_layers,
+        dropout=args.dropout,
         stems_dim=SONG_STEM_DIM if need_stems else 0,
         topline_dim=SONG_TOPLINE_DIM if need_topline else 0,
     )
@@ -533,7 +540,7 @@ def main() -> None:
             loader = DataLoader(
                 ds,
                 batch_sampler=batch_sampler,
-                num_workers=max(0, args.workers if args.mode == "finetune" else 0),
+                num_workers=0,
                 pin_memory=(device.type == "cuda"),
                 collate_fn=collate_gen3_batch,
             )
@@ -546,7 +553,7 @@ def main() -> None:
                         cond_drop_prob=args.cond_drop,
                         style_drop_prob=args.style_drop,
                     )
-                    loss, stats = compute_gen3_loss(preds, batch_dev)
+                    loss, stats = compute_gen3_loss(preds, batch_dev, label_smoothing=args.label_smoothing)
                     loss_scaled = loss / float(args.grad_accum)
 
                 loss_scaled.backward()
