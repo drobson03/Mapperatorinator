@@ -3,7 +3,7 @@
  * Designed to execute inside a dedicated Web Worker (`worker.ts`) with zero DOM/AudioContext dependency.
  */
 
-import * as ort from "onnxruntime-web";
+import * as ort from "onnxruntime-web/webgpu";
 import {
   AUDIO_SPEC_DIM,
   computeStereoHpssSpec,
@@ -222,87 +222,95 @@ async function fetchCachedBytes(
   return merged;
 }
 
-export async function detectWebGpuSupport(): Promise<boolean> {
-  if (typeof navigator === "undefined" || !("gpu" in navigator)) return false;
+export async function detectWebGpuSupport(): Promise<{ available: boolean; reason: string }> {
+  if (typeof navigator === "undefined" || !("gpu" in navigator)) {
+    return { available: false, reason: "navigator.gpu unavailable in Worker" };
+  }
   try {
-    const gpu = (navigator as unknown as { gpu: { requestAdapter: () => Promise<unknown | null> } }).gpu;
-    const adapter = await gpu.requestAdapter();
-    return adapter !== null;
-  } catch {
-    return false;
+    const gpu = (
+      navigator as unknown as {
+        gpu: { requestAdapter: (opts?: { powerPreference?: string }) => Promise<unknown | null> };
+      }
+    ).gpu;
+    const adapter = (await gpu.requestAdapter({ powerPreference: "high-performance" })) ?? (await gpu.requestAdapter());
+    return adapter
+      ? { available: true, reason: "ok" }
+      : { available: false, reason: "gpu.requestAdapter() returned null" };
+  } catch (err) {
+    return { available: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }
 
 async function createSessionsWithGpuKv(
   buffers: readonly Uint8Array[],
   hasWebGpu: boolean,
+  onProgress: (p: ProgressUpdate) => void,
 ): Promise<Omit<LoadedSessions, "precision">> {
+  const names = ["encoder", "cond", "outer_step", "micro_step"] as const;
+  let gpuKvErr = "";
+  let gpuErr = "";
+
   if (hasWebGpu) {
-    // Prefer GPU-resident KV cache + cross-attention + AdaLN buffers to avoid GPU<->CPU readbacks per step
+    // 1. Try WebGPU with GPU-resident KV cache & cross-attention (create sequentially to avoid JSEP init race)
+    const gpuKvLocs: ReadonlyArray<NonNullable<ort.InferenceSession.SessionOptions["preferredOutputLocation"]>> = [
+      { h_fine: "cpu", h_fine_down: "cpu", beat_mask: "gpu-buffer", cross_k: "gpu-buffer", cross_v: "gpu-buffer" },
+      { ada_params: "gpu-buffer" },
+      { delta_logits: "cpu", s0: "gpu-buffer", present_k: "gpu-buffer", present_v: "gpu-buffer" },
+      {
+        seq_out: "gpu-buffer",
+        type_nc: "cpu", span: "cpu", repeat: "cpu", sv: "cpu", dist: "cpu", dist_res: "cpu",
+        angle: "cpu", angle_res: "cpu", exit_ang: "cpu", chord_ratio: "cpu",
+        c1_along: "cpu", c1_perp: "cpu", c2_along: "cpu", c2_perp: "cpu",
+      },
+    ];
     try {
-      const [encoder, cond, outer, micro] = await Promise.all([
-        ort.InferenceSession.create(buffers[0], {
-          executionProviders: ["webgpu"],
-          preferredOutputLocation: {
-            h_fine: "cpu",
-            h_fine_down: "cpu",
-            beat_mask: "gpu-buffer",
-            cross_k: "gpu-buffer",
-            cross_v: "gpu-buffer",
-          },
-        }),
-        ort.InferenceSession.create(buffers[1], {
-          executionProviders: ["webgpu"],
-          preferredOutputLocation: { ada_params: "gpu-buffer" },
-        }),
-        ort.InferenceSession.create(buffers[2], {
-          executionProviders: ["webgpu"],
-          preferredOutputLocation: {
-            delta_logits: "cpu",
-            s0: "gpu-buffer",
-            present_k: "gpu-buffer",
-            present_v: "gpu-buffer",
-          },
-        }),
-        ort.InferenceSession.create(buffers[3], {
-          executionProviders: ["webgpu"],
-          preferredOutputLocation: {
-            seq_out: "gpu-buffer",
-            type_nc: "cpu",
-            span: "cpu",
-            repeat: "cpu",
-            sv: "cpu",
-            dist: "cpu",
-            dist_res: "cpu",
-            angle: "cpu",
-            angle_res: "cpu",
-            exit_ang: "cpu",
-            chord_ratio: "cpu",
-            c1_along: "cpu",
-            c1_perp: "cpu",
-            c2_along: "cpu",
-            c2_perp: "cpu",
-          },
-        }),
-      ]);
-      return { backend: "WebGPU (GPU-KV)", gpuKv: true, encoder, cond, outer, micro };
-    } catch {
-      // Fall back to standard WebGPU with CPU-mirrored tensors
-      try {
-        const [encoder, cond, outer, micro] = await Promise.all(
-          buffers.map((b) => ort.InferenceSession.create(b, { executionProviders: ["webgpu", "wasm"] })),
+      const built: ort.InferenceSession[] = [];
+      for (let i = 0; i < buffers.length; i++) {
+        onProgress({
+          stage: "model",
+          label: `Compiling ${names[i]}.onnx for WebGPU (GPU-KV)...`,
+          fraction: 0.18 + i * 0.006,
+          backend: "WebGPU (GPU-KV)",
+        });
+        built.push(
+          await ort.InferenceSession.create(buffers[i], {
+            executionProviders: ["webgpu"],
+            preferredOutputLocation: gpuKvLocs[i],
+          }),
         );
-        return { backend: "WebGPU", gpuKv: false, encoder, cond, outer, micro };
-      } catch {
-        // Fall through to WASM CPU
       }
+      return { backend: "WebGPU (GPU-KV)", gpuKv: true, encoder: built[0], cond: built[1], outer: built[2], micro: built[3] };
+    } catch (err) {
+      gpuKvErr = err instanceof Error ? err.message : String(err);
+      console.warn("[Mappu] WebGPU GPU-KV init failed, trying standard WebGPU:", gpuKvErr);
+    }
+
+    // 2. Fallback to standard WebGPU (CPU-mirrored outputs)
+    try {
+      const built: ort.InferenceSession[] = [];
+      for (let i = 0; i < buffers.length; i++) {
+        onProgress({
+          stage: "model",
+          label: `Compiling ${names[i]}.onnx for WebGPU...`,
+          fraction: 0.18 + i * 0.006,
+          backend: "WebGPU",
+        });
+        built.push(await ort.InferenceSession.create(buffers[i], { executionProviders: ["webgpu"] }));
+      }
+      return { backend: "WebGPU", gpuKv: false, encoder: built[0], cond: built[1], outer: built[2], micro: built[3] };
+    } catch (err) {
+      gpuErr = err instanceof Error ? err.message : String(err);
+      console.warn("[Mappu] Standard WebGPU init failed, falling back to WASM CPU:", gpuErr);
     }
   }
 
-  const [encoder, cond, outer, micro] = await Promise.all(
-    buffers.map((b) => ort.InferenceSession.create(b, { executionProviders: ["wasm"] })),
-  );
-  return { backend: "WASM CPU", gpuKv: false, encoder, cond, outer, micro };
+  // 3. Fallback to WASM CPU
+  const built: ort.InferenceSession[] = [];
+  for (let i = 0; i < buffers.length; i++) {
+    built.push(await ort.InferenceSession.create(buffers[i], { executionProviders: ["wasm"] }));
+  }
+  const detail = gpuErr ? `WASM CPU (WebGPU err: ${gpuErr.slice(0, 60)})` : "WASM CPU";
+  return { backend: detail, gpuKv: false, encoder: built[0], cond: built[1], outer: built[2], micro: built[3] };
 }
 
 async function ensureSessions(
@@ -320,9 +328,16 @@ async function ensureSessions(
     return cachedSessions;
   }
 
-  const hasWebGpu = await detectWebGpuSupport();
+  const gpuCheck = await detectWebGpuSupport();
+  const hasWebGpu = gpuCheck.available;
+  if (!hasWebGpu) {
+    console.warn("[Mappu] WebGPU unavailable in Worker:", gpuCheck.reason);
+  }
   ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
-  const initialLabel = hasWebGpu ? "WebGPU" : "WASM CPU";
+  if (typeof self !== "undefined" && !self.crossOriginIsolated) {
+    ort.env.wasm.numThreads = 1;
+  }
+  const initialLabel = hasWebGpu ? "WebGPU" : `WASM CPU (${gpuCheck.reason})`;
 
   const files = ["encoder.onnx", "cond.onnx", "outer_step.onnx", "micro_step.onnx"] as const;
   const loadedBytes = [0, 0, 0, 0];
@@ -364,7 +379,7 @@ async function ensureSessions(
     backend: initialLabel,
   });
 
-  const built = await createSessionsWithGpuKv(buffers, hasWebGpu);
+  const built = await createSessionsWithGpuKv(buffers, hasWebGpu, onProgress);
   cachedSessions = { precision, ...built };
   return cachedSessions;
 }

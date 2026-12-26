@@ -46,6 +46,7 @@ const ResultSummarySchema = Schema.Struct({
 
 const ModelSchema = Schema.Struct({
   webGpuStatus: Schema.Literals(["checking", "available", "fallback"]),
+  webGpuDetail: Schema.String,
   audioName: Schema.NullOr(Schema.String),
   audioSize: Schema.Number,
   refName: Schema.NullOr(Schema.String),
@@ -81,7 +82,7 @@ type Model = typeof ModelSchema.Type;
 type ResultSummary = typeof ResultSummarySchema.Type;
 
 const Message = UiSchema.TaggedEnum({
-  DetectedWebGpu: { available: Schema.Boolean },
+  DetectedWebGpu: { available: Schema.Boolean, detail: Schema.String },
 
   PickedAudio: { file: Schema.instanceOf(File) },
   PickedRef: { file: Schema.instanceOf(File) },
@@ -123,7 +124,7 @@ type Msg = typeof Message.Type;
 
 const CheckWebGpu = Command.make("CheckWebGpu", {}, () =>
   Effect.promise(() => detectWebGpuSupport()).pipe(
-    Effect.map((available) => Message.DetectedWebGpu({ available })),
+    Effect.map(({ available, detail }) => Message.DetectedWebGpu({ available, detail })),
   ),
 );
 
@@ -316,6 +317,7 @@ function toggleList(list: readonly string[], item: string): string[] {
 
 const initialModel: Model = {
   webGpuStatus: "checking",
+  webGpuDetail: "",
   audioName: null,
   audioSize: 0,
   refName: null,
@@ -355,8 +357,8 @@ export const App = Html.component({
   init: ($) => $.set(initialModel).run(CheckWebGpu.make()),
 
   update: {
-    DetectedWebGpu: ($, { available }) =>
-      $.evolve({ webGpuStatus: available ? "available" : "fallback" }),
+    DetectedWebGpu: ($, { available, detail }) =>
+      $.evolve({ webGpuStatus: available ? "available" : "fallback", webGpuDetail: detail }),
 
     PickedAudio: ($, { file }) =>
       $.evolve({
@@ -563,7 +565,7 @@ export const App = Html.component({
           ),
         ),
         h.div.class("topbar-meta").children(
-          h.span.class(gpuBadgeClass).children(gpuBadgeText),
+          h.span.class(gpuBadgeClass).attr("title", model.webGpuDetail).children(gpuBadgeText),
           h.span.class("badge").children("Mappu Core WASM"),
           h.a
             .class("badge")

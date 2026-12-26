@@ -31,14 +31,38 @@ function resetWorker(): void {
   }
 }
 
-export async function detectWebGpuSupport(): Promise<boolean> {
-  if (typeof navigator === "undefined" || !("gpu" in navigator)) return false;
+export interface WebGpuCheck {
+  readonly available: boolean;
+  readonly detail: string;
+}
+
+export async function detectWebGpuSupport(): Promise<WebGpuCheck> {
+  if (typeof navigator === "undefined" || !("gpu" in navigator)) {
+    return { available: false, detail: "navigator.gpu not exposed by this browser" };
+  }
   try {
-    const gpu = (navigator as unknown as { gpu: { requestAdapter: () => Promise<unknown | null> } }).gpu;
-    const adapter = await gpu.requestAdapter();
-    return adapter !== null;
-  } catch {
-    return false;
+    const gpu = (
+      navigator as unknown as {
+        gpu: {
+          requestAdapter: (opts?: { powerPreference?: string }) => Promise<{
+            info?: { vendor?: string; architecture?: string; description?: string };
+            requestDevice: () => Promise<unknown>;
+          } | null>;
+        };
+      }
+    ).gpu;
+    const adapter = (await gpu.requestAdapter({ powerPreference: "high-performance" })) ?? (await gpu.requestAdapter());
+    if (!adapter) {
+      return {
+        available: false,
+        detail: "requestAdapter() returned null (on Linux Chromium/Chrome, enable chrome://flags/#enable-unsafe-webgpu)",
+      };
+    }
+    const info = adapter.info;
+    const label = [info?.vendor, info?.description || info?.architecture].filter(Boolean).join(" ").trim();
+    return { available: true, detail: label || "WebGPU adapter ready" };
+  } catch (err) {
+    return { available: false, detail: err instanceof Error ? err.message : String(err) };
   }
 }
 
