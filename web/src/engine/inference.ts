@@ -117,7 +117,8 @@ export interface GenerationResult {
 }
 
 const HF_BASE = "https://huggingface.co/drobson03/mappu/resolve/main/onnx";
-const CACHE_NAME = "mappu-onnx-v1";
+const CACHE_NAME = "mappu-onnx-v2";
+const ENC_WINDOW = 96;
 const D_MODEL = 512;
 const N_HEADS = 8;
 const HEAD_DIM = 64;
@@ -528,7 +529,8 @@ export async function runBeatmapGeneration(
   const rawT = slotTimeMs.length;
   const specGrid = sampleSpec3TapFloat(specInt8, nFrames, input.durationMs, slotTimeMs);
 
-  const T = Math.ceil(rawT / SLOTS_PER_BEAT) * SLOTS_PER_BEAT;
+  // Pad T to a multiple of ENC_WINDOW (96 = 8 * SLOTS_PER_BEAT) for exact O(T*W) block-windowed encoder attention
+  const T = Math.ceil(rawT / ENC_WINDOW) * ENC_WINDOW;
   const specPad = new Float32Array(T * AUDIO_SPEC_DIM);
   specPad.set(specGrid);
   const gridPad = new Float32Array(T * GRID_COND_DIM);
@@ -548,12 +550,17 @@ export async function runBeatmapGeneration(
   });
   checkAbort();
 
-  const encOut = await sessions.encoder.run({
-    spec: new ort.Tensor("float32", specPad, [1, T, AUDIO_SPEC_DIM]),
-    grid_cond: new ort.Tensor("float32", gridPad, [1, T, GRID_COND_DIM]),
-    beat_pos: new ort.Tensor("float32", bpPad, [1, T]),
-    slot_mask: new ort.Tensor("bool", slotMask, [1, T]),
-  });
+  let encOut: ort.InferenceSession.OnnxValueMapType;
+  try {
+    encOut = await sessions.encoder.run({
+      spec: new ort.Tensor("float32", specPad, [1, T, AUDIO_SPEC_DIM]),
+      grid_cond: new ort.Tensor("float32", gridPad, [1, T, GRID_COND_DIM]),
+      beat_pos: new ort.Tensor("float32", bpPad, [1, T]),
+      slot_mask: new ort.Tensor("bool", slotMask, [1, T]),
+    });
+  } catch (err) {
+    throw new Error(`[encoder T=${T}, ${sessions.backend}] ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   const hFineData = encOut.h_fine.data as Float32Array;
   const hDownData = encOut.h_fine_down.data as Float32Array;
@@ -589,11 +596,16 @@ export async function runBeatmapGeneration(
     for (let k = 0; k < K; k++) tagBatch.set(negTv, (K + k) * TAG_DIM);
   }
 
-  const condOut = await sessions.cond.run({
-    global_cond: new ort.Tensor("float32", gcBatch, [bEff, 9]),
-    mapper_id: new ort.Tensor("int64", mapperBatch, [bEff]),
-    tag_vec: new ort.Tensor("float32", tagBatch, [bEff, TAG_DIM]),
-  });
+  let condOut: ort.InferenceSession.OnnxValueMapType;
+  try {
+    condOut = await sessions.cond.run({
+      global_cond: new ort.Tensor("float32", gcBatch, [bEff, 9]),
+      mapper_id: new ort.Tensor("int64", mapperBatch, [bEff]),
+      tag_vec: new ort.Tensor("float32", tagBatch, [bEff, TAG_DIM]),
+    });
+  } catch (err) {
+    throw new Error(`[cond B=${bEff}, ${sessions.backend}] ${err instanceof Error ? err.message : String(err)}`);
+  }
   const adaTensor = condOut.ada_params;
 
   // 4. Autoregressive KV-cached sampling loop (GPU-resident KV cache + Blood WASM physics/slider core)
@@ -681,20 +693,25 @@ export async function runBeatmapGeneration(
         }
       }
 
-      const outerOut = await sessions.outer.run({
-        step_idx: new ort.Tensor("float32", new Float32Array([stepI]), [1]),
-        is_bos: new ort.Tensor("bool", new Uint8Array([stepI === 0 ? 1 : 0]), [1]),
-        prev_tokens: new ort.Tensor("int64", prevTokens, [bEff, 11]),
-        cursor_state: new ort.Tensor("float32", cStates, [bEff, CURSOR_STATE_DIM]),
-        la_raw: new ort.Tensor("float32", laRaw, [bEff, NUM_LOOKAHEAD * 64]),
-        step_beat_pos: new ort.Tensor("float32", stepBp, [bEff]),
-        ada_params: adaTensor,
-        beat_mask: beatMaskTensor,
-        cross_k: crossKTensor,
-        cross_v: crossVTensor,
-        past_k: pastK,
-        past_v: pastV,
-      });
+      let outerOut: ort.InferenceSession.OnnxValueMapType;
+      try {
+        outerOut = await sessions.outer.run({
+          step_idx: new ort.Tensor("float32", new Float32Array([stepI]), [1]),
+          is_bos: new ort.Tensor("bool", new Uint8Array([stepI === 0 ? 1 : 0]), [1]),
+          prev_tokens: new ort.Tensor("int64", prevTokens, [bEff, 11]),
+          cursor_state: new ort.Tensor("float32", cStates, [bEff, CURSOR_STATE_DIM]),
+          la_raw: new ort.Tensor("float32", laRaw, [bEff, NUM_LOOKAHEAD * 64]),
+          step_beat_pos: new ort.Tensor("float32", stepBp, [bEff]),
+          ada_params: adaTensor,
+          beat_mask: beatMaskTensor,
+          cross_k: crossKTensor,
+          cross_v: crossVTensor,
+          past_k: pastK,
+          past_v: pastV,
+        });
+      } catch (err) {
+        throw new Error(`[outer_step step=${stepI}, ${sessions.backend}] ${err instanceof Error ? err.message : String(err)}`);
+      }
 
       // Release previous step's GPU KV buffers immediately
       safeDispose(pastK);

@@ -64,17 +64,35 @@ class _EncoderExport(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         slot_mask: torch.Tensor,
-        sdpa_mask: torch.Tensor,
+        win_mask: torch.Tensor,
+        W: int,
     ) -> torch.Tensor:
+        """Exact O(T * W) block-windowed sliding attention (|i - j| <= W) — avoids O(T^2) SafeInt overflow."""
         B, T, D = x.shape
+        n_blk = T // W
+        H = blk.n_heads
+        Dh = blk.head_dim
+
         h = blk.norm1(x)
-        qkv = blk.qkv(h).view(B, T, 3, blk.n_heads, blk.head_dim)
+        qkv = blk.qkv(h).view(B, T, 3, H, Dh)
         q, k, v = qkv.unbind(dim=2)
-        q = _apply_1d_rope(blk.q_norm(q).transpose(1, 2), cos, sin)
+        q = _apply_1d_rope(blk.q_norm(q).transpose(1, 2), cos, sin)  # (B, H, T, Dh)
         k = _apply_1d_rope(blk.k_norm(k).transpose(1, 2), cos, sin)
         v = v.transpose(1, 2)
-        attn = _sdpa_explicit(q, k, v, attn_mask=sdpa_mask)
-        attn = attn.transpose(1, 2).contiguous().view(B, T, D)
+
+        q_blk = q.view(B, H, n_blk, W, Dh)
+        k_blk = k.view(B, H, n_blk, W, Dh)
+        v_blk = v.view(B, H, n_blk, W, Dh)
+
+        # Pad 1 zero block on left and right along n_blk (dim=2) -> gather [b-1, b, b+1] (3*W keys per block)
+        zero_blk = torch.zeros((B, H, 1, W, Dh), dtype=k.dtype, device=k.device)
+        k_pad = torch.cat([zero_blk, k_blk, zero_blk], dim=2)
+        v_pad = torch.cat([zero_blk, v_blk, zero_blk], dim=2)
+        k_win = torch.cat([k_pad[:, :, :-2], k_pad[:, :, 1:-1], k_pad[:, :, 2:]], dim=3)  # (B, H, n_blk, 3*W, Dh)
+        v_win = torch.cat([v_pad[:, :, :-2], v_pad[:, :, 1:-1], v_pad[:, :, 2:]], dim=3)
+
+        attn = _sdpa_explicit(q_blk, k_win, v_win, attn_mask=win_mask)  # (B, H, n_blk, W, Dh)
+        attn = attn.reshape(B, H, T, Dh).transpose(1, 2).contiguous().view(B, T, D)
         x = x + blk.proj(attn)
         mask_f = slot_mask.unsqueeze(-1).to(x.dtype)
         x = x + blk.conv(blk.norm_conv(x), mask_f=mask_f)
@@ -120,13 +138,21 @@ class _EncoderExport(nn.Module):
         fine_pos = torch.arange(T, device=x.device, dtype=torch.float32).unsqueeze(0).expand(B, T)
         f_cos, f_sin = self.enc.fine_rope(fine_pos)
 
-        idx = torch.arange(T, device=x.device)
-        win = (idx[:, None] - idx[None, :]).abs() <= W
-        eye = idx[:, None] == idx[None, :]
-        sdpa_mask = (win[None, None, :, :] & slot_mask[:, None, None, :]) | eye[None, None, :, :]
+        # Build exact O(T * W) local block-window mask (B, 1, n_blk, W, 3*W) — T must be a multiple of W (96)
+        n_blk = T // W
+        m_blk = slot_mask.view(B, n_blk, W)
+        false_blk = torch.zeros((B, 1, W), dtype=torch.bool, device=x.device)
+        m_pad = torch.cat([false_blk, m_blk, false_blk], dim=1)
+        m_win = torch.cat([m_pad[:, :-2], m_pad[:, 1:-1], m_pad[:, 2:]], dim=2)  # (B, n_blk, 3*W)
+
+        qi = torch.arange(W, device=x.device) + W
+        kj = torch.arange(3 * W, device=x.device)
+        rel_win = (qi[:, None] - kj[None, :]).abs() <= W       # (W, 3*W)
+        rel_eye = qi[:, None] == kj[None, :]                   # (W, 3*W)
+        win_mask = (rel_win[None, None, None, :, :] & m_win[:, None, :, None, :]) | rel_eye[None, None, None, :, :]
 
         for blk in self.enc.fine_pre:
-            x = self._run_fine_block(blk, x, f_cos, f_sin, slot_mask, sdpa_mask)
+            x = self._run_fine_block(blk, x, f_cos, f_sin, slot_mask, win_mask, W)
 
         beat_mask = slot_mask.view(B, M, SLOTS_PER_BEAT).any(dim=-1)
         h_beat = self.enc.pool_proj(x.view(B, M, SLOTS_PER_BEAT * D))
@@ -141,7 +167,7 @@ class _EncoderExport(nn.Module):
         x = (x + self.enc.upsample_gate.tanh() * up) * slot_mask.unsqueeze(-1).to(x.dtype)
 
         for blk in self.enc.fine_post:
-            x = self._run_fine_block(blk, x, f_cos, f_sin, slot_mask, sdpa_mask)
+            x = self._run_fine_block(blk, x, f_cos, f_sin, slot_mask, win_mask, W)
 
         h_fine = self.enc.out_fine_norm(x)
         h_beat = self.enc.out_beat_norm(h_beat)
@@ -512,8 +538,8 @@ def export_mappu_onnx(
     Dh = D // H
     L = cfg.dec_layers
 
-    # 1. encoder.onnx
-    T_dum = 96
+    # 1. encoder.onnx (T must be a multiple of enc_window=96; use 3 blocks so n_blk traces dynamically)
+    T_dum = 288
     M_dum = T_dum // SLOTS_PER_BEAT
     enc_mod = _EncoderExport(model).eval()
     _export_graph(
@@ -691,11 +717,11 @@ def verify_onnx_parity(
     Dh = D // H
 
     torch.manual_seed(123)
-    T = 144  # 12 beats (different from dummy T=96 to verify dynamic shape)
+    T = 480  # 5 * enc_window(96) = 40 beats (different from dummy T=288 to verify dynamic n_blk)
     B = 2
     spec = torch.randn(1, T, cfg.spec_dim)
     grid_cond = torch.randn(1, T, cfg.grid_cond_dim)
-    beat_pos = torch.linspace(0.0, 12.0, T).unsqueeze(0)
+    beat_pos = torch.linspace(0.0, 40.0, T).unsqueeze(0)
     slot_mask = torch.ones(1, T, dtype=torch.bool)
     slot_mask[0, -5:] = False
 
