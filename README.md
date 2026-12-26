@@ -13,7 +13,28 @@ Originally forked from [OliBomby/Mapperatorinator](https://github.com/OliBomby/M
 
 ## Quick Start
 
-The supported setup is the Nix flake (x86_64 Linux, Python 3.11, PyTorch 2.10 with CUDA 12.8). See [NIX.md](NIX.md) for details.
+Requires Python `3.11` or `3.12` and `ffmpeg` on `PATH`. Works on **Windows (NVIDIA CUDA / CPU)**, **macOS (Apple Silicon MPS / CPU)**, and **Linux (CUDA / CPU / NixOS)**.
+
+### Windows, macOS, and Linux (`uv` or `pip`)
+
+```sh
+# Install directly from GitHub with uv (recommended — pulls CUDA 12.8 on Windows/Linux, MPS on macOS, and rosu-pp-py automatically)
+git clone https://github.com/drobson03/mappu.git
+cd mappu
+uv sync
+uv run mappu generate path/to/song.mp3 --sr 5.5
+
+# Or install with plain pip (make sure PyTorch matches your GPU if using NVIDIA CUDA)
+pip install git+https://github.com/drobson03/mappu.git
+mappu generate path/to/song.mp3 --sr 5.5 --default-style-tags --cfg 1.5
+```
+
+- **Star Rating & PP:** Linux `x86_64` uses the bundled Blood `rosu-pp` library (`librosu_blood.so`); Windows, macOS, and ARM64 automatically install and use the prebuilt [`rosu-pp-py`](https://pypi.org/project/rosu-pp-py/) wheel.
+- **Check your setup:** Run `mappu cuda-check` to inspect PyTorch, selected device (`cuda` / `mps` / `cpu`), active `rosu-pp` backend, and `ffmpeg`.
+
+### NixOS / Nix Flake (x86_64 Linux + CUDA 12.8)
+
+See [NIX.md](NIX.md) for Nix details.
 
 ```sh
 # Generate a 5.5★ beatmap directly from any audio file (auto-downloads drobson03/mappu-gen3)
@@ -26,20 +47,6 @@ nix run . -- generate /path/to/song.mp3 --sr 5.8 \
 # Development shell (same environment + uv)
 nix develop
 mappu generate /path/to/song.mp3 --sr 5.5
-```
-
-Without Nix, install the locked environment with [uv](https://docs.astral.sh/uv/) and run from the repository root:
-
-```sh
-uv sync
-uv run python -m mappu generate /path/to/song.mp3 --sr 5.5
-```
-
-Star ratings and PP come from `rosu-pp/rosu-pp-blood` (built automatically by Nix). Without Nix, install [Blood](https://blood-lang.org/) 0.0.19, Clang, and `lld`, then build it once:
-
-```sh
-(cd rosu-pp/rosu-pp-blood && blood build . --emit cdylib -o librosu_blood.so)
-export ROSU_BLOOD_LIB="$PWD/rosu-pp/rosu-pp-blood/librosu_blood.so"
 ```
 
 ## Generation Options (`mappu generate`)

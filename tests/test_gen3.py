@@ -472,6 +472,69 @@ class TestGen3(unittest.TestCase):
         self.assertEqual(artist, "Eidola")
         self.assertEqual(title, "Niflheimr")
 
+    def test_cross_platform_device_selection_and_rosu_py_fallback(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        from mappu.beatmap import rosu_blood
+        from mappu.beatmap.metrics import compute_beatmap_metrics
+        from mappu.gen3.pipeline import select_torch_device
+
+        self.assertEqual(select_torch_device("cpu").type, "cpu")
+        with patch("torch.cuda.is_available", return_value=False):
+            fake_mps = types.SimpleNamespace(is_available=lambda: True)
+            with patch.object(torch.backends, "mps", fake_mps, create=True):
+                self.assertEqual(select_torch_device("auto").type, "mps")
+            fake_no_mps = types.SimpleNamespace(is_available=lambda: False)
+            with patch.object(torch.backends, "mps", fake_no_mps, create=True):
+                self.assertEqual(select_torch_device("auto").type, "cpu")
+
+        # Simulate Windows/macOS where Blood librosu_blood.so cannot load -> falls back to rosu_pp_py
+        fake_mod = types.ModuleType("rosu_pp_py")
+
+        class _FakeBeatmap:
+            def __init__(self, bytes=None, content=None):
+                self.mode = 0
+                self.n_circles = 20
+                self.n_sliders = 5
+                self.n_spinners = 0
+
+        class _FakeDiff:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def calculate(self, bm):
+                return types.SimpleNamespace(
+                    stars=5.42, aim=2.81, speed=2.55, reading=0.9,
+                    n_circles=20, n_sliders=5, n_spinners=0, max_combo=35,
+                    speed_note_count=12.0, reading_difficult_note_count=4.0, aim_difficult_slider_count=2.0,
+                )
+
+            def strains(self, bm):
+                return types.SimpleNamespace(aim=[1.0, 3.0, 2.0], speed=[0.5, 1.5])
+
+        class _FakePerf:
+            def __init__(self, **kwargs):
+                pass
+
+            def calculate(self, diff):
+                return types.SimpleNamespace(pp=271.5, pp_aim=130.0, pp_speed=110.0, pp_accuracy=31.5, pp_reading=8.0)
+
+        fake_mod.Beatmap = _FakeBeatmap
+        fake_mod.Difficulty = _FakeDiff
+        fake_mod.Performance = _FakePerf
+        fake_mod.GameMode = types.SimpleNamespace(Osu=0)
+
+        with patch.object(rosu_blood, "_library", side_effect=ImportError("no linux .so on win32")):
+            with patch.dict(sys.modules, {"rosu_pp_py": fake_mod}):
+                self.assertEqual(rosu_blood.active_backend(), "rosu-pp-py")
+                m = compute_beatmap_metrics(content=_make_synthetic_osu(), lazer=True)
+                self.assertIsNotNone(m)
+                self.assertAlmostEqual(m.stars, 5.42)
+                self.assertAlmostEqual(m.pp, 271.5)
+                self.assertAlmostEqual(m.max_aim_strain, 3.0)
+                self.assertAlmostEqual(m.mean_aim_strain, 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

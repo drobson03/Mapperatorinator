@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import importlib.util
 import math
+import sys
 from typing import Any
 
 import torch
@@ -40,9 +42,13 @@ from mappu.rhythm.grid import GRID_COND_DIM, SLOTS_PER_BEAT
 from mappu.rhythm.model import ConformerConvModule
 
 try:
-    from torch.nn.attention.flex_attention import create_block_mask, flex_attention as _raw_flex_attention
-    _compiled_flex_attention = torch.compile(_raw_flex_attention)
-    _HAS_FLEX = True
+    if sys.platform != "win32" and importlib.util.find_spec("triton") is not None:
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention as _raw_flex_attention
+        _compiled_flex_attention = torch.compile(_raw_flex_attention)
+        _HAS_FLEX = True
+    else:
+        _compiled_flex_attention = None
+        _HAS_FLEX = False
 except Exception:
     _compiled_flex_attention = None
     _HAS_FLEX = False

@@ -19,15 +19,21 @@ COMMANDS = {
 
 
 def cuda_check():
+    import shutil
     import torch
+    from mappu.beatmap import rosu_blood
+    from mappu.gen3.pipeline import select_torch_device
 
-    print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}", flush=True)
-    torch.cuda.init()
-    print(torch.cuda.get_device_name())
-    x = torch.ones((64, 64), device="cuda")
-    if (x @ x).sum().item() != 64 ** 3:
-        raise SystemExit("CUDA matrix multiplication failed")
-    print("CUDA matrix multiplication passed")
+    dev = select_torch_device("auto")
+    print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}, selected device: {dev}", flush=True)
+    print(f"rosu-pp backend: {rosu_blood.active_backend()}, ffmpeg: {shutil.which('ffmpeg') or 'missing'}", flush=True)
+    if dev.type == "cuda":
+        torch.cuda.init()
+        print(torch.cuda.get_device_name())
+    x = torch.ones((64, 64), device=dev)
+    if abs((x @ x).sum().item() - 64 ** 3) > 1e-2:
+        raise SystemExit(f"{dev.type.upper()} matrix multiplication failed")
+    print(f"{dev.type.upper()} matrix multiplication passed")
 
 
 def usage() -> str:

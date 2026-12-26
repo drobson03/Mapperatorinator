@@ -173,14 +173,29 @@ def _resolve_gen3_source(
     raise FileNotFoundError(f"Gen-3 checkpoint not found: {spec}")
 
 
+def select_torch_device(device: torch.device | str | None = None) -> torch.device:
+    """Resolve `auto`/None to CUDA -> Apple Silicon MPS -> CPU."""
+    if isinstance(device, torch.device):
+        return device
+    spec = (device or "auto").strip().lower()
+    if spec != "auto":
+        return torch.device(spec)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    mps_backend = getattr(torch.backends, "mps", None)
+    if mps_backend is not None and mps_backend.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 def load_gen3_checkpoint(
     ckpt_path: str | Path | None = None,
     *,
-    device: torch.device | str = "cuda",
+    device: torch.device | str | None = "auto",
     use_ema: bool = True,
     revision: str | None = None,
 ) -> Gen3Model:
-    dev = torch.device(device)
+    dev = select_torch_device(device)
     if dev.type == "cuda":
         ensure_triton_libcuda_env()
     kind, weights_path, config_path = _resolve_gen3_source(ckpt_path, revision=revision)
@@ -338,9 +353,10 @@ def generate_gen3_beatmap(
     apply_physics: bool = True,
     seed: int = 42,
     revision: str | None = None,
+    device: torch.device | str | None = "auto",
 ) -> dict:
     t0 = time.time()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = select_torch_device(device)
     audio_path = Path(audio_path)
     feature_dir = default_feature_dir() if feature_dir is None else Path(feature_dir)
     output_osz = Path(output_osz)
@@ -357,14 +373,14 @@ def generate_gen3_beatmap(
     if version is None:
         version = f"Mappu {target_sr:.1f}*"
 
-    model = load_gen3_checkpoint(ckpt_path, device=device, use_ema=True, revision=revision)
+    model = load_gen3_checkpoint(ckpt_path, device=dev, use_ema=True, revision=revision)
     digest, song_dur_ms, use_stems, use_topline = _resolve_optional_aux_features(
         audio_path,
         feature_dir,
         model_has_stems=bool(model.cfg.stems_dim > 0),
         model_has_topline=bool(model.cfg.topline_dim > 0),
         aux_mode=aux_mode,
-        device=device,
+        device=dev,
     )
     store = SongFeatureStore(
         feature_dir,
@@ -496,7 +512,7 @@ def generate_gen3_beatmap(
         cfg_scale=cfg_scale,
         apply_physics=apply_physics,
         seed=seed,
-        device=device,
+        device=dev,
     )
 
     bg_line = f'0,0,"{bg_path.name}",0,0' if bg_path is not None else ""
@@ -621,6 +637,7 @@ def main() -> None:
     p.add_argument("--top-p", type=float, default=0.92)
     p.add_argument("--cfg", type=float, default=1.25)
     p.add_argument("--no-physics", action="store_true")
+    p.add_argument("--device", default="auto", help="Compute device: auto (CUDA/MPS/CPU), cuda, mps, or cpu.")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
 
@@ -693,6 +710,7 @@ def main() -> None:
         apply_physics=not args.no_physics,
         seed=args.seed,
         revision=args.revision,
+        device=args.device,
     )
 
 

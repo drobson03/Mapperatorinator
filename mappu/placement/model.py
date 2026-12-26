@@ -31,7 +31,7 @@ from mappu.placement.styles import MAPPER_VOCAB_SIZE, TAG_DIM
 
 def ensure_triton_libcuda_env() -> None:
     """On NixOS (no /sbin/ldconfig), point Triton at /run/opengl-driver/lib so torch.compile works."""
-    if os.environ.get("TRITON_LIBCUDA_PATH"):
+    if os.name != "posix" or os.environ.get("TRITON_LIBCUDA_PATH"):
         return
     if not Path("/sbin/ldconfig").exists() and Path("/run/opengl-driver/lib/libcuda.so.1").exists():
         os.environ["TRITON_LIBCUDA_PATH"] = "/run/opengl-driver/lib"

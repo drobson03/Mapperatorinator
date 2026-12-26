@@ -1,15 +1,19 @@
-"""ctypes binding for the Blood port of rosu-pp in rosu-pp/rosu-pp-blood.
+"""ctypes binding for the Blood port of rosu-pp, with cross-platform `rosu-pp-py` fallback.
 
-Rates osu!standard beatmaps for a perfect play, with no mods or with HD. The compiled
-library is found through the ROSU_BLOOD_LIB environment variable, which the Nix flake sets.
+Rates osu!standard beatmaps for a perfect play, with no mods or with HD.
+- On Linux x86_64 (or whenever `ROSU_BLOOD_LIB` is set), uses the fast compiled Blood library.
+- On Windows, macOS, or Linux ARM64 where the Linux `.so` cannot load, automatically falls
+  back to the prebuilt `rosu-pp-py` wheel (`pip install rosu-pp-py`) so Star Rating, PP,
+  and aim/speed strain metrics work identically on every OS.
 """
 from __future__ import annotations
 
 import ctypes
-import os
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 from pathlib import Path
+import platform
 from typing import Sequence
 
 _OK, _UNSUPPORTED_MODE = 1, 2
@@ -54,16 +58,20 @@ _N_FIELDS = len(Rating.__dataclass_fields__)
 _BUNDLED_LIB = Path(__file__).with_name("librosu_blood.so")
 
 
+def _is_linux_x86_64() -> bool:
+    return platform.system().lower() == "linux" and platform.machine().lower() in ("x86_64", "amd64")
+
+
 def resolve_library_path() -> str:
-    """Return ROSU_BLOOD_LIB if set, otherwise fall back to the bundled generic x86_64 librosu_blood.so."""
+    """Return ROSU_BLOOD_LIB if set, otherwise fall back to the bundled x86_64 Linux librosu_blood.so."""
     env_path = os.environ.get("ROSU_BLOOD_LIB", "").strip()
     if env_path:
         return env_path
-    if _BUNDLED_LIB.is_file():
+    if _is_linux_x86_64() and _BUNDLED_LIB.is_file():
         return str(_BUNDLED_LIB)
     raise ImportError(
-        "ROSU_BLOOD_LIB is not set and bundled librosu_blood.so is missing; "
-        "run inside `nix develop` or build rosu-pp/rosu-pp-blood"
+        "ROSU_BLOOD_LIB is not set and bundled Linux x86_64 librosu_blood.so is unavailable on this platform; "
+        "install `rosu-pp-py` for cross-platform rating or build rosu-pp/rosu-pp-blood"
     )
 
 
@@ -89,6 +97,109 @@ def _library() -> ctypes.CDLL:
     return lib
 
 
+def _rate_beatmap_rosu_pp_py(
+    osu: str | bytes,
+    *,
+    clock_rates: Sequence[float] = (1.0,),
+    lazer: bool = True,
+    hidden: bool = False,
+) -> list[Rating]:
+    """Cross-platform fallback using the PyPI `rosu-pp-py` Rust wheel (Windows/macOS/ARM64)."""
+    import math
+    import rosu_pp_py as rosu  # type: ignore[import-not-found]
+
+    data = osu.encode("utf-8", "surrogatepass") if isinstance(osu, str) else bytes(osu)
+    try:
+        bm = rosu.Beatmap(bytes=data)
+    except TypeError:
+        bm = rosu.Beatmap(content=data.decode("utf-8", "replace"))
+    except Exception as exc:
+        raise RosuError(f"rosu-pp-py could not parse beatmap: {exc}") from exc
+
+    mode = getattr(bm, "mode", 0)
+    osu_mode = getattr(getattr(rosu, "GameMode", None), "Osu", 0)
+    if mode not in (0, osu_mode):
+        raise RosuError("only osu!standard beatmaps are supported")
+
+    n_circles = float(getattr(bm, "n_circles", 0) or 0)
+    n_sliders = float(getattr(bm, "n_sliders", 0) or 0)
+    n_spinners = float(getattr(bm, "n_spinners", 0) or 0)
+
+    def _f(obj, name: str, default: float = 0.0) -> float:
+        val = getattr(obj, name, default)
+        if callable(val):
+            val = val()
+        return float(val) if val is not None else default
+
+    results: list[Rating] = []
+    for rate in clock_rates:
+        options = dict(lazer=bool(lazer), mods="HD" if hidden else "", clock_rate=float(rate))
+        try:
+            difficulty = rosu.Difficulty(**options)
+            diff = difficulty.calculate(bm)
+            perf = rosu.Performance(**options).calculate(diff)
+        except TypeError:
+            options.pop("lazer", None)
+            difficulty = rosu.Difficulty(**options)
+            diff = difficulty.calculate(bm)
+            perf = rosu.Performance(**options).calculate(diff)
+        except Exception as exc:
+            raise RosuError(f"rosu-pp-py failed to rate beatmap: {exc}") from exc
+
+        max_aim_s = mean_aim_s = max_spd_s = mean_spd_s = 0.0
+        try:
+            strains = difficulty.strains(bm)
+            aim_arr = [float(s) for s in (getattr(strains, "aim", []) or []) if math.isfinite(s)]
+            spd_arr = [float(s) for s in (getattr(strains, "speed", []) or []) if math.isfinite(s)]
+            if aim_arr:
+                max_aim_s = max(aim_arr)
+                mean_aim_s = sum(aim_arr) / len(aim_arr)
+            if spd_arr:
+                max_spd_s = max(spd_arr)
+                mean_spd_s = sum(spd_arr) / len(spd_arr)
+        except Exception:
+            pass
+
+        results.append(
+            Rating(
+                stars=_f(diff, "stars"),
+                aim=_f(diff, "aim"),
+                speed=_f(diff, "speed"),
+                reading=_f(diff, "reading"),
+                n_circles=_f(diff, "n_circles", n_circles),
+                n_sliders=_f(diff, "n_sliders", n_sliders),
+                n_spinners=_f(diff, "n_spinners", n_spinners),
+                max_combo=_f(diff, "max_combo"),
+                pp=_f(perf, "pp"),
+                pp_aim=_f(perf, "pp_aim"),
+                pp_speed=_f(perf, "pp_speed"),
+                pp_accuracy=_f(perf, "pp_accuracy"),
+                pp_reading=_f(perf, "pp_reading"),
+                max_aim_strain=max_aim_s,
+                mean_aim_strain=mean_aim_s,
+                max_speed_strain=max_spd_s,
+                mean_speed_strain=mean_spd_s,
+                speed_note_count=_f(diff, "speed_note_count"),
+                reading_difficult_note_count=_f(diff, "reading_difficult_note_count"),
+                aim_difficult_slider_count=_f(diff, "aim_difficult_slider_count"),
+            )
+        )
+    return results
+
+
+def active_backend() -> str:
+    """Return `'blood'` if the native Blood library loads, `'rosu-pp-py'` if the PyPI wheel is available, else `'none'`."""
+    try:
+        _library()
+        return "blood"
+    except ImportError:
+        try:
+            import rosu_pp_py  # noqa: F401
+            return "rosu-pp-py"
+        except ImportError:
+            return "none"
+
+
 def rate_beatmap(
     osu: str | bytes,
     *,
@@ -97,7 +208,14 @@ def rate_beatmap(
     hidden: bool = False,
 ) -> list[Rating]:
     """Rate the text of a .osu file once per clock rate. Raises RosuError if it cannot be rated."""
-    lib = _library()
+    try:
+        lib = _library()
+    except ImportError as blood_err:
+        try:
+            return _rate_beatmap_rosu_pp_py(osu, clock_rates=clock_rates, lazer=lazer, hidden=hidden)
+        except ImportError:
+            raise blood_err from None
+
     data = osu.encode("utf-8", "surrogatepass") if isinstance(osu, str) else bytes(osu)
     n = len(clock_rates)
     rates = (ctypes.c_double * n)(*clock_rates)
