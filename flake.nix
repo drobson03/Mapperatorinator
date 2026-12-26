@@ -90,6 +90,27 @@
         '';
       };
       rosuBloodLib = "${rosuBlood}/lib/librosu_blood.so";
+      # Same Blood rosu-pp compiled to standalone zero-import wasm32 for browser inference.
+      rosuBloodWasm = pkgs.stdenvNoCC.mkDerivation {
+        name = "rosu-blood-wasm";
+        src = pkgs.lib.fileset.toSource {
+          root = ./rosu-pp/rosu-pp-blood;
+          fileset = pkgs.lib.fileset.fileFilter (f: f.hasExt "blood") ./rosu-pp/rosu-pp-blood;
+        };
+        nativeBuildInputs = [ blood pkgs.llvmPackages.clang-unwrapped pkgs.lld ];
+        BLOOD_CC = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+        buildPhase = ''
+          runHook preBuild
+          export HOME="$TMPDIR"
+          blood build . --release --opt z --target wasm32-unknown-unknown --emit cdylib -o rosu_blood.wasm
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          install -D rosu_blood.wasm "$out/lib/rosu_blood.wasm"
+          runHook postInstall
+        '';
+      };
       pythonSet = (pkgs.callPackage pyproject-nix.build.packages { inherit python; }).overrideScope
         (pkgs.lib.composeManyExtensions [
           pyproject-build-systems.overlays.wheel
@@ -134,7 +155,7 @@
         '';
       };
     in {
-      packages.${system} = { default = launcher; inherit lazer blood; rosu-blood = rosuBlood; };
+      packages.${system} = { default = launcher; inherit lazer blood; rosu-blood = rosuBlood; rosu-blood-wasm = rosuBloodWasm; };
       devShells.${system}.default = pkgs.mkShell {
         packages = [ launcher lazer env pkgs.uv pkgs.ffmpeg_7 pkgs.openssl blood pkgs.lld ];
         LD_LIBRARY_PATH = libs;
