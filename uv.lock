@@ -3,10 +3,10 @@ revision = 5
 requires-python = ">=3.11, <3.13"
 resolution-markers = [
     "python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
-    "python_full_version < '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
     "python_full_version >= '3.12' and platform_machine == 'AMD64' and sys_platform == 'win32'",
-    "python_full_version < '3.12' and platform_machine == 'AMD64' and sys_platform == 'win32'",
     "python_full_version >= '3.12' and platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "python_full_version < '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "python_full_version < '3.12' and platform_machine == 'AMD64' and sys_platform == 'win32'",
     "python_full_version < '3.12' and platform_machine == 'arm64' and sys_platform == 'darwin'",
 ]
 supported-markers = [
@@ -584,7 +584,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=22.0.0" },
     { name = "pydub", specifier = ">=0.25.1" },
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "rosu-pp-py", marker = "platform_machine != 'x86_64' or sys_platform != 'linux'", specifier = ">=1.0.0" },
+    { name = "rosu-pp-py", marker = "platform_machine != 'x86_64' or sys_platform != 'linux'", git = "https://github.com/drobson03/rosu-pp-py.git?rev=lazer-20260706" },
     { name = "safetensors", specifier = ">=0.4.5" },
     { name = "slider", url = "https://github.com/OliBomby/slider/archive/ea28c484a0a542d6e094e25aa02e1529ff2c8313.tar.gz" },
     { name = "tensorboard", specifier = ">=2.20.0" },
@@ -1192,16 +1192,7 @@ wheels = [
 [[package]]
 name = "rosu-pp-py"
 version = "4.0.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/03/7f/4c694e79653f9d5a9007d27f491ceb46225889baf4b365c5f10cc06b0753/rosu_pp_py-4.0.2.tar.gz", hash = "sha256:6653c66ff031de3f4ee3a93e74257ecfd0b0a9c6389f940af0adb211efa7fde5", size = 40788, upload-time = "2026-04-22T22:17:29.897Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/2e/d3/4c971591d8eb53c18e573abc144981affb2d27af72824288f46734b0b86b/rosu_pp_py-4.0.2-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:098989076c7307c134ba6d809ce8c88628f5cf1bcd69f99bcada24fc018f55bb", size = 563194, upload-time = "2026-04-22T22:16:29.371Z" },
-    { url = "https://files.pythonhosted.org/packages/ff/3e/d2cb1fdb9e685607fa71ea827fb99080b0f4873cc9204e9ac8cf10e478b7/rosu_pp_py-4.0.2-cp311-cp311-win_amd64.whl", hash = "sha256:28725cd4e5915e1d8ca0bd7312180a319ec834077efeb925d14b04128ef614fc", size = 499757, upload-time = "2026-04-22T22:16:58.938Z" },
-    { url = "https://files.pythonhosted.org/packages/c9/3a/b52cb8bbd48f5f1d6b6072b3144baa81a2810dc2967b8550faf78aab9d01/rosu_pp_py-4.0.2-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:eb9356c5e639c3549c6aa91b653aa0fcf49570e43a63470125f962e97941bb1d", size = 561538, upload-time = "2026-04-22T22:16:41.063Z" },
-    { url = "https://files.pythonhosted.org/packages/e8/67/a480a83b1db73157a9d998cd432f4d7f1e68ae3eacae56785d887eae9dc0/rosu_pp_py-4.0.2-cp312-cp312-win_amd64.whl", hash = "sha256:d2134900068e3820411e6252f16df578986a55fbeee06a9b0efbb574b3cd54ce", size = 504120, upload-time = "2026-04-22T22:17:31.9Z" },
-    { url = "https://files.pythonhosted.org/packages/6c/c6/bf98f0b505179238a26c2466650e44ad1654162736faa939a31252e603ae/rosu_pp_py-4.0.2-pp311-pypy311_pp73-macosx_11_0_arm64.whl", hash = "sha256:81b7697c0be292dd487ebe5080989fb82237119326020e9032960d6e0f0522ac", size = 563743, upload-time = "2026-04-22T22:17:13.869Z" },
-    { url = "https://files.pythonhosted.org/packages/dc/ce/e04e5dd2b2624dcfddca5e4903d7a82d52cdc060df0ed233083b40ab769b/rosu_pp_py-4.0.2-pp311-pypy311_pp73-win_amd64.whl", hash = "sha256:ae4eeffaddf61919b64b9b0b6722c7e7ad563c249b012751faefad870f12538d", size = 499615, upload-time = "2026-04-22T22:16:25.039Z" },
-]
+source = { git = "https://github.com/drobson03/rosu-pp-py.git?rev=lazer-20260706#bd6963ed738f8d1818c0c5392552710567c370f1" }
 
 [[package]]
 name = "safetensors"
@@ -1417,8 +1408,8 @@ version = "2.10.0+cu128"
 source = { registry = "https://download.pytorch.org/whl/cu128" }
 resolution-markers = [
     "python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
-    "python_full_version < '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
     "python_full_version >= '3.12' and platform_machine == 'AMD64' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
     "python_full_version < '3.12' and platform_machine == 'AMD64' and sys_platform == 'win32'",
 ]
 dependencies = [
@@ -1482,8 +1473,8 @@ version = "2.10.0+cu128"
 source = { registry = "https://download.pytorch.org/whl/cu128" }
 resolution-markers = [
     "python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
-    "python_full_version < '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
     "python_full_version >= '3.12' and platform_machine == 'AMD64' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'",
     "python_full_version < '3.12' and platform_machine == 'AMD64' and sys_platform == 'win32'",
 ]
 dependencies = [

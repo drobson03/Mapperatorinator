@@ -29,7 +29,7 @@ dependencies = [
   "safetensors>=0.4.5",
   "mido>=1.3.3",
   "librosa>=0.11.0",
-  "rosu-pp-py>=1.0.0; sys_platform != 'linux' or platform_machine != 'x86_64'",
+  "rosu-pp-py @ git+https://github.com/drobson03/rosu-pp-py.git@lazer-20260706 ; sys_platform != 'linux' or platform_machine != 'x86_64'",
   "torch>=2.5.0",
   "torchaudio>=2.5.0",
 ]

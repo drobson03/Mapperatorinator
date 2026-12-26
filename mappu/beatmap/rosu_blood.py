@@ -3,8 +3,8 @@
 Rates osu!standard beatmaps for a perfect play, with no mods or with HD.
 - On Linux x86_64 (or whenever `ROSU_BLOOD_LIB` is set), uses the fast compiled Blood library.
 - On Windows, macOS, or Linux ARM64 where the Linux `.so` cannot load, automatically falls
-  back to the prebuilt `rosu-pp-py` wheel (`pip install rosu-pp-py`) so Star Rating, PP,
-  and aim/speed strain metrics work identically on every OS.
+  back to `rosu-pp-py` (`drobson03/rosu-pp-py@lazer-20260706`) so Star Rating, PP, reading,
+  and aim/speed strain metrics match the Blood port identically on every OS.
 """
 from __future__ import annotations
 
@@ -71,7 +71,8 @@ def resolve_library_path() -> str:
         return str(_BUNDLED_LIB)
     raise ImportError(
         "ROSU_BLOOD_LIB is not set and bundled Linux x86_64 librosu_blood.so is unavailable on this platform; "
-        "install `rosu-pp-py` for cross-platform rating or build rosu-pp/rosu-pp-blood"
+        "install `git+https://github.com/drobson03/rosu-pp-py.git@lazer-20260706` for cross-platform rating "
+        "or build rosu-pp/rosu-pp-blood"
     )
 
 
@@ -104,7 +105,7 @@ def _rate_beatmap_rosu_pp_py(
     lazer: bool = True,
     hidden: bool = False,
 ) -> list[Rating]:
-    """Cross-platform fallback using the PyPI `rosu-pp-py` Rust wheel (Windows/macOS/ARM64)."""
+    """Cross-platform fallback using `rosu-pp-py` (`drobson03/rosu-pp-py@lazer-20260706`)."""
     import math
     import rosu_pp_py as rosu  # type: ignore[import-not-found]
 

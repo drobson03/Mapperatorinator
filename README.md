@@ -29,7 +29,7 @@ pip install git+https://github.com/drobson03/mappu.git
 mappu generate path/to/song.mp3 --sr 5.5 --default-style-tags --cfg 1.5
 ```
 
-- **Star Rating & PP:** Linux `x86_64` uses the bundled Blood `rosu-pp` library (`librosu_blood.so`); Windows, macOS, and ARM64 automatically install and use the prebuilt [`rosu-pp-py`](https://pypi.org/project/rosu-pp-py/) wheel.
+- **Star Rating & PP:** Linux `x86_64` uses the bundled Blood `rosu-pp` library (`librosu_blood.so`); Windows, macOS, and ARM64 automatically install the matching [`drobson03/rosu-pp-py@lazer-20260706`](https://github.com/drobson03/rosu-pp-py/tree/lazer-20260706) fork (requires Rust/Cargo to build from source if no prebuilt wheel is installed).
 - **Check your setup:** Run `mappu cuda-check` to inspect PyTorch, selected device (`cuda` / `mps` / `cpu`), active `rosu-pp` backend, and `ffmpeg`.
 
 ### NixOS / Nix Flake (x86_64 Linux + CUDA 12.8)
