@@ -1,4 +1,4 @@
-"""Lossless Beat-Grid + Polar-Flow event codec, physical cursor state, and .osu exporter for Gen-3."""
+"""Lossless Beat-Grid + Polar-Flow event codec, physical cursor state, and .osu exporter for Mappu."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -388,8 +388,8 @@ def compute_valid_slider_exit_mask(
 
 
 @dataclass
-class Gen3Sequence:
-    """Complete full-song Gen-3 autoregressive event sequence aligned to the canonical 1/12-beat grid."""
+class MappuSequence:
+    """Complete full-song Mappu autoregressive event sequence aligned to the canonical 1/12-beat grid."""
 
     # Beat-grid arrays (length T)
     slot_time_ms: np.ndarray        # (T,) float32
@@ -497,7 +497,7 @@ def _encode_from_arrays(
     beatmap_path: str = "",
     song_key: str = "",
     max_steps: int | None = None,
-) -> Gen3Sequence | None:
+) -> MappuSequence | None:
     T = int(len(slot_time_ms))
     N = int(len(obj_type))
     if T < 16 or N < 8:
@@ -706,7 +706,7 @@ def _encode_from_arrays(
     cstate_eos = encode_cursor_state(ex, ey, theta, prev_kind, prev_odd_rep, prev_dist)
     _append_step(cur_slot, cur_slot, cstate_eos, DELTA_EOS)
 
-    return Gen3Sequence(
+    return MappuSequence(
         slot_time_ms=np.asarray(slot_time_ms, dtype=np.float32),
         beat_pos=np.asarray(beat_pos, dtype=np.float32),
         grid_cond=np.asarray(grid_cond, dtype=np.float32),
@@ -756,7 +756,7 @@ def _encode_from_arrays(
     )
 
 
-def encode_beatmap_to_gen3(
+def encode_beatmap(
     bm: Beatmap,
     *,
     target_sr: float,
@@ -774,8 +774,8 @@ def encode_beatmap_to_gen3(
     song_key: str = "",
     max_slots: int | None = None,
     max_steps: int | None = None,
-) -> Gen3Sequence | None:
-    """Parse an osu!standard `Beatmap` directly into a full-song `Gen3Sequence`."""
+) -> MappuSequence | None:
+    """Parse an osu!standard `Beatmap` directly into a full-song `MappuSequence`."""
     pb = extract_placement_beatmap(
         bm,
         target_sr=target_sr,
@@ -832,12 +832,12 @@ def encode_beatmap_to_gen3(
     )
 
 
-def encode_joined_shards_to_gen3(
+def encode_joined_shards(
     r1: dict,
     r2: dict,
     *,
     max_steps: int | None = None,
-) -> Gen3Sequence | None:
+) -> MappuSequence | None:
     """Zero-download join of a cached Stage 1 `web_shards_v2_snap24` record + Stage 2 `placement/web_shards` record."""
     return _encode_from_arrays(
         slot_time_ms=np.asarray(r1["slot_time_ms"], dtype=np.float32),
@@ -873,8 +873,8 @@ def encode_joined_shards_to_gen3(
     )
 
 
-def sequence_to_events(seq: Gen3Sequence) -> list[dict]:
-    """Deterministically roll out a `Gen3Sequence`'s polar-flow tokens back into 2D osu! hit objects."""
+def sequence_to_events(seq: MappuSequence) -> list[dict]:
+    """Deterministically roll out a `MappuSequence`'s polar-flow tokens back into 2D osu! hit objects."""
     T = seq.n_slots
     sm = max(0.2, float(seq.slider_multiplier))
     events: list[dict] = []
@@ -970,7 +970,7 @@ def sequence_to_events(seq: Gen3Sequence) -> list[dict]:
     return events
 
 
-def decode_gen3_to_osu(
+def decode_to_osu(
     *,
     slot_time_ms: np.ndarray,
     beat_pos: np.ndarray,
@@ -978,8 +978,8 @@ def decode_gen3_to_osu(
     events: Sequence[dict],
     title: str = "Generated",
     artist: str = "Unknown",
-    creator: str = "Mappu Gen3",
-    version: str = "Gen3 5.5",
+    creator: str = "Mappu",
+    version: str = "Mappu 5.5",
     audio_filename: str = "audio.ogg",
     background_line: str = "",
     circle_size: float = 4.0,
@@ -989,7 +989,7 @@ def decode_gen3_to_osu(
     slider_multiplier: float = 1.7,
     slider_tick_rate: float = 1.0,
 ) -> str:
-    """Serialize decoded Gen-3 events into a complete valid osu! v14 `.osu` file."""
+    """Serialize decoded Mappu events into a complete valid osu! v14 `.osu` file."""
     T = len(slot_time_ms)
     sm = max(0.4, float(slider_multiplier))
     sm_written = float(f"{sm:.2f}")
@@ -1138,7 +1138,7 @@ ArtistUnicode:{artist}
 Creator:{creator}
 Version:{version}
 Source:
-Tags:gen3 polar-flow beat-grid
+Tags:mappu polar-flow beat-grid
 
 [Difficulty]
 HPDrainRate:{hp_drain_rate:.1f}

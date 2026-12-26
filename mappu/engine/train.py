@@ -1,4 +1,4 @@
-"""Trainer for Gen-3 Full-Song Autoregressive Beat-Grid + Polar-Flow Transformer.
+"""Trainer for Mappu Full-Song Autoregressive Beat-Grid + Polar-Flow Transformer.
 
 Supports:
   --mode pretrain : 30+ stereo `original/` shards (chunked RAM loading) with live local RQL val NLL + human-metric eval.
@@ -23,28 +23,28 @@ from torch.utils.data import DataLoader
 from torch.utils.checkpoint import checkpoint as grad_ckpt
 
 from mappu.beatmap.metrics import compute_beatmap_metrics, osu_content_stack_metrics
-from mappu.gen3.data import (
-    DEFAULT_GEN3_LAZER_CACHE,
-    DEFAULT_GEN3_SHARD_DIR,
+from mappu.engine.data import (
+    DEFAULT_LAZER_CACHE,
+    DEFAULT_SHARD_DIR,
     DEFAULT_S1_SHARD_DIR,
     DEFAULT_S2_SHARD_DIR,
-    Gen3Dataset,
+    MappuDataset,
     LengthBucketBatchSampler,
-    build_joined_gen3_shards,
-    collate_gen3_batch,
-    load_lazer_gen3_records,
+    build_joined_shards,
+    collate_mappu_batch,
+    load_lazer_records,
     load_shard_chunk,
 )
-from mappu.gen3.model import Gen3Config, Gen3Model, compute_gen3_loss
-from mappu.gen3.sampler import sample_gen3_candidates, select_best_gen3_candidate
-from mappu.gen3.schema import OBJ_CIRCLE, OBJ_SLIDER
+from mappu.engine.model import MappuConfig, MappuModel, compute_mappu_loss
+from mappu.engine.sampler import sample_candidates, select_best_candidate
+from mappu.engine.schema import OBJ_CIRCLE, OBJ_SLIDER
 from mappu.placement.data import SONG_STEM_DIM, split_records_by_song
 from mappu.placement.model import ensure_triton_libcuda_env
 from mappu.rhythm.data import SONG_TOPLINE_DIM, SongFeatureStore
 from mappu.rhythm.train import _update_ema
 
 
-def build_gen3_optimizer(
+def build_mappu_optimizer(
     model: nn.Module,
     *,
     lr_muon: float = 1.5e-3,
@@ -130,7 +130,7 @@ def _cosine_lr_scale(step: int, warmup: int, total: int, min_ratio: float = 0.05
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
 
 
-def enable_grad_checkpointing(model: Gen3Model) -> None:
+def enable_grad_checkpointing(model: MappuModel) -> None:
     """Wrap fine encoder & decoder blocks with activation checkpointing to fit full songs in <5 GB VRAM."""
     for blk in list(model.encoder.fine_pre) + list(model.encoder.fine_post):
         orig_enc_fwd = blk.forward
@@ -165,10 +165,10 @@ def enable_grad_checkpointing(model: Gen3Model) -> None:
         blk.forward = _make_ckpt(orig_fwd)  # type: ignore[method-assign]
 
 
-def save_gen3_checkpoint(
+def save_checkpoint(
     path: Path,
-    model: Gen3Model,
-    ema_model: Gen3Model | None,
+    model: MappuModel,
+    ema_model: MappuModel | None,
     optimizers: list[torch.optim.Optimizer],
     *,
     epoch: int,
@@ -197,8 +197,8 @@ def save_gen3_checkpoint(
 
 
 @torch.no_grad()
-def evaluate_gen3_val(
-    model: Gen3Model,
+def evaluate_val(
+    model: MappuModel,
     val_loader: DataLoader,
     device: torch.device,
 ) -> dict[str, float]:
@@ -212,7 +212,7 @@ def evaluate_gen3_val(
         batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
         with ctx:
             preds = model(batch_dev, cond_drop_prob=0.0, style_drop_prob=0.0)
-            _, stats = compute_gen3_loss(preds, batch_dev)
+            _, stats = compute_mappu_loss(preds, batch_dev)
         for k, v in stats.items():
             sums[k] = sums.get(k, 0.0) + v
         n_batches += 1
@@ -221,8 +221,8 @@ def evaluate_gen3_val(
 
 
 @torch.no_grad()
-def evaluate_gen3_generation(
-    model: Gen3Model,
+def evaluate_generation(
+    model: MappuModel,
     val_records: Sequence[dict[str, Any]],
     feature_store: SongFeatureStore,
     device: torch.device,
@@ -252,7 +252,7 @@ def evaluate_gen3_generation(
             else (None, None)
         )
 
-        cands = sample_gen3_candidates(
+        cands = sample_candidates(
             model,
             spec=spec,
             grid_cond=gc_grid,
@@ -279,7 +279,7 @@ def evaluate_gen3_generation(
             hp_drain_rate=float(rec["hp_drain_rate"]),
             slider_multiplier=float(rec["slider_multiplier"]),
         )
-        best_osu, info, best_idx = select_best_gen3_candidate(
+        best_osu, info, best_idx = select_best_candidate(
             cands,
             slot_time_ms=st,
             beat_pos=bp,
@@ -335,17 +335,17 @@ def evaluate_gen3_generation(
     }
 
 
-def _load_init_weights(model: Gen3Model, init_ckpt: Path) -> None:
+def _load_init_weights(model: MappuModel, init_ckpt: Path) -> None:
     ckpt = torch.load(init_ckpt, map_location="cpu", weights_only=False)
     state = ckpt.get("ema_model") or ckpt["model"]
     clean = {k.replace("_orig_mod.", ""): v for k, v in state.items()}
     missing, unexpected = model.load_state_dict(clean, strict=False)
-    print(f"[Gen3] Initialized from {init_ckpt} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
+    print(f"[Mappu] Initialized from {init_ckpt} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
 
 
 def main() -> None:
     ensure_triton_libcuda_env()
-    p = argparse.ArgumentParser(description="Train Gen-3 Full-Song Autoregressive Beat-Grid + Polar-Flow Transformer")
+    p = argparse.ArgumentParser(description="Train Mappu Full-Song Autoregressive Beat-Grid + Polar-Flow Transformer")
     p.add_argument("--mode", choices=["pretrain", "finetune"], default="pretrain")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--init-ckpt", default=None)
@@ -354,11 +354,11 @@ def main() -> None:
     # Data paths
     p.add_argument("--s1-shard-dir", default=str(DEFAULT_S1_SHARD_DIR))
     p.add_argument("--s2-shard-dir", default=str(DEFAULT_S2_SHARD_DIR))
-    p.add_argument("--gen3-shard-dir", default=str(DEFAULT_GEN3_SHARD_DIR))
+    p.add_argument("--shard-dir", default=str(DEFAULT_SHARD_DIR))
     p.add_argument("--num-shards", type=int, default=30)
     p.add_argument("--shards-per-chunk", type=int, default=10)
     p.add_argument("--feature-dir", default=str(Path.home() / ".cache" / "mappu" / "features"))
-    p.add_argument("--lazer-cache", default=str(DEFAULT_GEN3_LAZER_CACHE))
+    p.add_argument("--lazer-cache", default=str(DEFAULT_LAZER_CACHE))
     p.add_argument("--min-sr", type=float, default=2.0)
     p.add_argument("--use-stems", action="store_true")
     p.add_argument("--use-topline", action="store_true")
@@ -408,10 +408,10 @@ def main() -> None:
     metrics_path = out_dir / "metrics.jsonl"
 
     # Always prepare held-out local osu!lazer RQL validation split for apples-to-apples tracking
-    lazer_records = load_lazer_gen3_records(cache_path=args.lazer_cache, workers=max(1, args.workers))
+    lazer_records = load_lazer_records(cache_path=args.lazer_cache, workers=max(1, args.workers))
     if args.min_sr > 2.0:
         lazer_records = [r for r in lazer_records if float(r["target_sr"]) >= args.min_sr]
-        print(f"[Gen3] Filtered local RQL records to SR >= {args.min_sr}: {len(lazer_records):,} maps", flush=True)
+        print(f"[Mappu] Filtered local RQL records to SR >= {args.min_sr}: {len(lazer_records):,} maps", flush=True)
     lazer_train, lazer_val = split_records_by_song(lazer_records, val_fraction=0.08, seed=args.seed)
 
     need_stems = bool(args.use_stems)
@@ -428,7 +428,7 @@ def main() -> None:
         spec_workers=max(1, args.workers),
     )
 
-    val_ds = Gen3Dataset(
+    val_ds = MappuDataset(
         lazer_val,
         feature_store=feature_store,
         max_slots=args.max_slots,
@@ -440,20 +440,20 @@ def main() -> None:
         val_ds,
         batch_sampler=LengthBucketBatchSampler(lazer_val, args.batch_size, drop_last=False, seed=args.seed),
         num_workers=0,
-        collate_fn=collate_gen3_batch,
+        collate_fn=collate_mappu_batch,
     )
 
     shard_paths: list[Path] = []
     if args.mode == "pretrain":
-        shard_paths = build_joined_gen3_shards(
+        shard_paths = build_joined_shards(
             args.s1_shard_dir,
             args.s2_shard_dir,
-            args.gen3_shard_dir,
+            args.shard_dir,
             num_shards=args.num_shards,
             workers=max(1, args.workers),
         )
 
-    cfg = Gen3Config(
+    cfg = MappuConfig(
         d_model=args.d_model,
         n_heads=args.n_heads,
         enc_fine_layers=args.enc_fine_layers,
@@ -465,9 +465,9 @@ def main() -> None:
         stems_dim=SONG_STEM_DIM if need_stems else 0,
         topline_dim=SONG_TOPLINE_DIM if need_topline else 0,
     )
-    model = Gen3Model(cfg).to(device)
+    model = MappuModel(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[Gen3] Model params: {n_params / 1e6:.2f}M | mode={args.mode} | device={device}", flush=True)
+    print(f"[Mappu] Model params: {n_params / 1e6:.2f}M | mode={args.mode} | device={device}", flush=True)
 
     if args.init_ckpt:
         _load_init_weights(model, Path(args.init_ckpt))
@@ -481,7 +481,7 @@ def main() -> None:
                 n_train += p.numel()
         if n_train == 0:
             raise RuntimeError("--freeze-backbone requires --use-stems and/or --use-topline")
-        print(f"[Gen3] Frozen backbone — training {n_train / 1e3:.1f}K adapter params only", flush=True)
+        print(f"[Mappu] Frozen backbone — training {n_train / 1e3:.1f}K adapter params only", flush=True)
 
     ema_model = copy.deepcopy(model).eval()
     for p_ema in ema_model.parameters():
@@ -493,7 +493,7 @@ def main() -> None:
     ema_params = tuple(p_e for p_e, p_m in zip(ema_model.parameters(), model.parameters()) if p_m.requires_grad)
     model_params = tuple(p_m for p_m in model.parameters() if p_m.requires_grad)
 
-    optimizers = build_gen3_optimizer(
+    optimizers = build_mappu_optimizer(
         model,
         lr_muon=args.lr_muon,
         lr_adam=args.lr_adam,
@@ -516,7 +516,7 @@ def main() -> None:
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         global_step = int(ckpt.get("step", 0))
         best_val = float(ckpt.get("best_val", float("inf")))
-        print(f"[Gen3] Resumed from {args.resume} at epoch={start_epoch}, step={global_step}, best_val={best_val:.4f}", flush=True)
+        print(f"[Mappu] Resumed from {args.resume} at epoch={start_epoch}, step={global_step}, best_val={best_val:.4f}", flush=True)
 
     train_model: nn.Module = torch.compile(model) if (args.compile and device.type == "cuda") else model
 
@@ -534,8 +534,8 @@ def main() -> None:
 
     if args.eval_zero_shot and start_epoch == 1:
         t_z = time.time()
-        val_stats0 = evaluate_gen3_val(ema_model, val_loader, device)
-        gen_stats0 = evaluate_gen3_generation(ema_model, lazer_val, feature_store, device)
+        val_stats0 = evaluate_val(ema_model, val_loader, device)
+        gen_stats0 = evaluate_generation(ema_model, lazer_val, feature_store, device)
         row0 = {
             "epoch": 0,
             "step": 0,
@@ -545,7 +545,7 @@ def main() -> None:
         }
         with metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row0) + "\n")
-        print(f"[Gen3] Epoch 00 (zero-shot init): {json.dumps(row0)}", flush=True)
+        print(f"[Mappu] Epoch 00 (zero-shot init): {json.dumps(row0)}", flush=True)
         val_loss0 = float(val_stats0.get("loss", float("inf")))
         if math.isfinite(val_loss0) and val_loss0 < best_val:
             best_val = val_loss0
@@ -573,7 +573,7 @@ def main() -> None:
         for chunk_i, chunk in enumerate(chunks):
             if args.mode == "pretrain":
                 recs, songs = load_shard_chunk(chunk)
-                ds = Gen3Dataset(
+                ds = MappuDataset(
                     recs,
                     song_specs=songs,
                     max_slots=args.max_slots,
@@ -582,7 +582,7 @@ def main() -> None:
                     seed=args.seed + epoch * 31 + chunk_i,
                 )
             else:
-                ds = Gen3Dataset(
+                ds = MappuDataset(
                     lazer_train,
                     feature_store=feature_store,
                     max_slots=args.max_slots,
@@ -602,7 +602,7 @@ def main() -> None:
                 batch_sampler=batch_sampler,
                 num_workers=0,
                 pin_memory=(device.type == "cuda"),
-                collate_fn=collate_gen3_batch,
+                collate_fn=collate_mappu_batch,
             )
 
             for batch in loader:
@@ -613,7 +613,7 @@ def main() -> None:
                         cond_drop_prob=args.cond_drop,
                         style_drop_prob=args.style_drop,
                     )
-                    loss, stats = compute_gen3_loss(preds, batch_dev, label_smoothing=args.label_smoothing)
+                    loss, stats = compute_mappu_loss(preds, batch_dev, label_smoothing=args.label_smoothing)
                     loss_scaled = loss / float(args.grad_accum)
 
                 if not torch.isfinite(loss):
@@ -671,12 +671,12 @@ def main() -> None:
                     opt.zero_grad(set_to_none=True)
 
         train_avg = {f"train_{k}": round(v / max(1, ep_batches), 4) for k, v in ep_sums.items()}
-        val_stats = evaluate_gen3_val(ema_model, val_loader, device)
+        val_stats = evaluate_val(ema_model, val_loader, device)
         val_loss = float(val_stats.get("loss", float("inf")))
 
         gen_stats: dict[str, float] = {}
         if args.gen_eval_every > 0 and (epoch % args.gen_eval_every == 0 or epoch == args.epochs):
-            gen_stats = evaluate_gen3_generation(ema_model, lazer_val, feature_store, device)
+            gen_stats = evaluate_generation(ema_model, lazer_val, feature_store, device)
 
         elapsed = round(time.time() - t_ep, 1)
         row = {
@@ -689,15 +689,15 @@ def main() -> None:
         }
         with metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
-        print(f"[Gen3] Epoch {epoch:02d}/{args.epochs} ({elapsed}s): {json.dumps(row)}", flush=True)
+        print(f"[Mappu] Epoch {epoch:02d}/{args.epochs} ({elapsed}s): {json.dumps(row)}", flush=True)
 
-        save_gen3_checkpoint(
+        save_checkpoint(
             out_dir / "latest.pt", model, ema_model, optimizers,
             epoch=epoch, step=global_step, best_val=min(best_val, val_loss),
         )
         if val_loss < best_val:
             best_val = val_loss
-            save_gen3_checkpoint(
+            save_checkpoint(
                 out_dir / "best.pt", model, ema_model, optimizers,
                 epoch=epoch, step=global_step, best_val=best_val,
             )

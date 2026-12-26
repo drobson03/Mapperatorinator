@@ -1,4 +1,4 @@
-"""End-to-end Gen-3 inference pipeline: Stage 0 timing -> Stereo Audio -> Gen-3 KV Sampler -> Zero-Delay .osz."""
+"""End-to-end Mappu inference pipeline: Stage 0 timing -> Stereo Audio -> Mappu KV Sampler -> Zero-Delay .osz."""
 from __future__ import annotations
 
 import argparse
@@ -19,8 +19,8 @@ from slider import Beatmap
 import torch
 
 from mappu.beatmap.breaks import add_break_periods
-from mappu.gen3.model import Gen3Config, Gen3Model
-from mappu.gen3.sampler import sample_gen3_candidates, select_best_gen3_candidate
+from mappu.engine.model import MappuConfig, MappuModel
+from mappu.engine.sampler import sample_candidates, select_best_candidate
 from mappu.inference.postprocessor import Postprocessor
 from mappu.inference.timing_refine import detect_audio_redlines, refine_timing_with_audio
 from mappu.placement.model import ensure_triton_libcuda_env
@@ -37,7 +37,7 @@ from mappu.rhythm.data import SongFeatureStore
 from mappu.rhythm.grid import build_beat_grid_from_redlines
 from mappu.rhythm.pipeline import _ensure_cached_song_features
 
-DEFAULT_GEN3_REPO = "drobson03/mappu-gen3"
+DEFAULT_MODEL_REPO = "drobson03/mappu"
 SAFETENSORS_FILENAME = "model.safetensors"
 CONFIG_FILENAME = "config.json"
 
@@ -57,27 +57,27 @@ def _clean_state_dict(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]
     }
 
 
-def save_gen3_safetensors(
+def save_safetensors(
     out_dir: str | Path,
-    model_or_state: Gen3Model | dict[str, torch.Tensor],
-    cfg: Gen3Config | dict[str, Any] | None = None,
+    model_or_state: MappuModel | dict[str, torch.Tensor],
+    cfg: MappuConfig | dict[str, Any] | None = None,
     *,
     metadata: dict[str, str] | None = None,
 ) -> tuple[Path, Path]:
-    """Save Gen-3 weights as safe `model.safetensors` + `config.json` (zero pickle)."""
+    """Save Mappu weights as safe `model.safetensors` + `config.json` (zero pickle)."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    if isinstance(model_or_state, Gen3Model):
+    if isinstance(model_or_state, MappuModel):
         raw = model_or_state._orig_mod if hasattr(model_or_state, "_orig_mod") else model_or_state
         state = _clean_state_dict(raw.state_dict())
-        cfg_dict = raw.cfg.to_dict() if cfg is None else (cfg.to_dict() if isinstance(cfg, Gen3Config) else dict(cfg))
+        cfg_dict = raw.cfg.to_dict() if cfg is None else (cfg.to_dict() if isinstance(cfg, MappuConfig) else dict(cfg))
     else:
         if cfg is None:
             raise ValueError("cfg is required when saving a raw state_dict.")
         state = _clean_state_dict(model_or_state)
-        cfg_dict = cfg.to_dict() if isinstance(cfg, Gen3Config) else dict(cfg)
+        cfg_dict = cfg.to_dict() if isinstance(cfg, MappuConfig) else dict(cfg)
 
-    meta = {"format": "mappu-gen3", "config": json.dumps(cfg_dict, sort_keys=True)}
+    meta = {"format": "mappu-v1", "config": json.dumps(cfg_dict, sort_keys=True)}
     if metadata:
         meta.update({str(k): str(v) for k, v in metadata.items()})
 
@@ -94,9 +94,9 @@ def export_pt_to_safetensors(
     *,
     use_ema: bool = True,
 ) -> tuple[Path, Path]:
-    """Convert a legacy `.pt` Gen-3 checkpoint into `model.safetensors` + `config.json`."""
+    """Convert a legacy `.pt` Mappu checkpoint into `model.safetensors` + `config.json`."""
     ckpt = torch.load(pt_path, map_location="cpu", weights_only=False)
-    cfg = Gen3Config.from_dict(ckpt["config"])
+    cfg = MappuConfig.from_dict(ckpt["config"])
     state = ckpt.get("ema_model") if (use_ema and ckpt.get("ema_model") is not None) else ckpt["model"]
     meta = {
         "source_ema": str(bool(use_ema and ckpt.get("ema_model") is not None)).lower(),
@@ -105,10 +105,10 @@ def export_pt_to_safetensors(
         meta["step"] = str(int(ckpt["step"]))
     if "epoch" in ckpt:
         meta["epoch"] = str(int(ckpt["epoch"]))
-    return save_gen3_safetensors(out_dir, state, cfg, metadata=meta)
+    return save_safetensors(out_dir, state, cfg, metadata=meta)
 
 
-def _load_safetensors_and_config(weights_path: Path, config_path: Path | None = None) -> tuple[Gen3Config, dict[str, torch.Tensor]]:
+def _load_safetensors_and_config(weights_path: Path, config_path: Path | None = None) -> tuple[MappuConfig, dict[str, torch.Tensor]]:
     cfg_dict: dict[str, Any] | None = None
     if config_path is not None and config_path.is_file():
         cfg_dict = json.loads(config_path.read_text(encoding="utf-8"))
@@ -126,16 +126,16 @@ def _load_safetensors_and_config(weights_path: Path, config_path: Path | None = 
             f"Could not find {CONFIG_FILENAME} next to {weights_path} or embedded 'config' metadata."
         )
     state = load_safetensors_file(str(weights_path), device="cpu")
-    return Gen3Config.from_dict(cfg_dict), state
+    return MappuConfig.from_dict(cfg_dict), state
 
 
-def _resolve_gen3_source(
+def _resolve_checkpoint_source(
     ckpt_path: str | Path | None,
     *,
     revision: str | None = None,
 ) -> tuple[str, Path, Path | None]:
     """Resolve a local path or Hugging Face repo ID into `(kind, weights_path, config_path)`."""
-    spec = DEFAULT_GEN3_REPO if ckpt_path is None else str(ckpt_path)
+    spec = DEFAULT_MODEL_REPO if ckpt_path is None else str(ckpt_path)
     p = Path(spec)
     if p.is_dir():
         st = p / SAFETENSORS_FILENAME
@@ -170,7 +170,7 @@ def _resolve_gen3_source(
             config_p = None
         return "safetensors", weights_p, config_p
 
-    raise FileNotFoundError(f"Gen-3 checkpoint not found: {spec}")
+    raise FileNotFoundError(f"Mappu checkpoint not found: {spec}")
 
 
 def select_torch_device(device: torch.device | str | None = None) -> torch.device:
@@ -188,25 +188,25 @@ def select_torch_device(device: torch.device | str | None = None) -> torch.devic
     return torch.device("cpu")
 
 
-def load_gen3_checkpoint(
+def load_checkpoint(
     ckpt_path: str | Path | None = None,
     *,
     device: torch.device | str | None = "auto",
     use_ema: bool = True,
     revision: str | None = None,
-) -> Gen3Model:
+) -> MappuModel:
     dev = select_torch_device(device)
     if dev.type == "cuda":
         ensure_triton_libcuda_env()
-    kind, weights_path, config_path = _resolve_gen3_source(ckpt_path, revision=revision)
+    kind, weights_path, config_path = _resolve_checkpoint_source(ckpt_path, revision=revision)
     if kind == "safetensors":
         cfg, state = _load_safetensors_and_config(weights_path, config_path)
     else:
         ckpt = torch.load(weights_path, map_location="cpu", weights_only=False)
-        cfg = Gen3Config.from_dict(ckpt["config"])
+        cfg = MappuConfig.from_dict(ckpt["config"])
         state = ckpt.get("ema_model") if (use_ema and ckpt.get("ema_model") is not None) else ckpt["model"]
 
-    model = Gen3Model(cfg)
+    model = MappuModel(cfg)
     clean = {k.replace("_orig_mod.", ""): v for k, v in state.items()}
     model.load_state_dict(clean, strict=True)
     model.to(dev).eval()
@@ -251,7 +251,7 @@ def _resolve_optional_aux_features(
             use_stems = True
         except Exception as exc:
             print(
-                f"[Gen3] WARNING: BS-RoFormer stems unavailable ({type(exc).__name__}: {exc}); "
+                f"[Mappu] WARNING: BS-RoFormer stems unavailable ({type(exc).__name__}: {exc}); "
                 "falling back to spec-only inference.",
                 flush=True,
             )
@@ -267,7 +267,7 @@ def _resolve_optional_aux_features(
         except Exception as exc:
             fallback = "stems-only" if use_stems else "spec-only"
             print(
-                f"[Gen3] WARNING: MuScriptor topline unavailable ({type(exc).__name__}: {exc}); "
+                f"[Mappu] WARNING: MuScriptor topline unavailable ({type(exc).__name__}: {exc}); "
                 f"continuing with {fallback} inference.",
                 flush=True,
             )
@@ -319,7 +319,7 @@ def auto_difficulty_params(target_sr: float) -> dict[str, float]:
     return {"approach_rate": ar, "overall_difficulty": od, "hp_drain_rate": hp, "slider_multiplier": sm}
 
 
-def generate_gen3_beatmap(
+def generate_beatmap(
     *,
     audio_path: str | Path,
     ckpt_path: str | Path | None = None,
@@ -373,7 +373,7 @@ def generate_gen3_beatmap(
     if version is None:
         version = f"Mappu {target_sr:.1f}*"
 
-    model = load_gen3_checkpoint(ckpt_path, device=dev, use_ema=True, revision=revision)
+    model = load_checkpoint(ckpt_path, device=dev, use_ema=True, revision=revision)
     digest, song_dur_ms, use_stems, use_topline = _resolve_optional_aux_features(
         audio_path,
         feature_dir,
@@ -437,7 +437,7 @@ def generate_gen3_beatmap(
         bpm_str = ", ".join(f"{60000.0 / mpb:.2f} BPM @ {off:.0f}ms" for off, mpb, _ in redlines[:4])
         if len(redlines) > 4:
             bpm_str += f" (+{len(redlines) - 4} more)"
-        print(f"[Gen3] Auto-detected timing: {bpm_str}", flush=True)
+        print(f"[Mappu] Auto-detected timing: {bpm_str}", flush=True)
     elif refine_timing is True:
         from datetime import timedelta
         from slider import TimingPoint
@@ -491,9 +491,9 @@ def generate_gen3_beatmap(
         if tag_list:
             unknown = [t for t in tag_list if str(t).strip() not in TAG_TO_IDX]
             if unknown:
-                print(f"[Gen3] WARNING: ignoring unknown {label}: {unknown} (run --list-tags to see valid names)", flush=True)
+                print(f"[Mappu] WARNING: ignoring unknown {label}: {unknown} (run --list-tags to see valid names)", flush=True)
 
-    cands = sample_gen3_candidates(
+    cands = sample_candidates(
         model,
         spec=spec_grid,
         grid_cond=grid_cond,
@@ -528,7 +528,7 @@ def generate_gen3_beatmap(
         hp_drain_rate=hp_drain_rate,
         slider_multiplier=slider_multiplier,
     )
-    best_osu, best_info, best_idx = select_best_gen3_candidate(
+    best_osu, best_info, best_idx = select_best_candidate(
         cands,
         slot_time_ms=slot_time,
         beat_pos=beat_pos,
@@ -565,7 +565,7 @@ def generate_gen3_beatmap(
         "osu_path": str(osu_out),
         "osz_path": str(output_osz),
     }
-    print(f"[Gen3] Generated {output_osz} in {elapsed}s -> {result}", flush=True)
+    print(f"[Mappu] Generated {output_osz} in {elapsed}s -> {result}", flush=True)
     return result
 
 
@@ -583,7 +583,7 @@ def _parse_tag_args(raw: list[str] | None) -> list[str] | None:
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="Mappu Gen-3 Full-Song osu!standard Beatmap Generator",
+        description="Mappu Full-Song osu!standard Beatmap Generator",
         epilog="Example: mappu generate song.mp3 --sr 5.5 --default-style-tags",
     )
     p.add_argument("audio_pos", nargs="?", default=None, metavar="AUDIO", help="Input audio file (.mp3, .ogg, .flac, .wav).")
@@ -598,7 +598,7 @@ def main() -> None:
     p.add_argument(
         "--ckpt",
         default=None,
-        help=f"Local checkpoint (.safetensors dir/file or .pt) or HF repo ID (default: {DEFAULT_GEN3_REPO}).",
+        help=f"Local checkpoint (.safetensors dir/file or .pt) or HF repo ID (default: {DEFAULT_MODEL_REPO}).",
     )
     p.add_argument("--revision", default=None, help="Optional Hugging Face git revision for --ckpt repo ID.")
     p.add_argument("-o", "--out", default=None, help="Output .osz path (defaults to '<audio_stem> (Mappu <sr>).osz').")
@@ -650,7 +650,7 @@ def main() -> None:
         if not args.ckpt:
             p.error("--ckpt is required with --export-safetensors.")
         w_path, c_path = export_pt_to_safetensors(args.ckpt, args.export_safetensors, use_ema=True)
-        print(f"[Gen3] Exported safetensors weights to {w_path} and {c_path}", flush=True)
+        print(f"[Mappu] Exported safetensors weights to {w_path} and {c_path}", flush=True)
         return
 
     audio_arg = args.audio or args.audio_pos
@@ -678,7 +678,7 @@ def main() -> None:
     if int(args.mapper_user_id) > 0:
         mapper_bucket = hash_mapper_id(int(args.mapper_user_id))
 
-    generate_gen3_beatmap(
+    generate_beatmap(
         audio_path=audio_arg,
         ckpt_path=args.ckpt,
         output_osz=out_arg,

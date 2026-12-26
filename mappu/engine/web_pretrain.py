@@ -1,4 +1,4 @@
-"""Standalone cloud-ready streaming extractor & pretrainer for Gen-3 on `project-riz/osu-beatmaps` (`original/`).
+"""Standalone cloud-ready streaming extractor & pretrainer for Mappu on `project-riz/osu-beatmaps` (`original/`).
 
 Designed to run cleanly on Runpod / cloud Linux PyTorch containers with zero local osu!lazer files
 and zero Nix dependencies:
@@ -6,7 +6,7 @@ and zero Nix dependencies:
       CPU workers, filters to modern ranked osu!standard beatmaps (`--min-sr`, `--min-year`),
       extracts 100 Hz 128-dim stereo HPSS-Mel + Onset Flux audio features, and writes resumable
       self-contained `.pt` shards (`{"records": ..., "songs": ...}`).
-  Stage 2 (`--stage train`): Pretrains `Gen3Model` on cached `.pt` shards with a built-in held-out
+  Stage 2 (`--stage train`): Pretrains `MappuModel` on cached `.pt` shards with a built-in held-out
       web validation split, high-SR upsampling, `bf16` + `torch.compile` + Muon/AdamW + EMA,
       automatic resume (`--resume auto`), and periodic full-song generation playability audits.
 """
@@ -35,24 +35,24 @@ from torch.utils.data import DataLoader
 from mappu.beatmap import rosu_blood
 from mappu.beatmap.metrics import compute_beatmap_metrics
 from mappu.dataset.metadata import get_web_submitted_date
-from mappu.gen3.data import (
-    Gen3Dataset,
+from mappu.engine.data import (
+    MappuDataset,
     LengthBucketBatchSampler,
     _seq_to_compact_dict,
-    collate_gen3_batch,
+    collate_mappu_batch,
     load_shard_chunk,
 )
-from mappu.gen3.model import Gen3Config, Gen3Model, compute_gen3_loss
-from mappu.gen3.sampler import sample_gen3_candidates, select_best_gen3_candidate
-from mappu.gen3.schema import OBJ_CIRCLE, OBJ_SLIDER, encode_beatmap_to_gen3
-from mappu.gen3.train import (
+from mappu.engine.model import MappuConfig, MappuModel, compute_mappu_loss
+from mappu.engine.sampler import sample_candidates, select_best_candidate
+from mappu.engine.schema import OBJ_CIRCLE, OBJ_SLIDER, encode_beatmap
+from mappu.engine.train import (
     _cosine_lr_scale,
     _load_init_weights,
     _set_lr,
-    build_gen3_optimizer,
+    build_mappu_optimizer,
     enable_grad_checkpointing,
-    evaluate_gen3_val,
-    save_gen3_checkpoint,
+    evaluate_val,
+    save_checkpoint,
 )
 from mappu.placement.model import ensure_triton_libcuda_env
 from mappu.placement.styles import (
@@ -75,7 +75,7 @@ def _rosu_available() -> bool:
         return False
 
 
-def _parse_web_gen3_entry(
+def _parse_web_entry(
     bm_meta: dict[str, Any],
     *,
     ranked_statuses: set[int],
@@ -131,7 +131,7 @@ def _parse_web_gen3_entry(
     bm_set_id = int(bm_meta.get("beatmapset_id") or 0)
     uid = int(bm_meta.get("creator_id") or bm_meta.get("user_id") or 0)
 
-    seq = encode_beatmap_to_gen3(
+    seq = encode_beatmap(
         bm,
         target_sr=sr,
         aim_sr=aim_sr,
@@ -148,7 +148,7 @@ def _parse_web_gen3_entry(
     return _seq_to_compact_dict(seq)
 
 
-def _extract_single_gen3_shard(
+def _extract_single_shard(
     repo_id: str,
     shard_relpath: str,
     out_pt: Path,
@@ -163,7 +163,7 @@ def _extract_single_gen3_shard(
     tags_map: dict[int, np.ndarray],
     max_retries: int = 3,
 ) -> tuple[str, int, int, float]:
-    """Stream one stereo `original/` tar shard over HTTP, build self-contained Gen-3 `.pt` shard."""
+    """Stream one stereo `original/` tar shard over HTTP, build self-contained Mappu `.pt` shard."""
     t0 = time.time()
     if out_pt.is_file():
         obj = torch.load(out_pt, map_location="cpu", weights_only=False)
@@ -210,7 +210,7 @@ def _extract_single_gen3_shard(
                                 tv = tags_map.get(bm_id)
                                 if tv is None:
                                     tv = tags_map.get(bm_set_id, zero_tags)
-                                rec = _parse_web_gen3_entry(
+                                rec = _parse_web_entry(
                                     bm_meta,
                                     ranked_statuses=ranked_statuses,
                                     min_year=min_year,
@@ -283,7 +283,7 @@ def _extract_shard_worker(args_tuple: tuple) -> tuple[str, int, int, float]:
         use_rosu,
     ) = args_tuple
     tags_map = _WORKER_TAGS_MAP if _WORKER_TAGS_MAP is not None else load_beatmapset_tags_map()
-    return _extract_single_gen3_shard(
+    return _extract_single_shard(
         repo_id,
         shard_relpath,
         Path(out_pt_str),
@@ -298,7 +298,7 @@ def _extract_shard_worker(args_tuple: tuple) -> tuple[str, int, int, float]:
     )
 
 
-def extract_web_gen3_shards(
+def extract_web_shards(
     shard_dir: str | Path,
     *,
     repo_id: str = "project-riz/osu-beatmaps",
@@ -314,9 +314,9 @@ def extract_web_gen3_shards(
     use_rosu: bool = True,
     workers: int = 8,
 ) -> list[Path]:
-    """Stream stereo `original/` shards in parallel into self-contained resumable Gen-3 `.pt` files."""
+    """Stream stereo `original/` shards in parallel into self-contained resumable Mappu `.pt` files."""
     if subset != "original":
-        raise ValueError(f"Gen-3 requires stereo subset='original', got {subset!r}")
+        raise ValueError(f"Mappu requires stereo subset='original', got {subset!r}")
 
     if use_rosu and not _rosu_available():
         raise RuntimeError(
@@ -347,11 +347,11 @@ def extract_web_gen3_shards(
             todo.append((rel, out_pt))
 
     if not todo:
-        print(f"[Gen3-Web] All {len(out_paths)} shards already cached in {shard_dir}.", flush=True)
+        print(f"[Mappu-Web] All {len(out_paths)} shards already cached in {shard_dir}.", flush=True)
         return sorted(out_paths)
 
     print(
-        f"[Gen3-Web] Extracting {len(todo)}/{len(selected)} stereo shards "
+        f"[Mappu-Web] Extracting {len(todo)}/{len(selected)} stereo shards "
         f"(idx {shard_start}..{shard_end - 1}, years {min_year}-{max_year}, "
         f"SR {min_sr:.1f}-{max_sr:.1f}, rosu={use_rosu}, workers={workers}) -> {shard_dir}",
         flush=True,
@@ -382,7 +382,7 @@ def extract_web_gen3_shards(
         tags_map = load_beatmapset_tags_map()
         for rel, out_pt in todo:
             try:
-                _, n_rec, n_sng, dt = _extract_single_gen3_shard(
+                _, n_rec, n_sng, dt = _extract_single_shard(
                     repo_id,
                     rel,
                     out_pt,
@@ -431,7 +431,7 @@ def extract_web_gen3_shards(
     elapsed = time.time() - t0
     ready = sorted(p for p in out_paths if p.is_file())
     print(
-        f"[Gen3-Web] Extraction finished in {elapsed / 60.0:.1f}m: "
+        f"[Mappu-Web] Extraction finished in {elapsed / 60.0:.1f}m: "
         f"{len(ready)}/{len(selected)} shards ready, +{total_maps:,} maps, +{total_songs:,} songs"
         + (f", {len(failed)} failed" if failed else ""),
         flush=True,
@@ -462,7 +462,7 @@ def _expand_high_sr_records(
 
 @torch.no_grad()
 def evaluate_web_generation(
-    model: Gen3Model,
+    model: MappuModel,
     val_records: Sequence[dict[str, Any]],
     val_songs: dict[str, tuple[torch.Tensor, float]],
     device: torch.device,
@@ -496,7 +496,7 @@ def evaluate_web_generation(
             * (1.0 / float(SPEC_INT8_SCALE))
         )
 
-        cands = sample_gen3_candidates(
+        cands = sample_candidates(
             model,
             spec=spec,
             grid_cond=gc_grid,
@@ -522,7 +522,7 @@ def evaluate_web_generation(
             hp_drain_rate=float(rec["hp_drain_rate"]),
             slider_multiplier=float(rec["slider_multiplier"]),
         )
-        _, info, best_idx = select_best_gen3_candidate(
+        _, info, best_idx = select_best_candidate(
             cands,
             slot_time_ms=st,
             beat_pos=bp,
@@ -589,8 +589,8 @@ def evaluate_web_generation(
     return out
 
 
-def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
-    """Standalone GPU pretrainer over cached self-contained (or joined) Gen-3 `.pt` shards."""
+def pretrain_on_web_shards(args: argparse.Namespace) -> Path:
+    """Standalone GPU pretrainer over cached self-contained (or joined) Mappu `.pt` shards."""
     ensure_triton_libcuda_env()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -608,7 +608,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
         all_shards = all_shards[: args.max_train_shards]
     if len(all_shards) < 2:
         raise FileNotFoundError(
-            f"Need at least 2 Gen-3 shards in {shard_dir} (found {len(all_shards)}). Run --stage extract first."
+            f"Need at least 2 Mappu shards in {shard_dir} (found {len(all_shards)}). Run --stage extract first."
         )
 
     n_val_shards = max(1, min(int(args.val_shards), len(all_shards) // 5 or 1))
@@ -616,7 +616,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
     train_shard_paths = all_shards[:-n_val_shards]
 
     print(
-        f"[Gen3-Web] Loading {len(val_shard_paths)} held-out validation shard(s) "
+        f"[Mappu-Web] Loading {len(val_shard_paths)} held-out validation shard(s) "
         f"({val_shard_paths[0].name}..{val_shard_paths[-1].name}); "
         f"{len(train_shard_paths)} train shard(s).",
         flush=True,
@@ -628,7 +628,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
     if not val_recs:
         raise RuntimeError(f"Zero validation maps survived min_sr={args.min_sr} in {val_shard_paths}")
 
-    val_ds = Gen3Dataset(
+    val_ds = MappuDataset(
         val_recs,
         song_specs=val_songs,
         max_slots=args.max_slots,
@@ -641,11 +641,11 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
         batch_sampler=LengthBucketBatchSampler(val_recs, args.batch_size, drop_last=False, seed=args.seed),
         num_workers=0,
         pin_memory=(device.type == "cuda"),
-        collate_fn=collate_gen3_batch,
+        collate_fn=collate_mappu_batch,
     )
-    print(f"[Gen3-Web] Held-out val set: {len(val_recs):,} maps ({len(val_songs):,} songs).", flush=True)
+    print(f"[Mappu-Web] Held-out val set: {len(val_recs):,} maps ({len(val_songs):,} songs).", flush=True)
 
-    cfg = Gen3Config(
+    cfg = MappuConfig(
         d_model=args.d_model,
         n_heads=args.n_heads,
         enc_fine_layers=args.enc_fine_layers,
@@ -657,10 +657,10 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
         stems_dim=0,
         topline_dim=0,
     )
-    model = Gen3Model(cfg).to(device)
+    model = MappuModel(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"[Gen3-Web] Model: {n_params / 1e6:.2f}M params | d={args.d_model} L={args.dec_layers} | "
+        f"[Mappu-Web] Model: {n_params / 1e6:.2f}M params | d={args.d_model} L={args.dec_layers} | "
         f"device={device} | muon={hasattr(torch.optim, 'Muon')}",
         flush=True,
     )
@@ -677,7 +677,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
     ema_params = tuple(ema_model.parameters())
     model_params = tuple(model.parameters())
 
-    optimizers = build_gen3_optimizer(
+    optimizers = build_mappu_optimizer(
         model, lr_muon=args.lr_muon, lr_adam=args.lr_adam, weight_decay=args.weight_decay
     )
     base_lrs = [o.param_groups[0]["lr"] for o in optimizers]
@@ -707,7 +707,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
         global_step = int(ckpt.get("step", 0))
         best_val = float(ckpt.get("best_val", float("inf")))
         print(
-            f"[Gen3-Web] Resumed from {resume_path} -> epoch={start_epoch}, step={global_step}, best_val={best_val:.4f}",
+            f"[Mappu-Web] Resumed from {resume_path} -> epoch={start_epoch}, step={global_step}, best_val={best_val:.4f}",
             flush=True,
         )
 
@@ -730,7 +730,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
     est_steps_per_ep = max(1, est_maps_per_ep // max(1, args.batch_size * args.grad_accum))
     total_opt_steps = max(100, est_steps_per_ep * args.epochs)
     print(
-        f"[Gen3-Web] Schedule: epochs={start_epoch}..{args.epochs} | eff_bs={args.batch_size * args.grad_accum} "
+        f"[Mappu-Web] Schedule: epochs={start_epoch}..{args.epochs} | eff_bs={args.batch_size * args.grad_accum} "
         f"({args.batch_size}x{args.grad_accum}) | max_slots={args.max_slots} max_steps={args.max_steps} | "
         f"est_steps/ep={est_steps_per_ep:,} total_steps={total_opt_steps:,} | "
         f"high_sr>={args.high_sr_threshold} x{args.high_sr_repeat}",
@@ -775,7 +775,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
                 del recs_raw, recs, songs
                 continue
 
-            ds = Gen3Dataset(
+            ds = MappuDataset(
                 recs,
                 song_specs=songs,
                 max_slots=args.max_slots,
@@ -794,7 +794,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
                 batch_sampler=batch_sampler,
                 num_workers=0,
                 pin_memory=(device.type == "cuda"),
-                collate_fn=collate_gen3_batch,
+                collate_fn=collate_mappu_batch,
             )
 
             for batch in loader:
@@ -805,7 +805,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
                         cond_drop_prob=args.cond_drop,
                         style_drop_prob=args.style_drop,
                     )
-                    loss, stats = compute_gen3_loss(preds, batch_dev, label_smoothing=args.label_smoothing)
+                    loss, stats = compute_mappu_loss(preds, batch_dev, label_smoothing=args.label_smoothing)
                     if not torch.isfinite(loss):
                         print(f"  [WARN] Non-finite loss at ep {epoch:02d} step {global_step:05d}; skipping microbatch", flush=True)
                         continue
@@ -876,7 +876,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
                     opt.zero_grad(set_to_none=True)
 
         train_avg = {f"train_{k}": round(v / max(1, ep_batches), 4) for k, v in ep_sums.items()}
-        val_stats = evaluate_gen3_val(ema_model, val_loader, device)
+        val_stats = evaluate_val(ema_model, val_loader, device)
         val_loss = float(val_stats.get("loss", float("inf")))
 
         gen_stats: dict[str, float] = {}
@@ -901,9 +901,9 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
         }
         with metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
-        print(f"[Gen3-Web] Epoch {epoch:02d}/{args.epochs} ({elapsed}s, ETA {eta_hr:.2f}h): {json.dumps(row)}", flush=True)
+        print(f"[Mappu-Web] Epoch {epoch:02d}/{args.epochs} ({elapsed}s, ETA {eta_hr:.2f}h): {json.dumps(row)}", flush=True)
 
-        save_gen3_checkpoint(
+        save_checkpoint(
             out_dir / "latest.pt",
             model,
             ema_model,
@@ -914,7 +914,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
         )
         if val_loss < best_val:
             best_val = val_loss
-            save_gen3_checkpoint(
+            save_checkpoint(
                 out_dir / "best.pt",
                 model,
                 ema_model,
@@ -924,7 +924,7 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
                 best_val=best_val,
             )
         if args.save_every > 0 and epoch % args.save_every == 0:
-            save_gen3_checkpoint(
+            save_checkpoint(
                 out_dir / f"epoch_{epoch:02d}.pt",
                 model,
                 ema_model,
@@ -937,18 +937,18 @@ def pretrain_gen3_on_web_shards(args: argparse.Namespace) -> Path:
         if args.max_steps_run > 0 and global_step >= args.max_steps_run:
             break
 
-    print(f"[Gen3-Web] TRAIN_DONE best_val={best_val:.4f} -> {out_dir / 'best.pt'}", flush=True)
+    print(f"[Mappu-Web] TRAIN_DONE best_val={best_val:.4f} -> {out_dir / 'best.pt'}", flush=True)
     return out_dir / "best.pt"
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Cloud-ready streaming extractor & pretrainer for Gen-3 on project-riz/osu-beatmaps (original/)"
+        description="Cloud-ready streaming extractor & pretrainer for Mappu on project-riz/osu-beatmaps (original/)"
     )
     p.add_argument("--stage", choices=["extract", "train", "both"], default="both")
     p.add_argument("--repo-id", default="project-riz/osu-beatmaps")
-    p.add_argument("--shard-dir", default="/workspace/gen3_shards")
-    p.add_argument("--out-dir", default="/workspace/experiments/gen3-pretrain")
+    p.add_argument("--shard-dir", default="/workspace/mappu_shards")
+    p.add_argument("--out-dir", default="/workspace/experiments/mappu-pretrain")
 
     # Extraction controls
     p.add_argument("--shard-start", type=int, default=0)
@@ -1014,7 +1014,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_arg_parser().parse_args()
     if args.stage in ("extract", "both"):
-        extract_web_gen3_shards(
+        extract_web_shards(
             args.shard_dir,
             repo_id=args.repo_id,
             shard_start=args.shard_start,
@@ -1028,7 +1028,7 @@ def main() -> None:
             workers=args.workers,
         )
     if args.stage in ("train", "both"):
-        pretrain_gen3_on_web_shards(args)
+        pretrain_on_web_shards(args)
 
 
 if __name__ == "__main__":

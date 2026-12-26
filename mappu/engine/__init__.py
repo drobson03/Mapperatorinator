@@ -1,5 +1,5 @@
-"""Gen-3: Full-Song Autoregressive Beat-Grid + Polar-Flow Transformer for osu!standard."""
-from mappu.gen3.schema import (
+"""Mappu: Full-Song Autoregressive Beat-Grid + Polar-Flow Transformer for osu!standard."""
+from mappu.engine.schema import (
     ANGLE_VOCAB,
     CHORD_RATIO_VOCAB,
     C_ALONG_VOCAB,
@@ -15,10 +15,10 @@ from mappu.gen3.schema import (
     SPAN_VOCAB,
     SV_VOCAB,
     TYPE_NC_VOCAB,
-    Gen3Sequence,
-    decode_gen3_to_osu,
-    encode_beatmap_to_gen3,
-    encode_joined_shards_to_gen3,
+    MappuSequence,
+    decode_to_osu,
+    encode_beatmap,
+    encode_joined_shards,
 )
 
 __all__ = [
@@ -37,8 +37,8 @@ __all__ = [
     "SPAN_VOCAB",
     "SV_VOCAB",
     "TYPE_NC_VOCAB",
-    "Gen3Sequence",
-    "decode_gen3_to_osu",
-    "encode_beatmap_to_gen3",
-    "encode_joined_shards_to_gen3",
+    "MappuSequence",
+    "decode_to_osu",
+    "encode_beatmap",
+    "encode_joined_shards",
 ]

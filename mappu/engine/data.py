@@ -1,4 +1,4 @@
-"""Zero-download 30-shard stereo joiner, local osu!lazer RQL loader, and Gen-3 batch collator."""
+"""Zero-download 30-shard stereo joiner, local osu!lazer RQL loader, and Mappu batch collator."""
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -14,16 +14,16 @@ from torch.utils.data import Dataset
 
 from mappu.beatmap.metrics import compute_beatmap_metrics
 from mappu.conditioning.auxiliary import _file_digest
-from mappu.gen3.schema import (
+from mappu.engine.schema import (
     ANGLE_VOCAB,
     C_PERP_VOCAB,
     CURSOR_STATE_DIM,
     DELTA_EOS,
     DELTA_SKIP_48,
     SLIDER_EXIT_VOCAB,
-    Gen3Sequence,
-    encode_beatmap_to_gen3,
-    encode_joined_shards_to_gen3,
+    MappuSequence,
+    encode_beatmap,
+    encode_joined_shards,
 )
 from mappu.placement.data import (
     SONG_STEM_DIM,
@@ -43,12 +43,12 @@ from mappu.rhythm.grid import GRID_COND_DIM, SLOTS_PER_BEAT
 
 DEFAULT_S1_SHARD_DIR = Path.home() / ".cache" / "mappu" / "rhythm" / "web_shards_v2_snap24"
 DEFAULT_S2_SHARD_DIR = Path.home() / ".cache" / "mappu" / "placement" / "web_shards"
-DEFAULT_GEN3_SHARD_DIR = Path.home() / ".cache" / "mappu" / "gen3" / "web_shards_v1"
-DEFAULT_GEN3_LAZER_CACHE = Path.home() / ".cache" / "mappu" / "gen3" / "lazer_rql_v1.pt"
+DEFAULT_SHARD_DIR = Path.home() / ".cache" / "mappu" / "data" / "web_shards_v1"
+DEFAULT_LAZER_CACHE = Path.home() / ".cache" / "mappu" / "data" / "lazer_rql_v1.pt"
 
 
-def _seq_to_compact_dict(seq: Gen3Sequence) -> dict[str, Any]:
-    """Serialize `Gen3Sequence` into compact numpy dtypes (~30 KB per song)."""
+def _seq_to_compact_dict(seq: MappuSequence) -> dict[str, Any]:
+    """Serialize `MappuSequence` into compact numpy dtypes (~30 KB per song)."""
     return {
         "slot_time_ms": seq.slot_time_ms.astype(np.float32),
         "beat_pos": seq.beat_pos.astype(np.float32),
@@ -117,7 +117,7 @@ def _join_one_shard(args: tuple[str, str, str]) -> tuple[str, int]:
 
     records: list[dict[str, Any]] = []
     for bid in sorted(set(m1) & set(m2)):
-        seq = encode_joined_shards_to_gen3(m1[bid], m2[bid])
+        seq = encode_joined_shards(m1[bid], m2[bid])
         if seq is not None and seq.n_steps >= 10:
             records.append(_seq_to_compact_dict(seq))
 
@@ -128,15 +128,15 @@ def _join_one_shard(args: tuple[str, str, str]) -> tuple[str, int]:
     return out_path.name, len(records)
 
 
-def build_joined_gen3_shards(
+def build_joined_shards(
     s1_dir: str | Path = DEFAULT_S1_SHARD_DIR,
     s2_dir: str | Path = DEFAULT_S2_SHARD_DIR,
-    out_dir: str | Path = DEFAULT_GEN3_SHARD_DIR,
+    out_dir: str | Path = DEFAULT_SHARD_DIR,
     *,
     num_shards: int = 30,
     workers: int = 6,
 ) -> list[Path]:
-    """Build Gen-3 stereo shard files in seconds by joining cached Stage 1 + Stage 2 shards.
+    """Build Mappu stereo shard files in seconds by joining cached Stage 1 + Stage 2 shards.
 
     Avoids duplicating 8 GB of stereo audio tensors on disk by pointing `songs_source` to the
     corresponding Stage 1 `web_shards_v2_snap24` shard file.
@@ -172,7 +172,7 @@ def build_joined_gen3_shards(
                 _, cnt = fut.result()
                 total_maps += cnt
 
-    print(f"[Gen3] Joined {len(out_paths)} stereo shards ({total_maps:,} maps) in {out_dir}", flush=True)
+    print(f"[Mappu] Joined {len(out_paths)} stereo shards ({total_maps:,} maps) in {out_dir}", flush=True)
     return sorted(out_paths)
 
 
@@ -198,7 +198,7 @@ def _parse_one_lazer_row(row_dict: dict[str, Any]) -> dict[str, Any] | None:
             sr, aim_sr, speed_sr = float(m.stars), float(m.aim), float(m.speed)
 
     dig = _file_digest(str(audio_path.resolve()), 1.0)
-    seq = encode_beatmap_to_gen3(
+    seq = encode_beatmap(
         bm,
         target_sr=sr,
         aim_sr=aim_sr,
@@ -229,20 +229,20 @@ def _resolve_default_lazer_dir(lazer_dir: str | Path | None) -> Path:
     raise FileNotFoundError(f"No osu!lazer metadata.parquet found under {Path.home() / '.cache' / 'mappu' / 'lazer'}")
 
 
-def load_lazer_gen3_records(
+def load_lazer_records(
     lazer_dir: str | Path | None = None,
     *,
-    cache_path: str | Path | None = DEFAULT_GEN3_LAZER_CACHE,
+    cache_path: str | Path | None = DEFAULT_LAZER_CACHE,
     ranked_statuses: Sequence[int] = (1, 2, 3, 4),
     min_sr: float = 2.0,
     max_sr: float = 9.5,
     workers: int = 6,
 ) -> list[dict[str, Any]]:
-    """Load local osu!lazer R/Q/L beatmaps into cached `Gen3Sequence` records."""
+    """Load local osu!lazer R/Q/L beatmaps into cached `MappuSequence` records."""
     cpath = Path(cache_path) if cache_path else None
     if cpath is not None and cpath.is_file():
         records = torch.load(cpath, weights_only=False)
-        print(f"[Gen3] Loaded {len(records):,} cached local RQL records from {cpath}", flush=True)
+        print(f"[Mappu] Loaded {len(records):,} cached local RQL records from {cpath}", flush=True)
         return records
 
     idx_dir = _resolve_default_lazer_dir(lazer_dir)
@@ -302,7 +302,7 @@ def load_lazer_gen3_records(
         tmp = cpath.with_suffix(".pt.tmp")
         torch.save(records, tmp)
         tmp.replace(cpath)
-    print(f"[Gen3] Built {len(records):,} local RQL records -> {cpath}", flush=True)
+    print(f"[Mappu] Built {len(records):,} local RQL records -> {cpath}", flush=True)
     return records
 
 
@@ -384,8 +384,8 @@ def _apply_cursor_noise(cursor: np.ndarray, rng: np.random.Generator, prob: floa
     return cs
 
 
-class Gen3Dataset(Dataset):
-    """Full-song Gen-3 dataset supporting both chunked web shards and local RQL `SongFeatureStore`."""
+class MappuDataset(Dataset):
+    """Full-song Mappu dataset supporting both chunked web shards and local RQL `SongFeatureStore`."""
 
     def __init__(
         self,
@@ -585,7 +585,7 @@ class Gen3Dataset(Dataset):
         return out
 
 
-def collate_gen3_batch(items: Sequence[dict[str, Any]]) -> dict[str, torch.Tensor]:
+def collate_mappu_batch(items: Sequence[dict[str, Any]]) -> dict[str, torch.Tensor]:
     """Pad a batch of variable-length songs cleanly (T padded to multiple of 12 slots/beat)."""
     B = len(items)
     raw_T = max(len(x["beat_pos"]) for x in items)
@@ -681,7 +681,7 @@ def collate_gen3_batch(items: Sequence[dict[str, Any]]) -> dict[str, torch.Tenso
 
 
 def load_shard_chunk(shard_paths: Sequence[Path]) -> tuple[list[dict[str, Any]], dict[str, tuple[torch.Tensor, float]]]:
-    """Load a chunk of Gen-3 shard files + their stereo 100 Hz audio specs (self-contained or joined)."""
+    """Load a chunk of Mappu shard files + their stereo 100 Hz audio specs (self-contained or joined)."""
     records: list[dict[str, Any]] = []
     songs: dict[str, tuple[torch.Tensor, float]] = {}
     for sp in shard_paths:

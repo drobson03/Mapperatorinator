@@ -1,4 +1,4 @@
-"""Gen-3 Model: Multi-Scale Full-Song Stereo Audio Encoder + Causal Outer Song Decoder + Causal Micro-Object Head."""
+"""Mappu Model: Multi-Scale Full-Song Stereo Audio Encoder + Causal Outer Song Decoder + Causal Micro-Object Head."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -11,7 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from mappu.gen3.schema import (
+from mappu.engine.schema import (
     ANGLE_VOCAB,
     CHORD_RATIO_VOCAB,
     CURSOR_STATE_DIM,
@@ -55,7 +55,7 @@ except Exception:
 
 
 @dataclass
-class Gen3Config:
+class MappuConfig:
     d_model: int = 512
     n_heads: int = 8
     enc_fine_layers: int = 4
@@ -82,7 +82,7 @@ class Gen3Config:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Gen3Config":
+    def from_dict(cls, data: dict[str, Any]) -> "MappuConfig":
         valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         return cls(**valid)
 
@@ -215,7 +215,7 @@ class CoarseBeatBlock(nn.Module):
 class MultiScaleAudioEncoder(nn.Module):
     """2-scale stereo audio + beat-grid encoder: Fine sliding-window Conformer + Coarse full-song Beat Transformer."""
 
-    def __init__(self, cfg: Gen3Config):
+    def __init__(self, cfg: MappuConfig):
         super().__init__()
         self.cfg = cfg
         D = cfg.d_model
@@ -581,10 +581,10 @@ class MicroObjectHead(nn.Module):
         }
 
 
-class Gen3Model(nn.Module):
+class MappuModel(nn.Module):
     """Full-Song Autoregressive Beat-Grid + Polar-Flow Transformer (~81M params)."""
 
-    def __init__(self, cfg: Gen3Config):
+    def __init__(self, cfg: MappuConfig):
         super().__init__()
         self.cfg = cfg
         D = cfg.d_model
@@ -859,7 +859,7 @@ class Gen3Model(nn.Module):
         return self.micro_head.forward_teacher_forced(z, cur_audio, batch)
 
 
-def compute_gen3_loss(
+def compute_mappu_loss(
     preds: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
     *,

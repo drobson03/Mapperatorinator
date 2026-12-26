@@ -4,9 +4,9 @@
 
 > ### Use this tool responsibly. Always disclose the use of AI in your beatmaps.
 
-Originally forked from [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator), Mappu is now powered by **Mappu Gen-3** — a 125M-parameter autoregressive full-song audio-to-beatmap model trained on 204 shards of osu!standard beatmaps rated with exact osu!lazer `rosu-pp` (star rating, aim, speed) plus 79 osu!std community style tags and mapper conditioning.
+Originally forked from [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator), Mappu is now powered by **Mappu** — a 125M-parameter autoregressive full-song audio-to-beatmap model trained on 204 shards of osu!standard beatmaps rated with exact osu!lazer `rosu-pp` (star rating, aim, speed) plus 79 osu!std community style tags and mapper conditioning.
 
-- **Weights on Hugging Face (`safetensors`, ungated):** [`drobson03/mappu-gen3`](https://huggingface.co/drobson03/mappu-gen3) — downloaded automatically on first run with zero pickle loading and zero gated logins.
+- **Weights on Hugging Face (`safetensors`, ungated):** [`drobson03/mappu`](https://huggingface.co/drobson03/mappu) — downloaded automatically on first run with zero pickle loading and zero gated logins.
 - **Built-in audio timing:** Detects BPM, phase offset, downbeats, and tempo changes directly from raw audio (or accepts `--bpm`/`--offset`, or exact human redlines via `--ref-osu`).
 - **Exact Blood `rosu-pp` Best-of-K selection:** Generates multiple full-song candidates and picks the closest star rating and cleanest playfield geometry, exporting a ready-to-play zero-delay `.osz` with automatic break periods and audio tag metadata.
 - **Legacy V32 support preserved:** Upstream V32 checkpoints (`OliBomby/Mapperatorinator-v32`) remain available under `mappu v32`.
@@ -37,7 +37,7 @@ mappu generate path/to/song.mp3 --sr 5.5 --default-style-tags --cfg 1.5
 See [NIX.md](NIX.md) for Nix details.
 
 ```sh
-# Generate a 5.5★ beatmap directly from any audio file (auto-downloads drobson03/mappu-gen3)
+# Generate a 5.5★ beatmap directly from any audio file (auto-downloads drobson03/mappu)
 nix run . -- generate /path/to/song.mp3 --sr 5.5
 
 # Steer style with osu! community tags and classifier-free guidance
@@ -71,7 +71,7 @@ mappu generate AUDIO [options]
 | `--bpm` / `--offset` / `--meter` | auto | Manual BPM/offset override (if `--offset` is omitted, auto-locked to audio) |
 | `--bg` | none | Optional background image embedded into the `.osz` |
 | `--candidates` | `6` | Number of full-song candidates scored with Blood `rosu-pp` |
-| `--ckpt` | `drobson03/mappu-gen3` | Hugging Face repo ID or local `.safetensors` / `.pt` checkpoint |
+| `--ckpt` | `drobson03/mappu` | Hugging Face repo ID or local `.safetensors` / `.pt` checkpoint |
 | `--aux` | `none` | Optional auxiliary encoders (`none`, `stems`, `full`, `auto`); `none` is fastest and requires no gated HF login |
 
 ### Examples
@@ -94,7 +94,7 @@ mappu generate song.mp3 --ref-osu timed.osu --sr 5.5 --out song.osz
 
 | Command | Purpose |
 | --- | --- |
-| `generate` | Generate an osu!standard beatmap from audio with **Mappu Gen-3** |
+| `generate` | Generate an osu!standard beatmap from audio with **Mappu** |
 | `v32` | Legacy V32 Whisper-style generator (Hydra overrides) |
 | `train` | Supervised V32 training (`-cn v32`, `-cn v32-mini`, `-cn lora_v32`, ...) |
 | `test` | Evaluate a V32 checkpoint on a held-out split |
@@ -102,7 +102,7 @@ mappu generate song.mp3 --ref-osu timed.osu --sr 5.5 --out song.osz
 | `push` | Upload a trained V32 checkpoint to Hugging Face |
 | `cuda-check` | Print the GPU and test a CUDA matrix multiplication |
 
-## How Mappu Gen-3 Works
+## How Mappu Works
 
 1. **Stage 0 — Audio Timing:** Extracts a 2 ms-hop percussive onset envelope, discovers candidate tempos across musical octaves, phase-locks beats and 4/4 downbeats, and detects steady vs variable-BPM passages (or reuses exact `--ref-osu` redlines).
 2. **2-Scale Stereo Audio Encoder:** Encodes 128-dim stereo HPSS spectrograms + 13-dim beat-grid features across 12 slots/beat using a fine sliding-window Conformer + a coarse full-song beat Transformer for macro song structure (verses, choruses, kiai builds).
@@ -111,7 +111,7 @@ mappu generate song.mp3 --ref-osu timed.osu --sr 5.5 --out song.osz
 
 ## Training & Legacy V32
 
-- **Gen-3 pretraining & fine-tuning:** See `mappu/gen3/web_pretrain.py` (streaming `project-riz/osu-beatmaps` with exact Blood `rosu-pp`) and `mappu/gen3/train.py` (local osu!lazer RQL fine-tuning with `--freeze-backbone` and differential adapter LRs). Export checkpoints to safe `model.safetensors` with `mappu generate --ckpt best_weights.pt --export-safetensors out_dir/`.
+- **Mappu pretraining & fine-tuning:** See `mappu/engine/web_pretrain.py` (streaming `project-riz/osu-beatmaps` with exact Blood `rosu-pp`) and `mappu/engine/train.py` (local osu!lazer RQL fine-tuning with `--freeze-backbone` and differential adapter LRs). Export checkpoints to safe `model.safetensors` with `mappu generate --ckpt best_weights.pt --export-safetensors out_dir/`.
 - **Legacy V32 / LoRA / RL:** Run `mappu v32 audio_path=/data/song.mp3 output_path=/data/out difficulty=5.5` or see [NIX.md](NIX.md) for osu!lazer indexing, GRPO, and DPO workflows.
 
 ## Tests

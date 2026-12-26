@@ -1,4 +1,4 @@
-"""Fast KV-cached autoregressive Gen-3 sampler with CFG, hard playfield/physics masking, and rosu-pp Best-of-K."""
+"""Fast KV-cached autoregressive Mappu sampler with CFG, hard playfield/physics masking, and rosu-pp Best-of-K."""
 from __future__ import annotations
 
 import math
@@ -9,8 +9,8 @@ import torch
 from torch.nn import functional as F
 
 from mappu.beatmap.metrics import compute_beatmap_metrics, osu_content_stack_metrics
-from mappu.gen3.model import Gen3Model
-from mappu.gen3.schema import (
+from mappu.engine.model import MappuModel
+from mappu.engine.schema import (
     ANGLE_VOCAB,
     CHORD_RATIO_VOCAB,
     C_ALONG_VOCAB,
@@ -42,7 +42,7 @@ from mappu.gen3.schema import (
     advance_slider_cursor,
     compute_valid_polar_masks,
     compute_valid_slider_exit_mask,
-    decode_gen3_to_osu,
+    decode_to_osu,
     decode_slider_local_curve,
     dequantize_angle,
     dequantize_dist,
@@ -99,8 +99,8 @@ def _apply_cfg(logits: torch.Tensor, cfg_scale: float, n_cand: int) -> torch.Ten
 
 
 @torch.no_grad()
-def sample_gen3_candidates(
-    model: Gen3Model,
+def sample_candidates(
+    model: MappuModel,
     *,
     spec: np.ndarray,
     grid_cond: np.ndarray,
@@ -602,7 +602,7 @@ def sample_gen3_candidates(
     return all_events
 
 
-def select_best_gen3_candidate(
+def select_best_candidate(
     candidates: Sequence[list[dict[str, Any]]],
     *,
     slot_time_ms: np.ndarray,
@@ -620,7 +620,7 @@ def select_best_gen3_candidate(
     for i, evs in enumerate(candidates):
         if len(evs) < 10:
             continue
-        osu_text = decode_gen3_to_osu(
+        osu_text = decode_to_osu(
             slot_time_ms=slot_time_ms,
             beat_pos=beat_pos,
             redlines=redlines,
@@ -655,7 +655,7 @@ def select_best_gen3_candidate(
             best_idx = i
 
     if not best_osu:
-        best_osu = decode_gen3_to_osu(
+        best_osu = decode_to_osu(
             slot_time_ms=slot_time_ms,
             beat_pos=beat_pos,
             redlines=redlines,

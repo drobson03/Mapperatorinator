@@ -8,7 +8,7 @@ import sys
 
 # name -> (module exposing main(), one-line description)
 COMMANDS = {
-    "generate": ("mappu.gen3.pipeline", "Generate an osu!standard beatmap from audio with Mappu Gen-3"),
+    "generate": ("mappu.engine.pipeline", "Generate an osu!standard beatmap from audio with Mappu"),
     "v32": ("mappu.inference.pipeline", "Legacy V32 Whisper-style generator [hydra: audio_path=... difficulty=5]"),
     "train": ("mappu.training.train", "Supervised V32 training [hydra: -cn v32 | -cn lora_v32 ...]"),
     "test": ("mappu.training.test", "Evaluate a V32 checkpoint on a held-out split [hydra]"),
@@ -22,7 +22,7 @@ def cuda_check():
     import shutil
     import torch
     from mappu.beatmap import rosu_blood
-    from mappu.gen3.pipeline import select_torch_device
+    from mappu.engine.pipeline import select_torch_device
 
     dev = select_torch_device("auto")
     print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}, selected device: {dev}", flush=True)

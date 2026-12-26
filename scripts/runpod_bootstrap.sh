@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bootstrap Mappu Gen-3 dependencies on a Runpod Ubuntu/PyTorch container.
+# Bootstrap Mappu dependencies on a Runpod Ubuntu/PyTorch container.
 # Reuses the template's preinstalled PyTorch + CUDA stack (PEP 668 --break-system-packages).
 set -euo pipefail
 

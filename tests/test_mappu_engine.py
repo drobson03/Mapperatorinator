@@ -1,4 +1,4 @@
-"""Comprehensive unit & round-trip tests for Gen-3 (Beat-Grid + Polar-Flow Transformer)."""
+"""Comprehensive unit & round-trip tests for Mappu (Beat-Grid + Polar-Flow Transformer)."""
 from __future__ import annotations
 
 import math
@@ -8,15 +8,15 @@ import numpy as np
 from slider import Beatmap
 import torch
 
-from mappu.gen3.data import (
-    Gen3Dataset,
+from mappu.engine.data import (
+    MappuDataset,
     _apply_dihedral_augment,
     _seq_to_compact_dict,
-    collate_gen3_batch,
+    collate_mappu_batch,
 )
-from mappu.gen3.model import Gen3Config, Gen3Model, compute_gen3_loss
-from mappu.gen3.sampler import sample_gen3_candidates, select_best_gen3_candidate
-from mappu.gen3.schema import (
+from mappu.engine.model import MappuConfig, MappuModel, compute_mappu_loss
+from mappu.engine.sampler import sample_candidates, select_best_candidate
+from mappu.engine.schema import (
     ANGLE_BIN_CENTERS,
     ANGLE_VOCAB,
     C_PERP_VOCAB,
@@ -26,11 +26,11 @@ from mappu.gen3.schema import (
     SLIDER_EXIT_VOCAB,
     compute_valid_polar_masks,
     compute_valid_slider_exit_mask,
-    decode_gen3_to_osu,
+    decode_to_osu,
     decode_slider_local_curve,
     dequantize_angle,
     dequantize_dist,
-    encode_beatmap_to_gen3,
+    encode_beatmap,
     encode_cursor_state,
     encode_slider_local_curve,
     quantize_angle,
@@ -94,7 +94,7 @@ def _make_synthetic_osu() -> str:
     return "\n".join(lines) + "\n"
 
 
-class TestGen3(unittest.TestCase):
+class TestMappuEngine(unittest.TestCase):
     def test_polar_quantizers_precision_and_exact_stack(self):
         # Exact stack -> bin 0
         b0, r0 = quantize_dist(0.0)
@@ -162,7 +162,7 @@ class TestGen3(unittest.TestCase):
 
     def test_beatmap_round_trip_codec(self):
         bm = Beatmap.parse(_make_synthetic_osu())
-        seq = encode_beatmap_to_gen3(bm, target_sr=5.0, aim_sr=2.6, speed_sr=2.4)
+        seq = encode_beatmap(bm, target_sr=5.0, aim_sr=2.6, speed_sr=2.4)
         self.assertIsNotNone(seq)
         assert seq is not None
 
@@ -182,7 +182,7 @@ class TestGen3(unittest.TestCase):
         self.assertLess(float(np.median(errs)), 3.0)
 
         # Export back to .osu and re-parse with slider
-        osu_out = decode_gen3_to_osu(
+        osu_out = decode_to_osu(
             slot_time_ms=seq.slot_time_ms,
             beat_pos=seq.beat_pos,
             redlines=seq.redlines,
@@ -195,13 +195,13 @@ class TestGen3(unittest.TestCase):
     def test_model_forward_backward_and_kv_cache_equivalence(self):
         torch.manual_seed(0)
         bm = Beatmap.parse(_make_synthetic_osu())
-        seq = encode_beatmap_to_gen3(bm, target_sr=5.0, aim_sr=2.6, speed_sr=2.4)
+        seq = encode_beatmap(bm, target_sr=5.0, aim_sr=2.6, speed_sr=2.4)
         assert seq is not None
         rec = _seq_to_compact_dict(seq)
-        ds = Gen3Dataset([rec, rec], max_slots=512, max_steps=64, augment=False)
-        batch = collate_gen3_batch([ds[0], ds[1]])
+        ds = MappuDataset([rec, rec], max_slots=512, max_steps=64, augment=False)
+        batch = collate_mappu_batch([ds[0], ds[1]])
 
-        cfg = Gen3Config(
+        cfg = MappuConfig(
             d_model=64,
             n_heads=4,
             enc_fine_layers=2,
@@ -215,12 +215,12 @@ class TestGen3(unittest.TestCase):
             inner_heads=4,
             dropout=0.0,
         )
-        model = Gen3Model(cfg)
+        model = MappuModel(cfg)
 
         # 1. Forward + loss + backward
         model.train()
         preds = model(batch, cond_drop_prob=0.1, style_drop_prob=0.1)
-        loss, stats = compute_gen3_loss(preds, batch)
+        loss, stats = compute_mappu_loss(preds, batch)
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
         grad_norm = sum(float(p.grad.abs().sum()) for p in model.parameters() if p.grad is not None)
@@ -229,7 +229,7 @@ class TestGen3(unittest.TestCase):
         # 2. Exact KV-cache numerical equivalence vs parallel forward!
         model.eval()
         with torch.no_grad():
-            b1 = collate_gen3_batch([ds[0]])
+            b1 = collate_mappu_batch([ds[0]])
             L = b1["delta_tok"].shape[1]
             # Parallel pass
             p_full = model(b1)
@@ -267,9 +267,9 @@ class TestGen3(unittest.TestCase):
     def test_end_to_end_sampler_produces_valid_inbounds_osu(self):
         torch.manual_seed(1)
         bm = Beatmap.parse(_make_synthetic_osu())
-        seq = encode_beatmap_to_gen3(bm, target_sr=5.0, aim_sr=2.6, speed_sr=2.4)
+        seq = encode_beatmap(bm, target_sr=5.0, aim_sr=2.6, speed_sr=2.4)
         assert seq is not None
-        cfg = Gen3Config(
+        cfg = MappuConfig(
             d_model=64,
             n_heads=4,
             enc_fine_layers=2,
@@ -283,10 +283,10 @@ class TestGen3(unittest.TestCase):
             inner_heads=4,
             dropout=0.0,
         )
-        model = Gen3Model(cfg).eval()
+        model = MappuModel(cfg).eval()
         spec = np.zeros((seq.n_slots, cfg.spec_dim), dtype=np.float32)
 
-        cands = sample_gen3_candidates(
+        cands = sample_candidates(
             model,
             spec=spec,
             grid_cond=seq.grid_cond,
@@ -311,7 +311,7 @@ class TestGen3(unittest.TestCase):
                 self.assertGreaterEqual(ev["y"], 8.0)
                 self.assertLessEqual(ev["y"], PLAYFIELD_H - 8.0)
 
-        best_osu, _, _ = select_best_gen3_candidate(
+        best_osu, _, _ = select_best_candidate(
             cands,
             slot_time_ms=seq.slot_time_ms,
             beat_pos=seq.beat_pos,
@@ -324,7 +324,7 @@ class TestGen3(unittest.TestCase):
 
     def test_redline_resets_sv_and_prevents_slider_overlap(self):
         """Crossing an uninherited redline must re-emit inherited SV so sliders never elongate and overlap."""
-        from mappu.gen3.schema import OBJ_CIRCLE, OBJ_SLIDER
+        from mappu.engine.schema import OBJ_CIRCLE, OBJ_SLIDER
 
         redlines = [(100.0, 363.6363636364, 4), (5000.0, 521.7391304348, 4)]
         slot_time = np.linspace(100.0, 10000.0, 200, dtype=np.float32)
@@ -343,7 +343,7 @@ class TestGen3(unittest.TestCase):
             {"obj_type": OBJ_CIRCLE, "new_combo": False, "time_ms": 5300.0, "end_time_ms": 5300.0,
              "x": 320.0, "y": 192.0},
         ]
-        osu_txt = decode_gen3_to_osu(
+        osu_txt = decode_to_osu(
             slot_time_ms=slot_time,
             beat_pos=beat_pos,
             redlines=redlines,
@@ -362,15 +362,15 @@ class TestGen3(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
-        from mappu.gen3.pipeline import (
+        from mappu.engine.pipeline import (
             CONFIG_FILENAME,
             SAFETENSORS_FILENAME,
-            load_gen3_checkpoint,
-            save_gen3_safetensors,
+            load_checkpoint,
+            save_safetensors,
         )
 
         torch.manual_seed(7)
-        cfg = Gen3Config(
+        cfg = MappuConfig(
             d_model=32,
             n_heads=4,
             enc_fine_layers=1,
@@ -386,26 +386,26 @@ class TestGen3(unittest.TestCase):
             stems_dim=16,
             topline_dim=16,
         )
-        model = Gen3Model(cfg).eval()
+        model = MappuModel(cfg).eval()
         with tempfile.TemporaryDirectory() as tmp:
-            out_dir = Path(tmp) / "mappu-gen3"
-            w_path, c_path = save_gen3_safetensors(out_dir, model)
+            out_dir = Path(tmp) / "mappu-v1"
+            w_path, c_path = save_safetensors(out_dir, model)
             self.assertTrue(w_path.is_file())
             self.assertTrue(c_path.is_file())
 
             # 1. Load from local directory
-            loaded_dir = load_gen3_checkpoint(out_dir, device="cpu")
+            loaded_dir = load_checkpoint(out_dir, device="cpu")
             # 2. Load from direct .safetensors file (also works without config.json via embedded metadata)
             c_path.unlink()
-            loaded_file = load_gen3_checkpoint(w_path, device="cpu")
+            loaded_file = load_checkpoint(w_path, device="cpu")
             # 3. Load via mocked HF Hub repo ID
-            save_gen3_safetensors(out_dir, model)
+            save_safetensors(out_dir, model)
             def _fake_download(repo_id, filename, revision=None):
-                self.assertEqual(repo_id, "drobson03/mappu-gen3")
+                self.assertEqual(repo_id, "drobson03/mappu")
                 return str(out_dir / filename)
 
             with patch("huggingface_hub.hf_hub_download", side_effect=_fake_download):
-                loaded_hf = load_gen3_checkpoint("drobson03/mappu-gen3", device="cpu")
+                loaded_hf = load_checkpoint("drobson03/mappu", device="cpu")
 
             for other in (loaded_dir, loaded_file, loaded_hf):
                 for k, v in model.state_dict().items():
@@ -415,7 +415,7 @@ class TestGen3(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
-        from mappu.gen3.pipeline import _resolve_optional_aux_features
+        from mappu.engine.pipeline import _resolve_optional_aux_features
 
         with tempfile.TemporaryDirectory() as tmp:
             audio_p = Path(tmp) / "song.wav"
@@ -443,7 +443,7 @@ class TestGen3(unittest.TestCase):
                         raise OSError("401 Client Error: Gated repo MuScriptor/muscriptor-small")
                     return digest, 12500.0
 
-                with patch("mappu.gen3.pipeline._ensure_cached_song_features", side_effect=_fake_extract):
+                with patch("mappu.engine.pipeline._ensure_cached_song_features", side_effect=_fake_extract):
                     _, dur2, use_s2, use_t2 = _resolve_optional_aux_features(
                         audio_p,
                         feat_dir,
@@ -458,7 +458,7 @@ class TestGen3(unittest.TestCase):
 
     def test_auto_difficulty_params_and_filename_metadata(self):
         from pathlib import Path
-        from mappu.gen3.pipeline import auto_difficulty_params, read_audio_metadata
+        from mappu.engine.pipeline import auto_difficulty_params, read_audio_metadata
 
         low = auto_difficulty_params(3.0)
         mid = auto_difficulty_params(5.5)
@@ -478,7 +478,7 @@ class TestGen3(unittest.TestCase):
         from unittest.mock import patch
         from mappu.beatmap import rosu_blood
         from mappu.beatmap.metrics import compute_beatmap_metrics
-        from mappu.gen3.pipeline import select_torch_device
+        from mappu.engine.pipeline import select_torch_device
 
         self.assertEqual(select_torch_device("cpu").type, "cpu")
         with patch("torch.cuda.is_available", return_value=False):
