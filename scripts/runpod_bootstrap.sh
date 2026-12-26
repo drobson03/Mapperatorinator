@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bootstrap Mapperatorinator Gen-3 dependencies on a Runpod Ubuntu/PyTorch container.
+# Bootstrap Mappu Gen-3 dependencies on a Runpod Ubuntu/PyTorch container.
 # Reuses the template's preinstalled PyTorch + CUDA stack (PEP 668 --break-system-packages).
 set -euo pipefail
 
@@ -7,8 +7,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export HF_HOME="${HF_HOME:-/workspace/hf-cache}"
 mkdir -p "$HF_HOME"
 
-if [ -z "${ROSU_BLOOD_LIB:-}" ] && [ -f "$REPO_ROOT/mapperatorinator/beatmap/librosu_blood.so" ]; then
-  export ROSU_BLOOD_LIB="$REPO_ROOT/mapperatorinator/beatmap/librosu_blood.so"
+if [ -z "${ROSU_BLOOD_LIB:-}" ] && [ -f "$REPO_ROOT/mappu/beatmap/librosu_blood.so" ]; then
+  export ROSU_BLOOD_LIB="$REPO_ROOT/mappu/beatmap/librosu_blood.so"
 fi
 
 if ! command -v ffmpeg >/dev/null 2>&1; then
@@ -47,7 +47,7 @@ fi
 
 PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
 import shutil, torch
-from mapperatorinator.beatmap import rosu_blood
+from mappu.beatmap import rosu_blood
 
 sample_osu = """osu file format v14
 [General]

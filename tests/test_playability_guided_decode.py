@@ -3,8 +3,8 @@ from types import SimpleNamespace
 
 import torch
 
-from mapperatorinator.event import ContextType, Event, EventRange, EventType as E
-from mapperatorinator.inference.playability import (
+from mappu.event import ContextType, Event, EventRange, EventType as E
+from mappu.inference.playability import (
     PlayabilityGuardrail,
     WindowObject,
     events_to_window_objects,

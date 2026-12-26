@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from mapperatorinator.conditioning.difficulty import (
+from mappu.conditioning.difficulty import (
     ACOUSTIC_DIM,
     DifficultyParamsPredictor,
     FEATURE_DIM,
@@ -18,10 +18,10 @@ from mapperatorinator.conditioning.difficulty import (
     load_diff_params_predictor,
     pack_diff_params,
 )
-from mapperatorinator.rl.grpo import build_sft_optimizers, evaluate_ablation, parameter_groups, sft_step
+from mappu.rl.grpo import build_sft_optimizers, evaluate_ablation, parameter_groups, sft_step
 from test_grpo import Tokens, tiny_base
-from mapperatorinator.rl.checkpoint import load_or_init_model, unwrap_base_model
-from mapperatorinator.rl.data import load_config
+from mappu.rl.checkpoint import load_or_init_model, unwrap_base_model
+from mappu.rl.data import load_config
 
 
 class DifficultyParamsTests(unittest.TestCase):

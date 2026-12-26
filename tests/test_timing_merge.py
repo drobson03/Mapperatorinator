@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from slider import TimingPoint
 
-from mapperatorinator.inference.timing_merge import merge_redundant_redlines
+from mappu.inference.timing_merge import merge_redundant_redlines
 
 
 def red(ms, bpm, meter=4):

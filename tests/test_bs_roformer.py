@@ -5,8 +5,8 @@ import unittest
 
 import torch
 
-from mapperatorinator.conditioning.auxiliary import Features, SONG_SOURCES, SOURCES, load_fusion, read_fusion_sources, slice_song_track
-from mapperatorinator.conditioning.bs_roformer import (
+from mappu.conditioning.auxiliary import Features, SONG_SOURCES, SOURCES, load_fusion, read_fusion_sources, slice_song_track
+from mappu.conditioning.bs_roformer import (
     BSRoformer,
     SONG_STEM_FEATURE_DIM,
     STEM_FEATURE_DIM,
@@ -17,10 +17,10 @@ from mapperatorinator.conditioning.bs_roformer import (
     modulate_topline_states,
     separate_stereo_44k_to_16k,
 )
-from mapperatorinator.rl.grpo import log_probs
+from mappu.rl.grpo import log_probs
 from test_grpo import tiny_base
-from mapperatorinator.rl.checkpoint import aux_names, load_or_init_model, save_checkpoint, unwrap_base_model
-from mapperatorinator.rl.data import load_config
+from mappu.rl.checkpoint import aux_names, load_or_init_model, save_checkpoint, unwrap_base_model
+from mappu.rl.data import load_config
 
 
 class TestBSRoformerAndStems(unittest.TestCase):
@@ -241,7 +241,7 @@ class TestBSRoformerAndStems(unittest.TestCase):
             store = Features(["song_stems"], cache_dir)
             frames = torch.randn(2, 800)
             starts = torch.tensor([0.0, 25.0])
-            with patch("mapperatorinator.conditioning.auxiliary.load_bs_roformer_sw", side_effect=fake_load_sep):
+            with patch("mappu.conditioning.auxiliary.load_bs_roformer_sw", side_effect=fake_load_sep):
                 out1 = store(frames, audio_paths=[str(wav_path), str(wav_path)], window_starts_ms=starts)
             self.assertEqual(calls["sep"], 1)
             self.assertEqual(out1["song_stems"].shape[0], 2)

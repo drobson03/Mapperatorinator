@@ -8,11 +8,11 @@ import unittest
 import numpy as np
 import torch
 
-from mapperatorinator.beatmap.metrics import compute_beatmap_metrics
-from mapperatorinator.placement.model import ensure_triton_libcuda_env
-from mapperatorinator.placement.styles import DEFAULT_NEG_TAGS, DEFAULT_POS_TAGS, TAG_DIM, encode_tag_names
-from mapperatorinator.rhythm.data import PackedRhythmBatcher, SongFeatureStore
-from mapperatorinator.rhythm.grid import (
+from mappu.beatmap.metrics import compute_beatmap_metrics
+from mappu.placement.model import ensure_triton_libcuda_env
+from mappu.placement.styles import DEFAULT_NEG_TAGS, DEFAULT_POS_TAGS, TAG_DIM, encode_tag_names
+from mappu.rhythm.data import PackedRhythmBatcher, SongFeatureStore
+from mappu.rhythm.grid import (
     TOK_CIRCLE,
     TOK_EMPTY,
     TOK_SLIDER_HEAD,
@@ -22,9 +22,9 @@ from mapperatorinator.rhythm.grid import (
     extract_beat_grid_map,
     grid_to_osu_text,
 )
-from mapperatorinator.rhythm.loss import RhythmLossWeights, compute_rhythm_loss
-from mapperatorinator.rhythm.model import RhythmConformer, RhythmConformerConfig
-from mapperatorinator.rhythm.sampler import sample_rhythm_batch
+from mappu.rhythm.loss import RhythmLossWeights, compute_rhythm_loss
+from mappu.rhythm.model import RhythmConformer, RhythmConformerConfig
+from mappu.rhythm.sampler import sample_rhythm_batch
 
 
 SYNTHETIC_RHYTHM_OSU = """osu file format v14
@@ -203,7 +203,7 @@ class RhythmConformerTests(unittest.TestCase):
             self.assertIn("[HitObjects]", osu_gen)
 
     def test_stereo_hpss_spec_and_zero_init_transfer(self):
-        from mapperatorinator.rhythm.audio_spec import (
+        from mappu.rhythm.audio_spec import (
             AUDIO_SPEC_DIM,
             SPEC_SAMPLE_RATE,
             compute_stereo_hpss_spec,
@@ -268,7 +268,7 @@ class RhythmConformerTests(unittest.TestCase):
         self.assertLess((sv_pre - sv_ft).abs().max().item(), 1e-5)
 
     def test_canonical_12_snap_union_represents_exact_1_8_and_1_3(self):
-        from mapperatorinator.rhythm.grid import build_beat_grid_from_redlines
+        from mappu.rhythm.grid import build_beat_grid_from_redlines
 
         # 115 BPM: 1 beat = 521.73913 ms -> 1/8 = 65.217 ms, 1/3 = 173.913 ms
         mpb = 60000.0 / 115.0

@@ -1,6 +1,6 @@
 import unittest
 
-from mapperatorinator.beatmap.breaks import add_break_periods, compute_break_periods, object_spans
+from mappu.beatmap.breaks import add_break_periods, compute_break_periods, object_spans
 
 OSU = """osu file format v14
 

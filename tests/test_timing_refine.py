@@ -6,9 +6,9 @@ import numpy as np
 import torch
 from slider import TimingPoint
 
-from mapperatorinator.event import ContextType, EventType as E
-from mapperatorinator.inference.playability import PlayabilityGuardrail
-from mapperatorinator.inference.timing_refine import refine_timing_with_audio
+from mappu.event import ContextType, EventType as E
+from mappu.inference.playability import PlayabilityGuardrail
+from mappu.inference.timing_refine import refine_timing_with_audio
 from test_playability_guided_decode import _DummyTokenizer, _dummy_data_cfg
 
 

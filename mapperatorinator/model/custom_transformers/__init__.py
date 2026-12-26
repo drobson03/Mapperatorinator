@@ -1,2 +1,0 @@
-from mapperatorinator.model.custom_transformers.configuration_varwhisper import VarWhisperConfig
-from mapperatorinator.model.custom_transformers.modeling_varwhisper import VarWhisperModel, VarWhisperForConditionalGeneration

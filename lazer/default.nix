@@ -6,7 +6,7 @@ let
   };
 in buildNpmPackage {
   meta.mainProgram = "lazer-index";
-  pname = "mapperatorinator-lazer";
+  pname = "mappu-lazer";
   version = "1.0.0";
   src = ./.;
   npmDeps = importNpmLock { npmRoot = ./.; };

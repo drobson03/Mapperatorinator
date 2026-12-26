@@ -1,6 +1,6 @@
 /// osu!standard star rating and performance points, ported from the Rust rosu-pp next door.
 ///
-/// The library has one C function. `mapperatorinator/beatmap/rosu_blood.py` is its caller, and
+/// The library has one C function. `mappu/beatmap/rosu_blood.py` is its caller, and
 /// `FIELDS` there must match `write_fields` here.
 namespace rosu
 

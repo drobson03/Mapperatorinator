@@ -478,7 +478,7 @@ wheels = [
 ]
 
 [[package]]
-name = "mapperatorinator-env"
+name = "mappu"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

@@ -1,11 +1,10 @@
-# Mapperatorinator
+# Mappu
 
-Mapperatorinator generates osu!standard beatmaps from audio. It uses a
-Whisper-style encoder-decoder that reads log-mel spectrogram frames and writes
-a sequence of beatmap event tokens.
-
-This fork is a standalone, cut-down version of
-[OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator):
+Mappu generates osu!standard beatmaps from audio. It originally started as a
+standalone, cut-down fork of
+[OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) and
+now includes both the Gen-3 autoregressive audio-to-beatmap architecture and
+the legacy V32 Whisper-style pipeline:
 
 - **One model family:** V32 and V32-mini. Upstream V32 checkpoints on Hugging
   Face (`OliBomby/Mapperatorinator-v32`) load unchanged, and the token
@@ -34,7 +33,7 @@ and run commands from the repository root:
 
 ```sh
 uv sync
-uv run python -m mapperatorinator --help
+uv run python -m mappu --help
 ```
 
 Star ratings and PP also need the library in `rosu-pp/rosu-pp-blood`, which uv
@@ -63,11 +62,11 @@ model from Hugging Face.
 ## Inference
 
 `generate` takes [Hydra override syntax](https://hydra.cc/docs/advanced/override_grammar/basic/).
-See `mapperatorinator/configs/inference/default.yaml` for every parameter;
+See `mappu/configs/inference/default.yaml` for every parameter;
 `v32.yaml` (the default) and `v32-mini.yaml` select the model.
 
 ```
-mapperatorinator generate \
+mappu generate \
   audio_path           [Path to input audio] \
   output_path          [Path to output directory] \
   beatmap_path         [.osu file used to autofill metadata and output_path, or as a reference] \
@@ -95,7 +94,7 @@ mapperatorinator generate \
 Example:
 
 ```sh
-mapperatorinator generate audio_path=/data/song.mp3 output_path=/data/out \
+mappu generate audio_path=/data/song.mp3 output_path=/data/out \
   difficulty=5.5 year=2023 descriptors="['skillset/jumps','style/clean']"
 ```
 
@@ -167,7 +166,7 @@ Training can also stream the Hugging Face
 (`dataset_type: web`). Only osu!standard beatmaps are loaded. For training
 straight from an osu!lazer library, see [NIX.md](NIX.md#training-from-osulazer).
 
-Training configs live in `mapperatorinator/configs/train/`. Copy `v32.yaml` and
+Training configs live in `mappu/configs/train/`. Copy `v32.yaml` and
 edit the dataset paths and split indices:
 
 ```yaml
@@ -183,9 +182,9 @@ data:
 ```
 
 ```sh
-mapperatorinator train -cn your-config
-torchrun --nproc_per_node=NUM_GPUS -m mapperatorinator train -cn your-config   # multi-GPU
-mapperatorinator test -cn your-config checkpoint_path=/path/to/checkpoint
+mappu train -cn your-config
+torchrun --nproc_per_node=NUM_GPUS -m mappu train -cn your-config   # multi-GPU
+mappu test -cn your-config checkpoint_path=/path/to/checkpoint
 ```
 
 Logging defaults to Weights & Biases (`WANDB_API_KEY` or `wandb login`); set
@@ -193,10 +192,10 @@ Logging defaults to Weights & Biases (`WANDB_API_KEY` or `wandb login`); set
 
 ### LoRA fine-tuning
 
-Adapt `mapperatorinator/configs/train/lora_v32.yaml` and run:
+Adapt `mappu/configs/train/lora_v32.yaml` and run:
 
 ```sh
-mapperatorinator train -cn lora_v32 data.train_dataset_path=/data/cool_dataset \
+mappu train -cn lora_v32 data.train_dataset_path=/data/cool_dataset \
   data.test_dataset_path=/data/cool_dataset data.train_dataset_end=90 \
   data.test_dataset_start=90 data.test_dataset_end=100
 ```
@@ -209,7 +208,7 @@ subfolder the adapter can load into (for example `["gamemode=0"]`, the
 osu!standard weights in the upstream V32 repo).
 
 Pass the adapter to inference with `lora_path=`. For reinforcement learning
-(`mapperatorinator rl`: SFT warm-up, GRPO and DPO from human A/B ratings), see
+(`mappu rl`: SFT warm-up, GRPO and DPO from human A/B ratings), see
 [NIX.md](NIX.md#experimental-grpo-fine-tuning).
 
 ## Tests

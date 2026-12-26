@@ -10,16 +10,16 @@ import wave
 
 import torch
 
-from mapperatorinator.rl.audio_clips import extract_hq_audio_segment, write_wav_segment
-from mapperatorinator.rl.dpo import dpo_loss, dpo_step, sample_candidates, segments_logp, sequence_logp, simpo_loss
-from mapperatorinator.event import ContextType, Event, EventType as E
-from mapperatorinator.rl.grpo import build_optimizer
-from mapperatorinator.rl.playfield import decode_playfield
-from mapperatorinator.rl.cli import build_parser
-from mapperatorinator.rl.rlhf import load_active_ratings, make_rater_handler
+from mappu.rl.audio_clips import extract_hq_audio_segment, write_wav_segment
+from mappu.rl.dpo import dpo_loss, dpo_step, sample_candidates, segments_logp, sequence_logp, simpo_loss
+from mappu.event import ContextType, Event, EventType as E
+from mappu.rl.grpo import build_optimizer
+from mappu.rl.playfield import decode_playfield
+from mappu.rl.cli import build_parser
+from mappu.rl.rlhf import load_active_ratings, make_rater_handler
 from test_grpo import tiny_base
-from mapperatorinator.rl.checkpoint import load_or_init_model
-from mapperatorinator.rl.data import load_config
+from mappu.rl.checkpoint import load_or_init_model
+from mappu.rl.data import load_config
 
 
 class RichTokens:

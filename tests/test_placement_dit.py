@@ -8,13 +8,13 @@ import unittest
 import numpy as np
 import torch
 
-from mapperatorinator.beatmap.metrics import compute_beatmap_metrics
-from mapperatorinator.placement.data import PlacementDataset, collate_placement_batch
-from mapperatorinator.placement.export import reconstruct_slider_curve, replace_osu_hit_objects
-from mapperatorinator.placement.loss import PlacementLossWeights, compute_placement_loss
-from mapperatorinator.placement.model import PlacementDiT, PlacementDiTConfig
-from mapperatorinator.placement.sampler import audit_placement_prediction, sample_placement_batch
-from mapperatorinator.placement.schema import (
+from mappu.beatmap.metrics import compute_beatmap_metrics
+from mappu.placement.data import PlacementDataset, collate_placement_batch
+from mappu.placement.export import reconstruct_slider_curve, replace_osu_hit_objects
+from mappu.placement.loss import PlacementLossWeights, compute_placement_loss
+from mappu.placement.model import PlacementDiT, PlacementDiTConfig
+from mappu.placement.sampler import audit_placement_prediction, sample_placement_batch
+from mappu.placement.schema import (
     OBJ_CIRCLE,
     OBJ_SLIDER,
     OBJ_SPINNER,
@@ -22,7 +22,7 @@ from mapperatorinator.placement.schema import (
     compute_end_positions,
     extract_placement_beatmap,
 )
-from mapperatorinator.placement.styles import (
+from mappu.placement.styles import (
     DEFAULT_NEG_TAGS,
     DEFAULT_POS_TAGS,
     TAG_DIM,
@@ -244,8 +244,8 @@ class PlacementDiTTests(unittest.TestCase):
         """Packed (1, T) flex_attention path must match unpacked batched SDPA identically on real tokens."""
         if not torch.cuda.is_available():
             self.skipTest("CUDA required for flex_attention equivalence test")
-        from mapperatorinator.placement.model import ensure_triton_libcuda_env
-        from mapperatorinator.placement.packed import PackedPlacementBatcher, build_doc_block_mask
+        from mappu.placement.model import ensure_triton_libcuda_env
+        from mappu.placement.packed import PackedPlacementBatcher, build_doc_block_mask
 
         ensure_triton_libcuda_env()
         with tempfile.TemporaryDirectory() as tmp:
@@ -321,7 +321,7 @@ class PlacementDiTTests(unittest.TestCase):
             self.assertGreater(gnorm, 0.0)
 
     def test_web_beatmap_entry_parser(self):
-        from mapperatorinator.placement.web_pretrain import _parse_web_beatmap_entry
+        from mappu.placement.web_pretrain import _parse_web_beatmap_entry
 
         meta = {
             "beatmap_id": 999,
@@ -351,7 +351,7 @@ class PlacementDiTTests(unittest.TestCase):
         self.assertGreater(rec["target_sr"], 0.0)
 
     def test_snap_near_stacks_preserves_tight_streams(self):
-        from mapperatorinator.placement.export import _snap_near_stacks
+        from mappu.placement.export import _snap_near_stacks
 
         # Tight 1/4 stream curving near an earlier note (dt to i-2 is 172ms > 145ms):
         # must NEVER snap i back onto i-2 to create 180-deg ping-pong blobs.

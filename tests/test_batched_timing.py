@@ -7,13 +7,13 @@ import numpy as np
 import torch
 from transformers.modeling_outputs import BaseModelOutput
 
-from mapperatorinator.inference import compiled_decode
-from mapperatorinator.inference.generation import model_generate
-from mapperatorinator.inference.processor import Processor
-from mapperatorinator.inference.super_timing_generator import SuperTimingGenerator
-from mapperatorinator.model.configuration_mapperatorinator import MapperatorinatorConfig, VarWhisperConfig
-from mapperatorinator.model.modeling_mapperatorinator import Mapperatorinator
-from mapperatorinator.tokenizer import ContextType, Event, EventType
+from mappu.inference import compiled_decode
+from mappu.inference.generation import model_generate
+from mappu.inference.processor import Processor
+from mappu.inference.super_timing_generator import SuperTimingGenerator
+from mappu.model.configuration_mapperatorinator import MapperatorinatorConfig, VarWhisperConfig
+from mappu.model.modeling_mapperatorinator import Mapperatorinator
+from mappu.tokenizer import ContextType, Event, EventType
 
 SOS, EOS, TIMING_SOS, TIMING_EOS = 1, 2, 3, 4
 
@@ -68,7 +68,8 @@ class CompiledBatchTests(unittest.TestCase):
                          decoder_attention_mask=torch.ones_like(prompt, dtype=torch.bool)),
                     dict(do_sample=False, num_beams=1, top_p=1, top_k=50, max_length=32, context_type="timing"))
 
-        stock = model_generate(model, tokenizer, *inputs())[0]
+        with patch.object(VarWhisperConfig, "from_pretrained", return_value=backbone):
+            stock = model_generate(model, tokenizer, *inputs())[0]
         with patch.object(compiled_decode, "CUDAGraphDecoder", EagerDecoder):
             compiled = compiled_decode.model_generate_compiled(model, tokenizer, *inputs())[0]
             self.assertTrue(any(key[0] == id(model) for key in compiled_decode._decoder_cache))
@@ -136,7 +137,7 @@ class WindowBatchTests(unittest.TestCase):
             rows = torch.cat((model_kwargs["decoder_input_ids"], model_kwargs["encoder_outputs"][:, :1].long()), 1)
             return rows, {"generated_tokens_per_sample": [1] * len(rows), "elapsed_seconds": 1.0}
 
-        module = "mapperatorinator.inference.processor"
+        module = "mappu.inference.processor"
         with patch(f"{module}.model_generate_compiled", compiled), \
                 patch(f"{module}.precompute_encoder_outputs", lambda model, frames, dp, batch_size: frames):
             rows = processor._generate_window_rows(self.windows(6), ContextType.TIMING)

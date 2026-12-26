@@ -1,5 +1,5 @@
 {
-  description = "Mapperatorinator for x86_64 Linux";
+  description = "Mappu — osu!standard beatmap generator for x86_64 Linux";
   inputs = {
     nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
     muscriptor = {
@@ -108,7 +108,7 @@
               nativeBuildInputs = (old.nativeBuildInputs or []) ++ final.resolveBuildSystem { setuptools = []; };
             })))
         ]);
-      env = pythonSet.mkVirtualEnv "mapperatorinator-env" workspace.deps.default;
+      env = pythonSet.mkVirtualEnv "mappu-env" workspace.deps.default;
       site = "${env}/${python.sitePackages}";
       cudaLibs = pkgs.lib.concatMapStringsSep ":" (dir: "${site}/nvidia/${dir}/lib") [
         "cublas" "cuda_cupti" "cuda_nvrtc" "cuda_runtime" "cudnn" "cufft" "cufile"
@@ -119,9 +119,9 @@
       ]);
       lazer = pkgs.callPackage ./lazer { };
       # Only the package itself, so docs and Nix edits do not rebuild the launcher.
-      src = pkgs.lib.fileset.toSource { root = ./.; fileset = ./mapperatorinator; };
+      src = pkgs.lib.fileset.toSource { root = ./.; fileset = ./mappu; };
       launcher = pkgs.writeShellApplication {
-        name = "mapperatorinator";
+        name = "mappu";
         # torch.compile (and so flex_attention) builds kernels with a C compiler; CPU inductor hashes headers with openssl.
         runtimeInputs = [ lazer env pkgs.ffmpeg_7 pkgs.xdg-utils pkgs.stdenv.cc pkgs.openssl ];
         text = ''
@@ -130,7 +130,7 @@
           export ROSU_BLOOD_LIB="''${ROSU_BLOOD_LIB:-${rosuBloodLib}}"
           # A checkout already on PYTHONPATH (the dev shell) wins over the packaged copy.
           export PYTHONPATH="''${PYTHONPATH:+$PYTHONPATH:}${src}:${muscriptor}"
-          exec python -m mapperatorinator "$@"
+          exec python -m mappu "$@"
         '';
       };
     in {
@@ -149,27 +149,27 @@
         UV_PYTHON_DOWNLOADS = "never";
       };
 
-      checks.${system}.smoke = pkgs.runCommand "mapperatorinator-smoke" {
+      checks.${system}.smoke = pkgs.runCommand "mappu-smoke" {
         nativeBuildInputs = [ launcher env pkgs.ffmpeg_7 ];
         LD_LIBRARY_PATH = libs;
         ROSU_BLOOD_LIB = rosuBloodLib;
       } ''
         export HOME="$TMPDIR"
         python -c 'import torch; assert torch.version.cuda == "12.8"; assert torch.backends.cudnn.is_available(); print(torch.ones(2).sum())'
-        mapperatorinator --help > /dev/null
-        mapperatorinator generate --help > /dev/null
+        mappu --help > /dev/null
+        mappu generate --help > /dev/null
         mkdir "$TMPDIR/library"
         NODE_PATH=${lazer}/lib/node_modules ${pkgs.nodejs}/bin/node ${./lazer/fixture.cjs} "$TMPDIR/library"
-        mapperatorinator rl index "$TMPDIR/library" | grep -F "1 osu!standard"
+        mappu rl index "$TMPDIR/library" | grep -F "1 osu!standard"
         python - <<'PY'
         from pathlib import Path
         import pandas as pd
-        [index] = (Path.home() / ".cache/mapperatorinator/lazer").glob("*/metadata.parquet")
+        [index] = (Path.home() / ".cache/mappu/lazer").glob("*/metadata.parquet")
         row = pd.read_parquet(index).iloc[0]
         assert (row.Ranked, row.Id, row.UserId, row.DifficultyRating) == (1, 12, 35, 4.2)
         PY
         export PYTHONPATH=${src}:${muscriptor}
-        python -c 'import torchcodec, torchaudio, librosa, mapperatorinator.inference.pipeline, mapperatorinator.training.train, mapperatorinator.rl.cli'
+        python -c 'import torchcodec, torchaudio, librosa, mappu.inference.pipeline, mappu.training.train, mappu.rl.cli'
         HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 python -m unittest discover -s ${./tests} -t ${./tests}
         touch "$out"
       '';

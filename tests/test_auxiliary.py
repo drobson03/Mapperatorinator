@@ -9,9 +9,9 @@ import torch
 from transformers import ParakeetEncoderConfig, ParakeetEncoder, ParakeetFeatureExtractor
 from muscriptor.transcription_model import TranscriptionModel, _build_model, _ModelConfig
 from muscriptor.tokenizer.mt3 import MT3Tokenizer
-from mapperatorinator.conditioning.auxiliary import Features, Fusion, SOURCES, load_fusion, music_states, parakeet, read_fusion_sources, slice_song_track
-from mapperatorinator.model.configuration_mapperatorinator import MapperatorinatorConfig, VarWhisperConfig
-from mapperatorinator.model.modeling_mapperatorinator import Mapperatorinator
+from mappu.conditioning.auxiliary import Features, Fusion, SOURCES, load_fusion, music_states, parakeet, read_fusion_sources, slice_song_track
+from mappu.model.configuration_mapperatorinator import MapperatorinatorConfig, VarWhisperConfig
+from mappu.model.modeling_mapperatorinator import Mapperatorinator
 
 
 class AuxiliaryTests(unittest.TestCase):
@@ -115,7 +115,7 @@ class AuxiliaryTests(unittest.TestCase):
             torch.testing.assert_close(trainable_target.audio_fusion(hidden, inputs), both)
 
     def test_song_windows_and_cache_layout(self):
-        module = "mapperatorinator.conditioning.auxiliary"
+        module = "mappu.conditioning.auxiliary"
         names = ["parakeet", "song_stems", "song_topline", "song_vocal", "muscriptor"]
         tracks = {}
 
@@ -216,7 +216,7 @@ class AuxiliaryTests(unittest.TestCase):
         torch.testing.assert_close(mlp(hidden, inputs).detach(), before)
 
         # parameter_groups routes frame_gates & temporal_block to proj_params and temporal_gate to gate_params.
-        from mapperatorinator.rl.grpo import build_sft_optimizers, parameter_groups
+        from mappu.rl.grpo import build_sft_optimizers, parameter_groups
         wrapper = torch.nn.Module()
         wrapper.audio_fusion = mlp
         lora_p, proj_p, gate_p = parameter_groups(wrapper)

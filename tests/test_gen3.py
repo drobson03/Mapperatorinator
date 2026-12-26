@@ -8,15 +8,15 @@ import numpy as np
 from slider import Beatmap
 import torch
 
-from mapperatorinator.gen3.data import (
+from mappu.gen3.data import (
     Gen3Dataset,
     _apply_dihedral_augment,
     _seq_to_compact_dict,
     collate_gen3_batch,
 )
-from mapperatorinator.gen3.model import Gen3Config, Gen3Model, compute_gen3_loss
-from mapperatorinator.gen3.sampler import sample_gen3_candidates, select_best_gen3_candidate
-from mapperatorinator.gen3.schema import (
+from mappu.gen3.model import Gen3Config, Gen3Model, compute_gen3_loss
+from mappu.gen3.sampler import sample_gen3_candidates, select_best_gen3_candidate
+from mappu.gen3.schema import (
     ANGLE_BIN_CENTERS,
     ANGLE_VOCAB,
     C_PERP_VOCAB,
@@ -38,7 +38,7 @@ from mapperatorinator.gen3.schema import (
     sequence_to_events,
     wrap_angle,
 )
-from mapperatorinator.rhythm.grid import SLOTS_PER_BEAT
+from mappu.rhythm.grid import SLOTS_PER_BEAT
 
 
 def _make_synthetic_osu() -> str:
@@ -321,6 +321,42 @@ class TestGen3(unittest.TestCase):
         )
         parsed = Beatmap.parse(best_osu)
         self.assertIsNotNone(parsed)
+
+    def test_redline_resets_sv_and_prevents_slider_overlap(self):
+        """Crossing an uninherited redline must re-emit inherited SV so sliders never elongate and overlap."""
+        from mappu.gen3.schema import OBJ_CIRCLE, OBJ_SLIDER
+
+        redlines = [(100.0, 363.6363636364, 4), (5000.0, 521.7391304348, 4)]
+        slot_time = np.linspace(100.0, 10000.0, 200, dtype=np.float32)
+        beat_pos = np.linspace(0.0, 20.0, 200, dtype=np.float32)
+        u_lin = np.array([[0.33, 0.0], [0.66, 0.0], [1.0, 0.0]], dtype=np.float32)
+        # Slider before redline uses 2.1x SV; slider AT/AFTER redline ALSO uses 2.1x SV.
+        # At 115 BPM (mpb=521.74), SM=1.75, SV=2.1: 0.5 beat = 260.87 ms -> pl = 0.5 * 100 * 1.75 * 2.1 = 183.75 px.
+        # Without re-emitting 2.1x after the redline at 5000 ms, osu! runs it at 1.0x -> 548 ms -> crashes into 5261 ms circle!
+        events = [
+            {"obj_type": OBJ_SLIDER, "new_combo": True, "time_ms": 1000.0, "end_time_ms": 1182.0,
+             "x": 160.0, "y": 192.0, "pixel_length": 183.75, "repeats": 1, "sv_mult": 2.1, "u_vec": u_lin},
+            {"obj_type": OBJ_CIRCLE, "new_combo": False, "time_ms": 1300.0, "end_time_ms": 1300.0,
+             "x": 280.0, "y": 192.0},
+            {"obj_type": OBJ_SLIDER, "new_combo": True, "time_ms": 5000.0, "end_time_ms": 5261.0,
+             "x": 160.0, "y": 192.0, "pixel_length": 183.75, "repeats": 1, "sv_mult": 2.1, "u_vec": u_lin},
+            {"obj_type": OBJ_CIRCLE, "new_combo": False, "time_ms": 5300.0, "end_time_ms": 5300.0,
+             "x": 320.0, "y": 192.0},
+        ]
+        osu_txt = decode_gen3_to_osu(
+            slot_time_ms=slot_time,
+            beat_pos=beat_pos,
+            redlines=redlines,
+            events=events,
+            slider_multiplier=1.75,
+        )
+        bm = Beatmap.parse(osu_txt)
+        objs = list(bm.hit_objects(stacking=False))
+        self.assertEqual(len(objs), 4)
+        # Slider at 5000 ms must end around 5261 ms, strictly BEFORE the circle at 5300 ms!
+        s2_end = objs[2].end_time.total_seconds() * 1000.0
+        c2_start = objs[3].time.total_seconds() * 1000.0
+        self.assertLess(s2_end, c2_start - 1.0, f"Slider overlapped next object: {s2_end} >= {c2_start}")
 
 
 if __name__ == "__main__":

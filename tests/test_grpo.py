@@ -12,12 +12,12 @@ import pandas as pd
 import torch
 from peft import LoraConfig, PeftModel, get_peft_model
 
-from mapperatorinator.rl.checkpoint import load_or_init_model, restore_optimizer, save_checkpoint, unwrap_base_model
-from mapperatorinator.rl.data import load_config, parse_ranked_statuses, resolve_ranked_statuses, resolve_track_splits
-from mapperatorinator.conditioning.auxiliary import Fusion
-from mapperatorinator.inference.cache_utils import get_cache
-from mapperatorinator.rl import grpo
-from mapperatorinator.rl.grpo import (
+from mappu.rl.checkpoint import load_or_init_model, restore_optimizer, save_checkpoint, unwrap_base_model
+from mappu.rl.data import load_config, parse_ranked_statuses, resolve_ranked_statuses, resolve_track_splits
+from mappu.conditioning.auxiliary import Fusion
+from mappu.inference.cache_utils import get_cache
+from mappu.rl import grpo
+from mappu.rl.grpo import (
     Hit,
     _clip_param_groups,
     build_optimizer,
@@ -38,9 +38,9 @@ from mapperatorinator.rl.grpo import (
     sft_window,
     update,
 )
-from mapperatorinator.event import ContextType, Event, EventType as E
-from mapperatorinator.model.custom_transformers.configuration_varwhisper import VarWhisperConfig
-from mapperatorinator.model.custom_transformers.modeling_varwhisper import VarWhisperForConditionalGeneration
+from mappu.event import ContextType, Event, EventType as E
+from mappu.model.custom_transformers.configuration_varwhisper import VarWhisperConfig
+from mappu.model.custom_transformers.modeling_varwhisper import VarWhisperForConditionalGeneration
 
 
 class Tokens:
@@ -433,7 +433,7 @@ class Tests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             model.audio_fusion.save(tmp)
-            from mapperatorinator.conditioning.auxiliary import load_fusion
+            from mappu.conditioning.auxiliary import load_fusion
             clean = tiny_base()
             load_fusion(clean, tmp, trainable=False)
             self.assertEqual(clean.audio_fusion.proj_type, "mlp")
@@ -507,7 +507,7 @@ class Tests(unittest.TestCase):
 
         # MapperatorinatorConfig preserves configured label_smoothing instead of hardcoding 0.0.
         from unittest.mock import patch
-        from mapperatorinator.model.configuration_mapperatorinator import MapperatorinatorConfig
+        from mappu.model.configuration_mapperatorinator import MapperatorinatorConfig
         backbone = VarWhisperConfig(d_model=16, encoder_layers=1, decoder_layers=1,
                                     encoder_attention_heads=2, decoder_attention_heads=2,
                                     encoder_ffn_dim=32, decoder_ffn_dim=32)
@@ -520,7 +520,7 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(cfg.label_smoothing, 0.15, places=6)
 
     def test_rhythm_stacking_reward_penalizes_burst_spam_and_general_stacking(self):
-        from mapperatorinator.rl.grpo import Hit, reward_breakdown
+        from mappu.rl.grpo import Hit, reward_breakdown
 
         # Clean 1/2-beat reference (200 ms spacing, well-spaced ~3R positions).
         ref = [Hit(1000 + i * 200, 80 + (i % 4) * 110, 90 + (i // 4) * 90, "circle") for i in range(16)]
@@ -583,7 +583,7 @@ class Tests(unittest.TestCase):
         self.assertLess(bd_tail_s["rhythm"], 0.5)
 
     def test_equal_time_span_truncation_vs_premature_eos(self):
-        from mapperatorinator.rl.grpo import is_truncated
+        from mappu.rl.grpo import is_truncated
 
         ref = [Hit(1000 + i * 200, 80 + (i % 4) * 110, 90 + (i // 4) * 90, "circle") for i in range(12)]
         first_half = ref[:6]
@@ -667,8 +667,8 @@ class Tests(unittest.TestCase):
         self.assertEqual([r.tolist() for r in draws], [r.tolist() for r in fresh])
 
     def test_grpo_noise_floor_and_persistent_anchor(self):
-        from mapperatorinator.rl.grpo import REF_ANCHOR_FILENAME, RefPolicySnapshot
-        from mapperatorinator.beatmap.metrics import hits_to_osu_content, osu_content_stack_metrics
+        from mappu.rl.grpo import REF_ANCHOR_FILENAME, RefPolicySnapshot
+        from mappu.beatmap.metrics import hits_to_osu_content, osu_content_stack_metrics
 
         torch.manual_seed(91)
         args = load_config(Path("."), 1, "cpu")
@@ -731,7 +731,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(osu_content_stack_metrics(stacked_osu)["overlap_1r"], 1.0)
 
     def test_sft_distance_aware_soft_targets(self):
-        from mapperatorinator.rl.grpo import SoftTargetSpec, _per_token_sft_nll
+        from mappu.rl.grpo import SoftTargetSpec, _per_token_sft_nll
 
         # Vocab size 15: TIME_SHIFT in [2, 5), POS (2x2 grid, width=2) in [5, 9), CIRCLE=10.
         spec = SoftTargetSpec(time_range=(2, 5), pos_range=(5, 9), pos_width=2, time_alpha=0.10, pos_alpha=0.20)
@@ -754,7 +754,7 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(nll_near[2].item(), nll_far[2].item(), places=5)
 
     def test_batched_log_probs_matches_sequential_and_base_cache(self):
-        from mapperatorinator.rl.grpo import batched_log_probs, evaluate_against_base
+        from mappu.rl.grpo import batched_log_probs, evaluate_against_base
 
         torch.manual_seed(101)
         args = load_config(Path("."), 1, "cpu")

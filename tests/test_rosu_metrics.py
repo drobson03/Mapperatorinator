@@ -6,8 +6,8 @@ import unittest
 import pandas as pd
 import torch
 
-from mapperatorinator.dataset.lazer import enrich_metadata_parquet
-from mapperatorinator.rl.grpo import (
+from mappu.dataset.lazer import enrich_metadata_parquet
+from mappu.rl.grpo import (
     Hit,
     RefPolicySnapshot,
     build_optimizer,
@@ -15,11 +15,11 @@ from mapperatorinator.rl.grpo import (
     reward_breakdown,
     update,
 )
-from mapperatorinator.beatmap.metrics import SPEED_RATIOS, compute_beatmap_metrics, compute_window_metrics, format_beatmap_metrics, hits_to_osu_content, sr_pp_reward
-from mapperatorinator.beatmap.rosu_blood import rate_beatmap
+from mappu.beatmap.metrics import SPEED_RATIOS, compute_beatmap_metrics, compute_window_metrics, format_beatmap_metrics, hits_to_osu_content, sr_pp_reward
+from mappu.beatmap.rosu_blood import rate_beatmap
 from test_grpo import tiny_base
-from mapperatorinator.rl.checkpoint import load_or_init_model
-from mapperatorinator.rl.data import load_config
+from mappu.rl.checkpoint import load_or_init_model
+from mappu.rl.data import load_config
 
 
 class TestRosuMetricsAndAnchor(unittest.TestCase):

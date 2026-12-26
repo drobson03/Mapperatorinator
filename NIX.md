@@ -1,7 +1,7 @@
-# Mapperatorinator on NixOS
+# Mappu on NixOS
 
-This flake packages this osu!standard, V32-only fork of
-[Mapperatorinator](https://github.com/OliBomby/Mapperatorinator)
+This flake packages Mappu (originally forked from
+[Mapperatorinator](https://github.com/OliBomby/Mapperatorinator))
 for x86_64 Linux with Python 3.11 and PyTorch 2.10 with CUDA 12.8.
 
 ```sh
@@ -11,20 +11,20 @@ nix run . -- rl --help          # LoRA fine-tuning (SFT, GRPO, DPO)
 nix develop                     # Same Python environment plus uv
 ```
 
-Inside `nix develop`, `mapperatorinator <command>` runs the checkout itself
+Inside `nix develop`, `mappu <command>` runs the checkout itself
 (the shell puts it on `PYTHONPATH`), so edits take effect without a rebuild.
-Without Nix, run `python -m mapperatorinator <command>` from the repository root.
+Without Nix, run `python -m mappu <command>` from the repository root.
 
 Run `nix run . -- cuda-check` to identify the GPU and test a CUDA matrix
 multiplication. The host must provide a compatible NVIDIA driver. The flake
-includes the CUDA runtime. Mapperatorinator selects CUDA automatically when
+includes the CUDA runtime. Mappu selects CUDA automatically when
 available and otherwise uses the CPU. Pass `device=cuda` or `device=cpu` to
 `generate` to select a device explicitly.
 
 Use absolute paths for input and output. Configs and bundled data ship inside
-the package; logs and Hydra run directories go to `$MAPPERATORINATOR_STATE_DIR`,
-else `$XDG_STATE_HOME/mapperatorinator` (by default
-`~/.local/state/mapperatorinator`).
+the package; logs and Hydra run directories go to `$MAPPU_STATE_DIR`,
+else `$XDG_STATE_HOME/mappu` (by default
+`~/.local/state/mappu`).
 
 Nix builds the Python environment from `uv.lock`. Model weights are separate.
 The first generation downloads the selected model from Hugging Face.
@@ -70,8 +70,8 @@ The first command refreshes the index and prints counts without loading model
 weights. The second reuses it or builds it if necessary. The reader opens a
 temporary copy of the database read-only. Allow space for one database copy.
 Audio and beatmap files stay in place. Keep the library unchanged during training.
-The metadata cache lives under `$XDG_CACHE_HOME/mapperatorinator/lazer` (usually
-`~/.cache/mapperatorinator/lazer`). A changed database creates a new index.
+The metadata cache lives under `$XDG_CACHE_HOME/mappu/lazer` (usually
+`~/.cache/mappu/lazer`). A changed database creates a new index.
 
 Only osu!standard maps with both files present and positive local star ratings
 are indexed. Difficulties sharing a set and audio file form one track. Speed

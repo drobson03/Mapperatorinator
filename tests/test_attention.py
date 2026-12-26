@@ -3,8 +3,8 @@ import unittest
 
 import torch
 
-from mapperatorinator.model.custom_transformers.configuration_varwhisper import VarWhisperConfig
-from mapperatorinator.model.custom_transformers.modeling_varwhisper import VarWhisperForConditionalGeneration
+from mappu.model.custom_transformers.configuration_varwhisper import VarWhisperConfig
+from mappu.model.custom_transformers.modeling_varwhisper import VarWhisperForConditionalGeneration
 
 
 def tiny(impl, every=1):

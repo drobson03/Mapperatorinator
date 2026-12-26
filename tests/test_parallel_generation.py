@@ -4,9 +4,9 @@ from types import SimpleNamespace
 
 import torch
 
-from mapperatorinator.inference.generation import get_eos_token_id
-from mapperatorinator.inference.processor import Processor
-from mapperatorinator.tokenizer import ContextType
+from mappu.inference.generation import get_eos_token_id
+from mappu.inference.processor import Processor
+from mappu.tokenizer import ContextType
 
 TIMING_SOS, TIMING_EOS, MAP_SOS, MAP_EOS = 3, 4, 5, 6
 STREAM = [10, 11, TIMING_EOS, MAP_SOS, 12, 13, MAP_EOS, 2]

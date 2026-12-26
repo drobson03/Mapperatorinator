@@ -1,0 +1,1104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mappu RLHF — Side-by-Side A/B Beatmap Rater</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a23;
+    --border: #262b38;
+    --text: #e6e9f2;
+    --muted: #8b93a7;
+    --accent-a: #3b82f6;
+    --accent-b: #f43f5e;
+    --accent-ok: #10b981;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  header h1 {
+    font-size: 16px;
+    margin: 0;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+  }
+  .stats {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .stats strong { color: var(--text); }
+  .progress-wrap {
+    width: 160px;
+    height: 8px;
+    background: #232736;
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .progress-bar {
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent-a), var(--accent-ok));
+    width: 0%;
+    transition: width 0.2s ease;
+  }
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 14px 20px 24px;
+    gap: 12px;
+    max-width: 1520px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  .meta-bar {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 14px;
+    font-size: 13px;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .meta-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .meta-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .song-title {
+    font-weight: 600;
+    color: var(--text);
+    max-width: 520px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #222738;
+    color: var(--text);
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .toolbar-row {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .seg-group {
+    display: inline-flex;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 3px;
+    gap: 3px;
+  }
+  button {
+    background: #222738;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, transform 0.05s;
+  }
+  button:hover { background: #2c3348; }
+  button:active { transform: translateY(1px); }
+  .seg-group button {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    padding: 5px 10px;
+    font-size: 12px;
+    border-radius: 6px;
+  }
+  .seg-group button:hover { color: var(--text); background: #222738; }
+  .seg-group button.active {
+    background: #2b3248;
+    color: var(--text);
+    border-color: #3c4663;
+  }
+  .seg-group button.active-a {
+    background: rgba(59, 130, 246, 0.22);
+    border-color: var(--accent-a);
+    color: #93c5fd;
+  }
+  .seg-group button.active-b {
+    background: rgba(244, 63, 94, 0.22);
+    border-color: var(--accent-b);
+    color: #fda4af;
+  }
+  .seg-group button.active-ref {
+    background: rgba(16, 185, 129, 0.2);
+    border-color: var(--accent-ok);
+    color: #6ee7b7;
+  }
+  .stage-wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .stages-grid {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    align-items: start;
+  }
+  .stages-grid.single {
+    grid-template-columns: minmax(0, 820px);
+    justify-content: center;
+  }
+  @media (max-width: 900px) {
+    .stages-grid { grid-template-columns: 1fr; }
+  }
+  .canvas-frame {
+    position: relative;
+    background: #090b10;
+    border: 2px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    cursor: pointer;
+  }
+  .canvas-frame.cand-a { border-color: rgba(59, 130, 246, 0.72); }
+  .canvas-frame.cand-b { border-color: rgba(244, 63, 94, 0.72); }
+  .canvas-frame.cand-ref { border-color: rgba(16, 185, 129, 0.72); }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .stage-label {
+    position: absolute;
+    top: 10px;
+    left: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 700;
+    background: rgba(15, 17, 23, 0.84);
+    border: 1px solid var(--border);
+    pointer-events: none;
+  }
+  .cand-a .stage-label { color: #93c5fd; border-color: rgba(59, 130, 246, 0.55); }
+  .cand-b .stage-label { color: #fda4af; border-color: rgba(244, 63, 94, 0.55); }
+  .cand-ref .stage-label { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.55); }
+  .stage-counts {
+    position: absolute;
+    top: 10px;
+    right: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    background: rgba(15, 17, 23, 0.84);
+    border: 1px solid var(--border);
+    pointer-events: none;
+  }
+  .tick-indicator {
+    position: absolute;
+    bottom: 10px;
+    right: 12px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #fde047;
+    background: rgba(15, 17, 23, 0.84);
+    border: 1px solid rgba(250, 204, 21, 0.4);
+    pointer-events: none;
+  }
+  .timeline-wrap {
+    width: 100%;
+    max-width: 1020px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  input[type="range"] {
+    flex: 1;
+    accent-color: var(--accent-a);
+  }
+  .controls {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+  }
+  .vote-row {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    justify-content: center;
+    width: 100%;
+    max-width: 1020px;
+    margin-top: 2px;
+  }
+  .vote-btn {
+    flex: 1;
+    min-width: 150px;
+    padding: 12px 18px;
+    font-size: 14px;
+  }
+  .vote-a {
+    background: rgba(59, 130, 246, 0.16);
+    border-color: var(--accent-a);
+    color: #bfdbfe;
+  }
+  .vote-a:hover { background: rgba(59, 130, 246, 0.3); }
+  .vote-b {
+    background: rgba(244, 63, 94, 0.16);
+    border-color: var(--accent-b);
+    color: #fecdd3;
+  }
+  .vote-b:hover { background: rgba(244, 63, 94, 0.3); }
+  .vote-tie {
+    flex: 0.55;
+    min-width: 110px;
+  }
+  .shortcuts {
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+    line-height: 1.65;
+  }
+  kbd {
+    background: #232736;
+    border: 1px solid #353c52;
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 11px;
+    color: var(--text);
+  }
+  .done-box {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 36px 28px;
+    text-align: center;
+    max-width: 560px;
+    margin-top: 40px;
+  }
+  .done-box h2 { margin-top: 0; color: var(--accent-ok); }
+  .hidden { display: none !important; }
+  label.toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mappu RLHF — Side-by-Side A/B Rater</h1>
+  <div class="stats">
+    <span>Rated: <strong id="stat-rated">0</strong> / <strong id="stat-total">0</strong></span>
+    <span>DPO pairs: <strong id="stat-dpo">0</strong></span>
+    <div class="progress-wrap"><div class="progress-bar" id="progress-bar"></div></div>
+  </div>
+</header>
+
+<main>
+  <div id="done-box" class="done-box hidden">
+    <h2>All pairs rated!</h2>
+    <p id="done-summary"></p>
+    <p style="color: var(--muted); font-size: 13px;">You can close this tab and run <code>mappu rl dpo</code> to fine-tune with DPO.</p>
+    <button onclick="undoLast()">Undo last rating</button>
+  </div>
+
+  <div id="rater-root" class="stage-wrap">
+    <div class="meta-bar">
+      <div class="meta-left">
+        <span class="badge" id="pair-id">Pair #—</span>
+        <span class="badge" id="pair-diff">—★</span>
+        <span class="song-title" id="pair-title">Loading…</span>
+        <span id="pair-info" style="color: var(--muted);"></span>
+      </div>
+      <div class="meta-right">
+        <label class="toggle"><input type="checkbox" id="chk-loop" checked> Loop</label>
+        <label class="toggle" title="Visual offset. Raise it if circles look early compared to the music (e.g. Bluetooth headphones); lower it if they look late. Hit ticks are always locked to the music.">Offset <input type="number" id="inp-offset" value="0" step="5" style="width: 4.5em;"> ms</label>
+        <button id="btn-speed" onclick="toggleSpeed()">1.00×</button>
+      </div>
+    </div>
+
+    <div class="toolbar-row">
+      <div class="seg-group" aria-label="View mode">
+        <button id="view-sbs" class="active" onclick="setView('sbs')">Side-by-Side (<kbd>V</kbd>)</button>
+        <button id="view-a" onclick="setView('A')">Focus A</button>
+        <button id="view-b" onclick="setView('B')">Focus B</button>
+        <button id="view-ref" onclick="setView('REF')">Human Ref</button>
+      </div>
+
+      <div class="seg-group" aria-label="Hitsound ticks">
+        <button id="tick-off" class="active" onclick="setTicks('off')">Ticks: Off</button>
+        <button id="tick-a" onclick="setTicks('A')">Ticks: A</button>
+        <button id="tick-b" onclick="setTicks('B')">Ticks: B</button>
+        <button id="tick-ref" class="hidden" onclick="setTicks('REF')">Ticks: Ref</button>
+      </div>
+    </div>
+
+    <div id="stages-grid" class="stages-grid">
+      <div id="frame-left" class="canvas-frame cand-a" onclick="togglePlay()">
+        <canvas id="stage-left" width="640" height="480"></canvas>
+        <div class="stage-label" id="label-left">Candidate A</div>
+        <div class="stage-counts" id="counts-left">0 objects</div>
+        <div class="tick-indicator hidden" id="tick-badge-left">♪ Ticks</div>
+      </div>
+
+      <div id="frame-right" class="canvas-frame cand-b" onclick="togglePlay()">
+        <canvas id="stage-right" width="640" height="480"></canvas>
+        <div class="stage-label" id="label-right">Candidate B</div>
+        <div class="stage-counts" id="counts-right">0 objects</div>
+        <div class="tick-indicator hidden" id="tick-badge-right">♪ Ticks</div>
+      </div>
+    </div>
+
+    <div class="timeline-wrap">
+      <span id="time-cur">0.00s</span>
+      <input type="range" id="scrubber" min="0" max="1000" value="0" step="1">
+      <span id="time-end">0.00s</span>
+    </div>
+
+    <div class="controls">
+      <button id="btn-play" onclick="togglePlay()">Play (<kbd>Space</kbd>)</button>
+      <button onclick="replayCurrent()">Replay (<kbd>R</kbd>)</button>
+      <button onclick="cycleTicks()">Cycle Ticks (<kbd>H</kbd>)</button>
+      <button onclick="undoLast()">Undo (<kbd>Z</kbd>)</button>
+    </div>
+
+    <div class="vote-row">
+      <button class="vote-btn vote-a" onclick="submitVote('A')">Prefer A (<kbd>1</kbd> / <kbd>A</kbd>)</button>
+      <button class="vote-btn vote-tie" onclick="submitVote('tie')">Tie (<kbd>T</kbd>)</button>
+      <button class="vote-btn vote-tie" onclick="submitVote('skip')">Skip (<kbd>S</kbd>)</button>
+      <button class="vote-btn vote-b" onclick="submitVote('B')">Prefer B (<kbd>2</kbd> / <kbd>B</kbd>)</button>
+    </div>
+
+    <div class="shortcuts">
+      Both candidates play simultaneously in sync with full-quality audio. Click either playfield or press <kbd>Space</kbd> to Play/Pause.<br>
+      <kbd>1</kbd>/<kbd>A</kbd> Prefer A · <kbd>2</kbd>/<kbd>B</kbd> Prefer B · <kbd>T</kbd> Tie · <kbd>S</kbd> Skip · <kbd>R</kbd> Replay · <kbd>H</kbd> Cycle Ticks (Off/A/B) · <kbd>V</kbd> Side-by-Side · <kbd>Tab</kbd> Focus A↔B · <kbd>Z</kbd> Undo
+    </div>
+  </div>
+</main>
+
+<audio id="audio" preload="auto"></audio>
+
+<script>
+const COMBO_COLORS = [
+  "#38bdf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#fb7185"
+];
+
+let state = {
+  pair: null,
+  view: "sbs",     // "sbs" | "A" | "B" | "REF"
+  ticks: "off",    // "off" | "A" | "B" | "REF"
+  speed: 1.0,
+  audioCtx: null,
+  styledCache: {},
+  visualOffsetMs: 0,
+};
+
+// Sample-accurate Web Audio playback. Visuals follow the *audible* output position
+// (context clock minus output latency) and hit ticks are scheduled on the same clock
+// as the music, so neither drifts with coarse <audio>.currentTime updates.
+const player = {
+  buffer: null,
+  source: null,
+  paused: true,
+  offset: 0,          // clip seconds where playback (re)starts
+  startCtx: 0,        // AudioContext time at which `offset` is played
+  rate: 1.0,
+  loadToken: 0,
+  onended: null,
+  tickHorizon: 0,     // clip seconds up to which ticks are scheduled
+  liveTicks: [],
+
+  ctx() { ensureAudioCtx(); return state.audioCtx; },
+
+  async load(url) {
+    const token = ++this.loadToken;
+    this.stop();
+    this.buffer = null;
+    this.offset = 0;
+    const resp = await fetch(url, { cache: "no-store" });
+    const data = await resp.arrayBuffer();
+    const buf = await this.ctx().decodeAudioData(data);
+    if (token === this.loadToken) this.buffer = buf;
+  },
+
+  get duration() { return this.buffer ? this.buffer.duration : 0; },
+
+  scheduledTime() {
+    if (this.paused || !state.audioCtx) return this.offset;
+    return this.offset + Math.max(0, state.audioCtx.currentTime - this.startCtx) * this.rate;
+  },
+
+  audibleTime() {
+    if (this.paused || !state.audioCtx) return this.offset;
+    const ctx = state.audioCtx;
+    let ctxNow = ctx.currentTime - (ctx.outputLatency || 0) - (ctx.baseLatency || 0);
+    if (typeof ctx.getOutputTimestamp === "function") {
+      const ts = ctx.getOutputTimestamp();
+      if (ts && ts.performanceTime > 0 && ts.contextTime > 0) {
+        ctxNow = ts.contextTime + (performance.now() - ts.performanceTime) / 1000.0;
+      }
+    }
+    const t = this.offset + (ctxNow - this.startCtx) * this.rate - state.visualOffsetMs / 1000.0;
+    return Math.max(0, Math.min(this.duration, t));
+  },
+
+  play() {
+    if (!this.buffer || !this.paused) return;
+    const ctx = this.ctx();
+    if (this.offset >= this.duration - 0.01) this.offset = 0;
+    const src = ctx.createBufferSource();
+    src.buffer = this.buffer;
+    src.playbackRate.value = this.rate;
+    src.connect(ctx.destination);
+    this.startCtx = ctx.currentTime + 0.05;
+    src.onended = () => {
+      if (this.source !== src) return;
+      this.source = null;
+      this.paused = true;
+      this.offset = this.duration;
+      this.clearTicks();
+      if (this.onended) this.onended();
+    };
+    src.start(this.startCtx, this.offset);
+    this.source = src;
+    this.paused = false;
+    this.tickHorizon = this.offset;
+  },
+
+  pause() {
+    if (this.paused) return;
+    this.offset = Math.min(this.duration, this.scheduledTime());
+    this.stop();
+  },
+
+  stop() {
+    const src = this.source;
+    this.source = null;
+    this.paused = true;
+    if (src) {
+      src.onended = null;
+      try { src.stop(); } catch (e) {}
+    }
+    this.clearTicks();
+  },
+
+  seek(sec) {
+    const wasPlaying = !this.paused;
+    this.pause();
+    this.offset = Math.max(0, Math.min(this.duration, sec));
+    if (wasPlaying) this.play();
+  },
+
+  setRate(rate) {
+    const wasPlaying = !this.paused;
+    this.pause();
+    this.rate = rate;
+    if (wasPlaying) this.play();
+  },
+
+  scheduleTicks() {
+    if (this.paused || !state.pair || state.ticks === "off" || !state.audioCtx) return;
+    const objs = state.styledCache[state.ticks] || [];
+    const ctx = state.audioCtx;
+    const horizon = this.scheduledTime() + 0.25 * this.rate;
+    const startMs = state.pair.audio_start_ms;
+    for (const o of objs) {
+      const sec = (o.ms - startMs) / 1000.0;
+      if (sec < this.tickHorizon || sec >= horizon) continue;
+      const when = this.startCtx + (sec - this.offset) / this.rate;
+      if (when < ctx.currentTime) continue;
+      this.liveTicks.push(playTick(o.kind === "slider", when));
+    }
+    this.tickHorizon = Math.max(this.tickHorizon, horizon);
+    this.liveTicks = this.liveTicks.filter(t => t.end > ctx.currentTime);
+  },
+
+  resetTicks() {
+    this.clearTicks();
+    this.tickHorizon = this.scheduledTime();
+  },
+
+  clearTicks() {
+    for (const t of this.liveTicks) {
+      try { t.osc.stop(); } catch (e) {}
+    }
+    this.liveTicks = [];
+  },
+};
+
+try {
+  const saved = Number(window.localStorage.getItem("rlhf-visual-offset-ms"));
+  if (Number.isFinite(saved)) state.visualOffsetMs = saved;
+} catch (e) {}
+const canvasLeft = document.getElementById("stage-left");
+const ctxLeft = canvasLeft.getContext("2d");
+const canvasRight = document.getElementById("stage-right");
+const ctxRight = canvasRight.getContext("2d");
+const scrubber = document.getElementById("scrubber");
+
+function ensureAudioCtx() {
+  if (!state.audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) state.audioCtx = new AC();
+  }
+  if (state.audioCtx && state.audioCtx.state === "suspended") {
+    state.audioCtx.resume();
+  }
+}
+
+function playTick(isSlider, when) {
+  const now = when;
+  const osc = state.audioCtx.createOscillator();
+  const gain = state.audioCtx.createGain();
+  osc.type = isSlider ? "triangle" : "sine";
+  osc.frequency.setValueAtTime(isSlider ? 520 : 880, now);
+  osc.frequency.exponentialRampToValueAtTime(160, now + 0.045);
+  gain.gain.setValueAtTime(0.14, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+  osc.connect(gain);
+  gain.connect(state.audioCtx.destination);
+  osc.start(now);
+  osc.stop(now + 0.055);
+  return { osc, end: now + 0.06 };
+}
+
+function styleObjects(objs) {
+  let comboIdx = 0;
+  let comboNum = 0;
+  return (objs || []).map((o, i) => {
+    if (i === 0 || o.new_combo) {
+      comboIdx = (comboIdx + (i === 0 ? 0 : 1)) % COMBO_COLORS.length;
+      comboNum = 1;
+    } else {
+      comboNum += 1;
+    }
+    return { ...o, color: COMBO_COLORS[comboIdx], num: comboNum };
+  });
+}
+
+function countsText(objs) {
+  const circles = (objs || []).filter(o => o.kind === "circle").length;
+  const sliders = (objs || []).filter(o => o.kind === "slider").length;
+  return `${circles} circles · ${sliders} sliders`;
+}
+
+function currentSongMs() {
+  if (!state.pair) return 0;
+  return state.pair.audio_start_ms + player.audibleTime() * 1000.0;
+}
+
+function updateStats(stats) {
+  document.getElementById("stat-rated").textContent = stats.rated;
+  document.getElementById("stat-total").textContent = stats.total;
+  document.getElementById("stat-dpo").textContent = stats.dpo_pairs;
+  const pct = stats.total > 0 ? (100 * stats.rated / stats.total) : 0;
+  document.getElementById("progress-bar").style.width = `${pct.toFixed(1)}%`;
+}
+
+function updateViewChrome() {
+  const grid = document.getElementById("stages-grid");
+  const frameLeft = document.getElementById("frame-left");
+  const frameRight = document.getElementById("frame-right");
+
+  for (const id of ["view-sbs", "view-a", "view-b", "view-ref"]) {
+    const el = document.getElementById(id);
+    el.classList.remove("active", "active-a", "active-b", "active-ref");
+  }
+
+  frameLeft.classList.remove("cand-a", "cand-b", "cand-ref");
+  if (state.view === "sbs") {
+    grid.classList.remove("single");
+    frameRight.classList.remove("hidden");
+    frameLeft.classList.add("cand-a");
+    document.getElementById("view-sbs").classList.add("active");
+    document.getElementById("label-left").textContent = "Candidate A";
+    document.getElementById("label-right").textContent = "Candidate B";
+    if (state.pair) {
+      document.getElementById("counts-left").textContent = countsText(state.pair.objects_a);
+      document.getElementById("counts-right").textContent = countsText(state.pair.objects_b);
+    }
+  } else {
+    grid.classList.add("single");
+    frameRight.classList.add("hidden");
+    if (state.view === "A") {
+      frameLeft.classList.add("cand-a");
+      document.getElementById("view-a").classList.add("active-a");
+      document.getElementById("label-left").textContent = "Candidate A";
+      if (state.pair) document.getElementById("counts-left").textContent = countsText(state.pair.objects_a);
+    } else if (state.view === "B") {
+      frameLeft.classList.add("cand-b");
+      document.getElementById("view-b").classList.add("active-b");
+      document.getElementById("label-left").textContent = "Candidate B";
+      if (state.pair) document.getElementById("counts-left").textContent = countsText(state.pair.objects_b);
+    } else {
+      frameLeft.classList.add("cand-ref");
+      document.getElementById("view-ref").classList.add("active-ref");
+      document.getElementById("label-left").textContent = "Human Reference";
+      if (state.pair) document.getElementById("counts-left").textContent = countsText(state.pair.objects_ref);
+    }
+  }
+
+  for (const id of ["tick-off", "tick-a", "tick-b", "tick-ref"]) {
+    const el = document.getElementById(id);
+    el.classList.remove("active", "active-a", "active-b", "active-ref");
+  }
+  if (state.ticks === "off") document.getElementById("tick-off").classList.add("active");
+  else if (state.ticks === "A") document.getElementById("tick-a").classList.add("active-a");
+  else if (state.ticks === "B") document.getElementById("tick-b").classList.add("active-b");
+  else if (state.ticks === "REF") document.getElementById("tick-ref").classList.add("active-ref");
+
+  const leftKey = state.view === "sbs" ? "A" : state.view;
+  document.getElementById("tick-badge-left").classList.toggle("hidden", state.ticks !== leftKey);
+  document.getElementById("tick-badge-right").classList.toggle("hidden", !(state.view === "sbs" && state.ticks === "B"));
+}
+
+function setView(mode) {
+  state.view = mode;
+  if (mode === "REF") {
+    document.getElementById("tick-ref").classList.remove("hidden");
+  }
+  updateViewChrome();
+}
+
+function setTicks(mode) {
+  state.ticks = mode;
+  player.resetTicks();
+  updateViewChrome();
+}
+
+function cycleTicks() {
+  const order = state.view === "REF" ? ["off", "REF"] : ["off", "A", "B"];
+  const idx = order.indexOf(state.ticks);
+  setTicks(order[(idx + 1) % order.length]);
+}
+
+async function loadNext() {
+  player.stop();
+  const resp = await fetch("/api/next");
+  const data = await resp.json();
+  updateStats(data.stats);
+  if (!data.pair) {
+    document.getElementById("rater-root").classList.add("hidden");
+    document.getElementById("done-box").classList.remove("hidden");
+    document.getElementById("done-summary").textContent =
+      `Rated ${data.stats.rated} / ${data.stats.total} pairs (${data.stats.dpo_pairs} usable A/B preference pairs for DPO).`;
+    state.pair = null;
+    return;
+  }
+  document.getElementById("done-box").classList.add("hidden");
+  document.getElementById("rater-root").classList.remove("hidden");
+  state.pair = data.pair;
+  state.styledCache = {
+    A: styleObjects(data.pair.objects_a),
+    B: styleObjects(data.pair.objects_b),
+    REF: styleObjects(data.pair.objects_ref),
+  };
+
+  document.getElementById("pair-id").textContent = `Pair ${data.pair.id}`;
+  document.getElementById("pair-diff").textContent = `${Number(data.pair.difficulty || 0).toFixed(2)}★`;
+  document.getElementById("pair-title").textContent = data.pair.song_title || `Clip ${data.pair.id}`;
+  const durSec = (data.pair.audio_duration_ms / 1000).toFixed(1);
+  document.getElementById("pair-info").textContent = `(${durSec}s)`;
+
+  const hasRef = Boolean(data.pair.objects_ref && data.pair.objects_ref.length);
+  document.getElementById("view-ref").classList.toggle("hidden", !hasRef);
+  if (!hasRef && state.view === "REF") state.view = "sbs";
+
+  player.rate = state.speed;
+  await player.load(`/audio/${encodeURIComponent(data.pair.id)}.wav?t=${Date.now()}`);
+  scrubber.max = Math.max(100, Math.round(data.pair.audio_duration_ms));
+  scrubber.value = 0;
+  document.getElementById("time-end").textContent = `${(data.pair.audio_duration_ms / 1000).toFixed(2)}s`;
+
+  updateViewChrome();
+}
+
+function togglePlay() {
+  if (!state.pair) return;
+  ensureAudioCtx();
+  if (player.paused) {
+    player.play();
+  } else {
+    player.pause();
+  }
+}
+
+function replayCurrent() {
+  if (!state.pair) return;
+  ensureAudioCtx();
+  player.stop();
+  player.offset = 0;
+  player.play();
+}
+
+function toggleSpeed() {
+  state.speed = state.speed === 1.0 ? 0.75 : 1.0;
+  player.setRate(state.speed);
+  document.getElementById("btn-speed").textContent = `${state.speed.toFixed(2)}×`;
+}
+
+async function submitVote(choice) {
+  if (!state.pair) return;
+  player.stop();
+  await fetch("/api/rate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: state.pair.id, choice }),
+  });
+  await loadNext();
+}
+
+async function undoLast() {
+  player.stop();
+  await fetch("/api/undo", { method: "POST" });
+  await loadNext();
+}
+
+player.onended = () => {
+  if (document.getElementById("chk-loop").checked && state.pair) {
+    replayCurrent();
+  }
+};
+
+scrubber.addEventListener("input", () => {
+  if (!state.pair) return;
+  player.seek(Number(scrubber.value) / 1000.0);
+});
+
+const offsetInput = document.getElementById("inp-offset");
+offsetInput.value = String(state.visualOffsetMs);
+offsetInput.addEventListener("input", () => {
+  const v = Number(offsetInput.value);
+  state.visualOffsetMs = Number.isFinite(v) ? v : 0;
+  try { window.localStorage.setItem("rlhf-visual-offset-ms", String(state.visualOffsetMs)); } catch (e) {}
+});
+
+setInterval(() => player.scheduleTicks(), 25);
+
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  const k = e.key.toLowerCase();
+  if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+  else if (e.key === "Tab") {
+    e.preventDefault();
+    setView(state.view === "A" ? "B" : "A");
+  }
+  else if (k === "v") { e.preventDefault(); setView("sbs"); }
+  else if (k === "r") { e.preventDefault(); replayCurrent(); }
+  else if (k === "1" || k === "a") { e.preventDefault(); submitVote("A"); }
+  else if (k === "2" || k === "b") { e.preventDefault(); submitVote("B"); }
+  else if (k === "t" || k === "3") { e.preventDefault(); submitVote("tie"); }
+  else if (k === "s") { e.preventDefault(); submitVote("skip"); }
+  else if (k === "z" || e.key === "Backspace") { e.preventDefault(); undoLast(); }
+  else if (k === "h") { e.preventDefault(); cycleTicks(); }
+});
+
+const PAD_X = 64, PAD_Y = 48;
+function toCanvasX(x) { return PAD_X + x; }
+function toCanvasY(y) { return PAD_Y + y; }
+
+function sliderBallPos(obj, t) {
+  const curve = obj.curve;
+  if (!curve || curve.length < 2) return [obj.x, obj.y];
+  const dur = Math.max(1, obj.end_ms - obj.ms);
+  const slides = Math.max(1, obj.slides || 1);
+  const raw = Math.min(1, Math.max(0, (t - obj.ms) / dur)) * slides;
+  const spanIdx = Math.min(slides - 1, Math.floor(raw));
+  let p = raw - spanIdx;
+  if (spanIdx % 2 === 1) p = 1 - p;
+  const f = p * (curve.length - 1);
+  const i = Math.min(curve.length - 2, Math.floor(f));
+  const frac = f - i;
+  return [
+    curve[i][0] + (curve[i + 1][0] - curve[i][0]) * frac,
+    curve[i][1] + (curve[i + 1][1] - curve[i][1]) * frac,
+  ];
+}
+
+function cursorPosition(objs, t) {
+  if (!objs.length) return [256, 192];
+  for (let i = 0; i < objs.length; i++) {
+    const o = objs[i];
+    if (o.kind === "slider" && t >= o.ms && t <= o.end_ms) {
+      return sliderBallPos(o, t);
+    }
+    if (t <= o.ms) {
+      if (i === 0) return [o.x, o.y];
+      const prev = objs[i - 1];
+      const pEnd = prev.kind === "slider" ? sliderBallPos(prev, prev.end_ms) : [prev.x, prev.y];
+      const span = Math.max(1, o.ms - prev.end_ms);
+      const u = Math.min(1, Math.max(0, (t - prev.end_ms) / span));
+      return [pEnd[0] + (o.x - pEnd[0]) * u, pEnd[1] + (o.y - pEnd[1]) * u];
+    }
+  }
+  const last = objs[objs.length - 1];
+  return last.kind === "slider" ? sliderBallPos(last, last.end_ms) : [last.x, last.y];
+}
+
+function renderPlayfield(ctx, canvas, styled, t, diff) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  ctx.fillStyle = "#0b0e15";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = "#1b2030";
+  ctx.lineWidth = 1;
+  for (let gx = 0; gx <= 512; gx += 64) {
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(gx), toCanvasY(0));
+    ctx.lineTo(toCanvasX(gx), toCanvasY(384));
+    ctx.stroke();
+  }
+  for (let gy = 0; gy <= 384; gy += 64) {
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(0), toCanvasY(gy));
+    ctx.lineTo(toCanvasX(512), toCanvasY(gy));
+    ctx.stroke();
+  }
+  ctx.strokeStyle = "#2d3548";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(PAD_X, PAD_Y, 512, 384);
+
+  if (!styled || !styled.length) return;
+
+  const preempt = Math.max(480, Math.min(900, 960 - diff * 55));
+  const fadeIn = preempt * 0.6;
+  const radius = Math.max(24, Math.min(36, 36 - diff * 1.1));
+
+  // Follow points
+  for (let i = 0; i < styled.length - 1; i++) {
+    const a = styled[i], b = styled[i + 1];
+    if (b.new_combo) continue;
+    const dt = b.ms - t;
+    if (dt < -100 || dt > preempt) continue;
+    const pA = a.kind === "slider" ? sliderBallPos(a, a.end_ms) : [a.x, a.y];
+    const alpha = Math.max(0, Math.min(0.45, (1 - Math.abs(dt) / preempt) * 0.5));
+    ctx.save();
+    ctx.strokeStyle = `rgba(226, 232, 240, ${alpha.toFixed(3)})`;
+    ctx.setLineDash([4, 8]);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(toCanvasX(pA[0]), toCanvasY(pA[1]));
+    ctx.lineTo(toCanvasX(b.x), toCanvasY(b.y));
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Hit objects back-to-front
+  for (let i = styled.length - 1; i >= 0; i--) {
+    const o = styled[i];
+    const timeUntil = o.ms - t;
+    const timeAfterEnd = t - o.end_ms;
+    if (timeUntil > preempt || timeAfterEnd > 220) continue;
+
+    let alpha = 1.0;
+    if (timeUntil > preempt - fadeIn) {
+      alpha = Math.max(0, (preempt - timeUntil) / fadeIn);
+    } else if (timeAfterEnd > 0) {
+      alpha = Math.max(0, 1 - timeAfterEnd / 220);
+    }
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    if (o.kind === "spinner") {
+      const progress = Math.max(0, Math.min(1, (t - o.ms) / Math.max(1, o.end_ms - o.ms)));
+      const r = 140 * (1 - 0.7 * progress);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(toCanvasX(256), toCanvasY(192), r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      continue;
+    }
+
+    if (o.kind === "slider" && o.curve && o.curve.length >= 2) {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(toCanvasX(o.curve[0][0]), toCanvasY(o.curve[0][1]));
+      for (let k = 1; k < o.curve.length; k++) {
+        ctx.lineTo(toCanvasX(o.curve[k][0]), toCanvasY(o.curve[k][1]));
+      }
+      ctx.strokeStyle = "rgba(255,255,255,0.85)";
+      ctx.lineWidth = radius * 2;
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(18,22,34,0.82)";
+      ctx.lineWidth = radius * 1.75;
+      ctx.stroke();
+
+      ctx.strokeStyle = o.color;
+      ctx.globalAlpha = alpha * 0.25;
+      ctx.lineWidth = radius * 1.75;
+      ctx.stroke();
+      ctx.globalAlpha = alpha;
+
+      if ((o.slides || 1) > 1) {
+        const tail = o.curve[o.curve.length - 1];
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 14px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`↺${o.slides}`, toCanvasX(tail[0]), toCanvasY(tail[1]));
+      }
+    }
+
+    const cx = toCanvasX(o.x), cy = toCanvasY(o.y);
+    const popScale = (t >= o.ms && o.kind === "circle") ? (1 + 0.25 * Math.min(1, (t - o.ms) / 180)) : 1.0;
+    const drawHead = (o.kind === "circle") || (t <= o.ms + 100);
+    if (drawHead) {
+      const hr = radius * popScale;
+      ctx.beginPath();
+      ctx.arc(cx, cy, hr, 0, Math.PI * 2);
+      ctx.fillStyle = o.color;
+      ctx.fill();
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = "#ffffff";
+      ctx.stroke();
+
+      ctx.fillStyle = "#0b0e15";
+      ctx.font = `bold ${Math.round(radius * 0.72)}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(o.num), cx, cy + 1);
+    }
+
+    if (timeUntil > 0) {
+      const arRadius = radius * (1 + 2.4 * (timeUntil / preempt));
+      ctx.beginPath();
+      ctx.arc(cx, cy, arRadius, 0, Math.PI * 2);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = o.color;
+      ctx.stroke();
+    }
+
+    if (o.kind === "slider" && t >= o.ms && t <= o.end_ms) {
+      const [bx, by] = sliderBallPos(o, t);
+      ctx.beginPath();
+      ctx.arc(toCanvasX(bx), toCanvasY(by), radius * 1.45, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(255,255,255,0.5)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(toCanvasX(bx), toCanvasY(by), radius * 0.88, 0, Math.PI * 2);
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+      ctx.strokeStyle = o.color;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Cursor trail + auto-cursor
+  for (let k = 8; k >= 1; k--) {
+    const [tx, ty] = cursorPosition(styled, t - k * 16);
+    ctx.beginPath();
+    ctx.arc(toCanvasX(tx), toCanvasY(ty), 9 - k * 0.7, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(250, 204, 21, ${(0.35 * (1 - k / 9)).toFixed(3)})`;
+    ctx.fill();
+  }
+  const [mx, my] = cursorPosition(styled, t);
+  ctx.beginPath();
+  ctx.arc(toCanvasX(mx), toCanvasY(my), 11, 0, Math.PI * 2);
+  ctx.fillStyle = "#fde047";
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  if (!state.pair) {
+    renderPlayfield(ctxLeft, canvasLeft, [], 0, 5.0);
+    renderPlayfield(ctxRight, canvasRight, [], 0, 5.0);
+    return;
+  }
+
+  const t = currentSongMs();
+  player.scheduleTicks();
+  const relMs = player.audibleTime() * 1000.0;
+  if (!player.paused) {
+    scrubber.value = Math.round(relMs);
+  }
+  document.getElementById("time-cur").textContent = `${(relMs / 1000).toFixed(2)}s`;
+  document.getElementById("btn-play").innerHTML = player.paused
+    ? 'Play (<kbd>Space</kbd>)' : 'Pause (<kbd>Space</kbd>)';
+
+  const diff = Number(state.pair.difficulty || 5.0);
+  if (state.view === "sbs") {
+    renderPlayfield(ctxLeft, canvasLeft, state.styledCache.A, t, diff);
+    renderPlayfield(ctxRight, canvasRight, state.styledCache.B, t, diff);
+  } else {
+    renderPlayfield(ctxLeft, canvasLeft, state.styledCache[state.view], t, diff);
+  }
+}
+
+loadNext();
+draw();
+</script>
+</body>
+</html>
