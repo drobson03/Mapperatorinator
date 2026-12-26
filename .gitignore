@@ -13,3 +13,6 @@ test_inference_mai_mod.py
 .vscode
 /rosu-pp/rosu-pp-blood/.blood/
 /rosu-pp/rosu-pp-blood/*.so
+web/node_modules/
+web/dist/
+web/.alchemy/
