@@ -357,7 +357,7 @@ def main() -> None:
     p.add_argument("--gen3-shard-dir", default=str(DEFAULT_GEN3_SHARD_DIR))
     p.add_argument("--num-shards", type=int, default=30)
     p.add_argument("--shards-per-chunk", type=int, default=10)
-    p.add_argument("--feature-dir", default="/home/drobson03/projects/Mapperatorinator/features")
+    p.add_argument("--feature-dir", default=str(Path.home() / ".cache" / "mappu" / "features"))
     p.add_argument("--lazer-cache", default=str(DEFAULT_GEN3_LAZER_CACHE))
     p.add_argument("--min-sr", type=float, default=2.0)
     p.add_argument("--use-stems", action="store_true")

@@ -358,6 +358,104 @@ class TestGen3(unittest.TestCase):
         c2_start = objs[3].time.total_seconds() * 1000.0
         self.assertLess(s2_end, c2_start - 1.0, f"Slider overlapped next object: {s2_end} >= {c2_start}")
 
+    def test_safetensors_roundtrip_and_hf_hub_loader(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from mappu.gen3.pipeline import (
+            CONFIG_FILENAME,
+            SAFETENSORS_FILENAME,
+            load_gen3_checkpoint,
+            save_gen3_safetensors,
+        )
+
+        torch.manual_seed(7)
+        cfg = Gen3Config(
+            d_model=32,
+            n_heads=4,
+            enc_fine_layers=1,
+            enc_coarse_layers=1,
+            enc_window=16,
+            enc_conv_kernel=5,
+            dec_layers=1,
+            dec_mlp_ratio=2.0,
+            d_inner=32,
+            inner_layers=1,
+            inner_heads=4,
+            dropout=0.0,
+            stems_dim=16,
+            topline_dim=16,
+        )
+        model = Gen3Model(cfg).eval()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "mappu-gen3"
+            w_path, c_path = save_gen3_safetensors(out_dir, model)
+            self.assertTrue(w_path.is_file())
+            self.assertTrue(c_path.is_file())
+
+            # 1. Load from local directory
+            loaded_dir = load_gen3_checkpoint(out_dir, device="cpu")
+            # 2. Load from direct .safetensors file (also works without config.json via embedded metadata)
+            c_path.unlink()
+            loaded_file = load_gen3_checkpoint(w_path, device="cpu")
+            # 3. Load via mocked HF Hub repo ID
+            save_gen3_safetensors(out_dir, model)
+            def _fake_download(repo_id, filename, revision=None):
+                self.assertEqual(repo_id, "drobson03/mappu-gen3")
+                return str(out_dir / filename)
+
+            with patch("huggingface_hub.hf_hub_download", side_effect=_fake_download):
+                loaded_hf = load_gen3_checkpoint("drobson03/mappu-gen3", device="cpu")
+
+            for other in (loaded_dir, loaded_file, loaded_hf):
+                for k, v in model.state_dict().items():
+                    self.assertTrue(torch.equal(v, other.state_dict()[k]), f"Mismatch on {k}")
+
+    def test_optional_aux_features_fallback_when_muscriptor_gated(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from mappu.gen3.pipeline import _resolve_optional_aux_features
+
+        with tempfile.TemporaryDirectory() as tmp:
+            audio_p = Path(tmp) / "song.wav"
+            audio_p.write_bytes(b"RIFF0000WAVEfmt ")
+            feat_dir = Path(tmp) / "features"
+
+            with patch("librosa.get_duration", return_value=12.5):
+                # Default aux_mode='none' skips all external encoders cleanly
+                digest, dur_ms, use_stems, use_topline = _resolve_optional_aux_features(
+                    audio_p,
+                    feat_dir,
+                    model_has_stems=True,
+                    model_has_topline=True,
+                    aux_mode="none",
+                    device=torch.device("cpu"),
+                )
+                self.assertTrue(len(digest) > 0)
+                self.assertAlmostEqual(dur_ms, 12500.0)
+                self.assertFalse(use_stems)
+                self.assertFalse(use_topline)
+
+                # aux_mode='full' gracefully degrades to stems-only when MuScriptor is gated/missing
+                def _fake_extract(audio, fdir, *, need_topline, device):
+                    if need_topline:
+                        raise OSError("401 Client Error: Gated repo MuScriptor/muscriptor-small")
+                    return digest, 12500.0
+
+                with patch("mappu.gen3.pipeline._ensure_cached_song_features", side_effect=_fake_extract):
+                    _, dur2, use_s2, use_t2 = _resolve_optional_aux_features(
+                        audio_p,
+                        feat_dir,
+                        model_has_stems=True,
+                        model_has_topline=True,
+                        aux_mode="full",
+                        device=torch.device("cpu"),
+                    )
+                    self.assertAlmostEqual(dur2, 12500.0)
+                    self.assertTrue(use_s2)
+                    self.assertFalse(use_t2)
+
 
 if __name__ == "__main__":
     unittest.main()
