@@ -8,11 +8,12 @@ import sys
 
 # name -> (module exposing main(), one-line description)
 COMMANDS = {
-    "generate": ("mappu.inference.pipeline", "Generate a beatmap from audio [hydra: audio_path=... difficulty=5]"),
-    "train": ("mappu.training.train", "Supervised training [hydra: -cn v32 | -cn lora_v32 ...]"),
-    "test": ("mappu.training.test", "Evaluate a checkpoint on a held-out split [hydra]"),
+    "generate": ("mappu.gen3.pipeline", "Generate an osu!standard beatmap from audio with Mappu Gen-3"),
+    "v32": ("mappu.inference.pipeline", "Legacy V32 Whisper-style generator [hydra: audio_path=... difficulty=5]"),
+    "train": ("mappu.training.train", "Supervised V32 training [hydra: -cn v32 | -cn lora_v32 ...]"),
+    "test": ("mappu.training.test", "Evaluate a V32 checkpoint on a held-out split [hydra]"),
     "rl": ("mappu.rl.cli", "LoRA fine-tuning: index, features, train (SFT/GRPO), ablate, eval, pairs, rate, dpo"),
-    "push": ("mappu.tools.push_to_hub", "Upload a trained checkpoint to Hugging Face [hydra]"),
+    "push": ("mappu.tools.push_to_hub", "Upload a trained V32 checkpoint to Hugging Face [hydra]"),
     "cuda-check": ("mappu.cli", "Print the GPU and test a CUDA matrix multiplication"),
 }
 

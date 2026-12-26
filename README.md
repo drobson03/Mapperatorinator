@@ -1,241 +1,127 @@
 # Mappu
 
-Mappu generates osu!standard beatmaps from audio. It originally started as a
-standalone, cut-down fork of
-[OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) and
-now includes both the Gen-3 autoregressive audio-to-beatmap architecture and
-the legacy V32 Whisper-style pipeline:
+**Mappu** generates full-song **osu!standard** beatmaps straight from audio.
 
-- **One model family:** V32 and V32-mini. Upstream V32 checkpoints on Hugging
-  Face (`OliBomby/Mapperatorinator-v32`) load unchanged, and the token
-  vocabulary layout is identical to V32's.
-- **osu!standard only.** Taiko, catch and mania support has been removed.
-- **Command line only.** Inference, supervised training and evaluation, LoRA
-  fine-tuning with SFT/GRPO/DPO, and Hugging Face upload. The desktop/web UI,
-  diffusion refiner, mapper classifier, MaiMod, FID/eval scripts, Docker files
-  and Colab notebooks have been removed.
+> ### Use this tool responsibly. Always disclose the use of AI in your beatmaps.
 
-### Use this tool responsibly. Always disclose the use of AI in your beatmaps.
+Originally forked from [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator), Mappu is now powered by **Mappu Gen-3** — a 125M-parameter autoregressive full-song audio-to-beatmap model trained on 204 shards of osu!standard beatmaps rated with exact osu!lazer `rosu-pp` (star rating, aim, speed) plus 79 osu!std community style tags and mapper conditioning.
 
-## Installation
+- **Weights on Hugging Face (`safetensors`, ungated):** [`drobson03/mappu-gen3`](https://huggingface.co/drobson03/mappu-gen3) — downloaded automatically on first run with zero pickle loading and zero gated logins.
+- **Built-in audio timing:** Detects BPM, phase offset, downbeats, and tempo changes directly from raw audio (or accepts `--bpm`/`--offset`, or exact human redlines via `--ref-osu`).
+- **Exact Blood `rosu-pp` Best-of-K selection:** Generates multiple full-song candidates and picks the closest star rating and cleanest playfield geometry, exporting a ready-to-play zero-delay `.osz` with automatic break periods and audio tag metadata.
+- **Legacy V32 support preserved:** Upstream V32 checkpoints (`OliBomby/Mapperatorinator-v32`) remain available under `mappu v32`.
 
-The supported setup is the Nix flake (x86_64 Linux, Python 3.11, PyTorch 2.10
-with CUDA 12.8). See [NIX.md](NIX.md) for details.
+## Quick Start
+
+The supported setup is the Nix flake (x86_64 Linux, Python 3.11, PyTorch 2.10 with CUDA 12.8). See [NIX.md](NIX.md) for details.
 
 ```sh
-nix run . -- --help             # All commands
-nix run . -- generate audio_path=/data/song.mp3 output_path=/data/out difficulty=5
-nix develop                     # Development shell with the same environment plus uv
+# Generate a 5.5★ beatmap directly from any audio file (auto-downloads drobson03/mappu-gen3)
+nix run . -- generate /path/to/song.mp3 --sr 5.5
+
+# Steer style with osu! community tags and classifier-free guidance
+nix run . -- generate /path/to/song.mp3 --sr 5.8 \
+  --default-style-tags --cfg 1.5 --out /path/to/output.osz
+
+# Development shell (same environment + uv)
+nix develop
+mappu generate /path/to/song.mp3 --sr 5.5
 ```
 
-Without Nix, install the locked environment with [uv](https://docs.astral.sh/uv/)
-and run commands from the repository root:
+Without Nix, install the locked environment with [uv](https://docs.astral.sh/uv/) and run from the repository root:
 
 ```sh
 uv sync
-uv run python -m mappu --help
+uv run python -m mappu generate /path/to/song.mp3 --sr 5.5
 ```
 
-Star ratings and PP also need the library in `rosu-pp/rosu-pp-blood`, which uv
-does not build. Without it they are left out, with a warning. To build it,
-install [Blood](https://blood-lang.org/) 0.0.19, Clang and lld, then run:
+Star ratings and PP come from `rosu-pp/rosu-pp-blood` (built automatically by Nix). Without Nix, install [Blood](https://blood-lang.org/) 0.0.19, Clang, and `lld`, then build it once:
 
 ```sh
 (cd rosu-pp/rosu-pp-blood && blood build . --emit cdylib -o librosu_blood.so)
 export ROSU_BLOOD_LIB="$PWD/rosu-pp/rosu-pp-blood/librosu_blood.so"
 ```
 
-Model weights are not bundled. The first generation downloads the selected
-model from Hugging Face.
+## Generation Options (`mappu generate`)
 
-## Commands
+```sh
+mappu generate AUDIO [options]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `AUDIO` / `--audio` | required | Input audio file (`.mp3`, `.ogg`, `.flac`, `.wav`) |
+| `-o`, `--out` | `<stem> (Mappu <sr>).osz` | Output `.osz` path (also writes companion `.osu`) |
+| `--sr` | `5.5` | Target osu!lazer star rating (`AR`/`OD`/`HP`/`SM` auto-scale if omitted) |
+| `--cs`, `--ar`, `--od`, `--hp`, `--sm` | auto | Override individual beatmap difficulty settings |
+| `--pos-tags` | none | Comma-separated osu!std style tags (e.g. `"style/clean,streams/flow aim"`) |
+| `--neg-tags` | none | Negative style tags for CFG contrast (e.g. `"style/messy,reading/overlaps"`) |
+| `--default-style-tags` | off | Apply clean/flow positive tags vs messy/chaotic/overlaps negative tags |
+| `--list-tags` | — | Print all 79 canonical osu!std community tags and exit |
+| `--mapper-user-id` | `0` | Raw osu! mapper `UserId` for style conditioning |
+| `--cfg` | `1.25` | Classifier-free guidance scale (try `1.4–1.6` with tags/mapper ID) |
+| `--ref-osu` | none | Reference `.osu`/`.osz` to reuse exact human redlines & metadata |
+| `--bpm` / `--offset` / `--meter` | auto | Manual BPM/offset override (if `--offset` is omitted, auto-locked to audio) |
+| `--bg` | none | Optional background image embedded into the `.osz` |
+| `--candidates` | `6` | Number of full-song candidates scored with Blood `rosu-pp` |
+| `--ckpt` | `drobson03/mappu-gen3` | Hugging Face repo ID or local `.safetensors` / `.pt` checkpoint |
+| `--aux` | `none` | Optional auxiliary encoders (`none`, `stems`, `full`, `auto`); `none` is fastest and requires no gated HF login |
+
+### Examples
+
+```sh
+# List all 79 valid osu!std style tags
+mappu generate --list-tags
+
+# Custom tags + specific mapper style + known BPM
+mappu generate song.mp3 --sr 6.0 --bpm 180 \
+  --pos-tags "style/clean,streams/flow aim,skillset/jumps" \
+  --neg-tags "style/messy,expression/chaotic,reading/overlaps" \
+  --mapper-user-id 123456 --cfg 1.5
+
+# Reuse exact timing from an existing timed .osu or .osz
+mappu generate song.mp3 --ref-osu timed.osu --sr 5.5 --out song.osz
+```
+
+## All Commands
 
 | Command | Purpose |
 | --- | --- |
-| `generate` | Generate a beatmap from audio (Hydra overrides) |
-| `train` | Supervised training (`-cn v32`, `-cn v32-mini`, `-cn lora_v32`, ...) |
-| `test` | Evaluate a checkpoint on a held-out split |
-| `rl` | LoRA fine-tuning: `index`, `features`, `train` (SFT/GRPO), `ablate`, `eval`, `pairs`, `rate`, `dpo` |
-| `push` | Upload a trained checkpoint to Hugging Face |
+| `generate` | Generate an osu!standard beatmap from audio with **Mappu Gen-3** |
+| `v32` | Legacy V32 Whisper-style generator (Hydra overrides) |
+| `train` | Supervised V32 training (`-cn v32`, `-cn v32-mini`, `-cn lora_v32`, ...) |
+| `test` | Evaluate a V32 checkpoint on a held-out split |
+| `rl` | V32 LoRA fine-tuning: `index`, `features`, `train` (SFT/GRPO), `ablate`, `eval`, `pairs`, `rate`, `dpo` |
+| `push` | Upload a trained V32 checkpoint to Hugging Face |
 | `cuda-check` | Print the GPU and test a CUDA matrix multiplication |
 
-## Inference
+## How Mappu Gen-3 Works
 
-`generate` takes [Hydra override syntax](https://hydra.cc/docs/advanced/override_grammar/basic/).
-See `mappu/configs/inference/default.yaml` for every parameter;
-`v32.yaml` (the default) and `v32-mini.yaml` select the model.
+1. **Stage 0 — Audio Timing:** Extracts a 2 ms-hop percussive onset envelope, discovers candidate tempos across musical octaves, phase-locks beats and 4/4 downbeats, and detects steady vs variable-BPM passages (or reuses exact `--ref-osu` redlines).
+2. **2-Scale Stereo Audio Encoder:** Encodes 128-dim stereo HPSS spectrograms + 13-dim beat-grid features across 12 slots/beat using a fine sliding-window Conformer + a coarse full-song beat Transformer for macro song structure (verses, choruses, kiai builds).
+3. **Causal Autoregressive + Micro-Token Decoder:** Generates each hit object sequentially with KV caching, predicting rhythm gap (`delta`), object type/new-combo, cursor-relative polar distance & turn angle, slider span/velocity/repeats, and cubic Bezier curve controls — with hard playfield boundary and slider-velocity redline-reset invariants.
+4. **Best-of-K Blood `rosu-pp` Selection:** Scores candidates against the target star rating and playability geometry, adds osu!lazer break periods, and packages a zero-delay OGG `.osz`.
 
-```
-mappu generate \
-  audio_path           [Path to input audio] \
-  output_path          [Path to output directory] \
-  beatmap_path         [.osu file used to autofill metadata and output_path, or as a reference] \
+## Training & Legacy V32
 
-  difficulty           [Star rating to generate] \
-  mapper_id            [Mapper user ID for style] \
-  year                 [Upload year to simulate (2007-2024)] \
-  hitsounded           [Whether to add hitsounds] \
-  slider_multiplier    [Slider velocity multiplier] \
-  circle_size          [Circle size] \
-  descriptors          [List of beatmap user tags for style] \
-  negative_descriptors [List of user tags to steer away from with classifier-free guidance] \
-
-  add_to_beatmap       [Add the generated content to the reference beatmap] \
-  start_time           [Generation start time in milliseconds] \
-  end_time             [Generation end time in milliseconds] \
-  in_context           [Extra context from the reference beatmap: [NONE] or [TIMING]] \
-  output_type          [Content to generate: [MAP] or [TIMING]] \
-  cfg_scale            [Classifier-free guidance scale] \
-  super_timing         [Use the slow, accurate variable-BPM timing generator] \
-  lora_path            [Local path or Hugging Face repo of a LoRA adapter] \
-  seed                 [Random seed] \
-```
-
-Example:
-
-```sh
-mappu generate audio_path=/data/song.mp3 output_path=/data/out \
-  difficulty=5.5 year=2023 descriptors="['skillset/jumps','style/clean']"
-```
-
-### Generation tips
-
-- Always pass `difficulty` and a `year` between 2007 and 2024; otherwise the
-  style and difficulty can drift.
-- Increase `cfg_scale` to strengthen `mapper_id` and `descriptors`.
-  `negative_descriptors` only has an effect when `cfg_scale > 1`; give as many
-  negative descriptors as descriptors.
-- If the song already has timing, pass `beatmap_path=... in_context=[TIMING]`.
-  This is faster and more accurate.
-- To remap part of a beatmap, use `beatmap_path`, `start_time`, `end_time` and
-  `add_to_beatmap=true`.
-- To generate timing only, use `super_timing=true output_type=[TIMING]`.
-- Descriptors are [osu! beatmap tags](https://osu.ppy.sh/wiki/en/Beatmap/Beatmap_tags).
-
-## How it works
-
-### Tokenization
-
-Beatmaps are converted to an event sequence that maps one-to-one onto tokens:
-hit objects, slider anchors and per-slider velocity, new combos, hitsounds,
-volumes and timing. Times are quantized to 10 ms. Positions are quantized to a
-32-pixel grid, and an optional refinement token gives 2-pixel precision.
-
-![Tokenization](https://github.com/user-attachments/assets/84efde76-4c27-48a1-b8ce-beceddd9e695)
-
-### Model
-
-The backbone (`VarWhisper`) is a modified
-[Whisper](https://huggingface.co/docs/transformers/en/model_doc/whisper) with
-RoPE and optional sliding-window layers. Training uses PyTorch FlexAttention,
-which skips padded and causally masked blocks; generation uses SDPA with a KV
-cache. The encoder reads 128-bin log-mel frames, one per position. The decoder predicts a
-softmax over the event vocabulary. Output is sparse: tokens are only emitted
-where something happens.
-
-Conditioning tokens come before the SOS token: difficulty, mapper, year, song
-length, circle size, global slider velocity, descriptors and so on. They have
-no labels during training and are randomly replaced by "unknown" tokens, so
-any of them can be left unset at inference.
-
-### Long songs
-
-The model sees 16.4 s of audio at a time. Windows overlap and are generated
-sequentially. Each window starts with the decoder prefilled with the previous
-window's tokens for its first half; a logits processor stops time tokens from
-landing in that range. Tokens in the last 40% are deferred to the next window.
-Random time offsets during training teach the model to re-sync with audio
-onsets, so long generations don't drift.
-
-### Post-processing
-
-Events are resnapped to the snap divisors the model predicts, and slider
-lengths are reconciled with their control-point paths and velocities.
-
-### Super timing
-
-The super timing generator infers timing for the whole song several times and
-averages the results, which is useful for songs with BPM changes.
-
-## Training
-
-The dataset format is MMRS, created with the
-[Mapperator console app](https://github.com/mappingtools/Mapperator/blob/master/README.md#create-a-high-quality-dataset).
-Training can also stream the Hugging Face
-[osu-beatmaps dataset](https://huggingface.co/datasets/project-riz/osu-beatmaps)
-(`dataset_type: web`). Only osu!standard beatmaps are loaded. For training
-straight from an osu!lazer library, see [NIX.md](NIX.md#training-from-osulazer).
-
-Training configs live in `mappu/configs/train/`. Copy `v32.yaml` and
-edit the dataset paths and split indices:
-
-```yaml
-data:
-  dataset_type: "mmrs"
-  train_dataset_path: "/data/cool_dataset"
-  test_dataset_path: "/data/cool_dataset"
-  train_dataset_start: 0
-  train_dataset_end: 90
-  test_dataset_start: 90
-  test_dataset_end: 100
-  ranked_statuses: [1, 2]
-```
-
-```sh
-mappu train -cn your-config
-torchrun --nproc_per_node=NUM_GPUS -m mappu train -cn your-config   # multi-GPU
-mappu test -cn your-config checkpoint_path=/path/to/checkpoint
-```
-
-Logging defaults to Weights & Biases (`WANDB_API_KEY` or `wandb login`); set
-`logging.log_with=tensorboard` to use TensorBoard instead.
-
-### LoRA fine-tuning
-
-Adapt `mappu/configs/train/lora_v32.yaml` and run:
-
-```sh
-mappu train -cn lora_v32 data.train_dataset_path=/data/cool_dataset \
-  data.test_dataset_path=/data/cool_dataset data.train_dataset_end=90 \
-  data.test_dataset_start=90 data.test_dataset_end=100
-```
-
-A useful dataset has at least 10 fully mapped beatmaps with a consistent
-style, across varied genres and difficulties. Key parameters are
-`pretrained_path`, `lora.r`, `lora.lora_alpha`, `optim.total_steps` and
-`enable_lora`. `lora_metadata.ckpt_subfolders` restricts which checkpoint
-subfolder the adapter can load into (for example `["gamemode=0"]`, the
-osu!standard weights in the upstream V32 repo).
-
-Pass the adapter to inference with `lora_path=`. For reinforcement learning
-(`mappu rl`: SFT warm-up, GRPO and DPO from human A/B ratings), see
-[NIX.md](NIX.md#experimental-grpo-fine-tuning).
+- **Gen-3 pretraining & fine-tuning:** See `mappu/gen3/web_pretrain.py` (streaming `project-riz/osu-beatmaps` with exact Blood `rosu-pp`) and `mappu/gen3/train.py` (local osu!lazer RQL fine-tuning with `--freeze-backbone` and differential adapter LRs). Export checkpoints to safe `model.safetensors` with `mappu generate --ckpt best_weights.pt --export-safetensors out_dir/`.
+- **Legacy V32 / LoRA / RL:** Run `mappu v32 audio_path=/data/song.mp3 output_path=/data/out difficulty=5.5` or see [NIX.md](NIX.md) for osu!lazer indexing, GRPO, and DPO workflows.
 
 ## Tests
 
 ```sh
 nix develop -c python -m unittest discover -s tests
+nix flake check
 ```
 
-The tests use tiny randomly initialised models and need neither V32 weights
-nor a dataset. `nix flake check` runs them as well as smoke checks of the
-packaged environment.
+The offline CPU test suite requires neither Hugging Face downloads nor a dataset.
 
 ## Credits
 
-Mapperatorinator is by [OliBomby](https://github.com/OliBomby). Upstream thanks:
+Mappu started from [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) by [OliBomby](https://github.com/OliBomby). Upstream thanks:
 
 1. The authors of [osuT5](https://github.com/gyataro/osuT5) for their training code.
 2. Hugging Face team for their [tools](https://huggingface.co/docs/transformers/index).
 3. [Jason Won](https://github.com/jaswon) and [Richard Nagyfi](https://github.com/sedthh) for bouncing ideas.
 4. [Marvin](https://github.com/minetoblend) for donating training credits.
 5. The osu! community for the beatmaps.
-
-## Related works
-
-1. [osu! Beatmap Generator](https://github.com/Syps/osu_beatmap_generator) by Syps (Nick Sypteras)
-2. [osumapper](https://github.com/kotritrona/osumapper) by kotritrona, jyvden, Yoyolick (Ryan Zmuda)
-3. [osu-diffusion](https://github.com/OliBomby/osu-diffusion) by OliBomby (Olivier Schipper), NiceAesth (Andrei Baciu)
-4. [osuT5](https://github.com/gyataro/osuT5) by gyataro (Xiwen Teoh)
-5. [Beat Learning](https://github.com/sedthh/BeatLearning) by sedthh (Richard Nagyfi)
-6. [osu!dreamer](https://github.com/jaswon/osu-dreamer) by jaswon (Jason Won)

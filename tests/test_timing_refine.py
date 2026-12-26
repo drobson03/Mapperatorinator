@@ -113,6 +113,37 @@ class TimingRefineTests(unittest.TestCase):
         self.assertGreater(on_grid, 0.5)
         self.assertLess(off_grid, -0.5)
 
+    def test_detect_audio_redlines_steady_and_manual_bpm(self):
+        from mappu.inference.timing_refine import detect_audio_redlines
+
+        sr = 16000
+        audio = _synth_click_track([(0.0, 26000.0, 174.0, 220.0)], sr=sr)
+        reds = detect_audio_redlines(audio, sample_rate=sr)
+        self.assertEqual(len(reds), 1)
+        off, mpb, meter = reds[0]
+        self.assertEqual(meter, 4)
+        self.assertAlmostEqual(60000.0 / mpb, 174.0, delta=0.25)
+        # Offset is phase-locked (allowing ~13ms STFT Hann pre-ring on synthetic step clicks)
+        phase_err = abs(((off - 220.0) + mpb / 2.0) % mpb - mpb / 2.0)
+        self.assertLess(phase_err, 18.0, f"Auto-detected offset {off} out of phase with 220 ms")
+
+        # Shifting audio by +40ms must shift the auto-detected phase by +40ms (±2.5ms)
+        audio_s = _synth_click_track([(0.0, 26000.0, 174.0, 260.0)], sr=sr)
+        reds_s = detect_audio_redlines(audio_s, sample_rate=sr)
+        self.assertEqual(len(reds_s), 1)
+        off_s, mpb_s, _ = reds_s[0]
+        self.assertAlmostEqual(60000.0 / mpb_s, 174.0, delta=0.25)
+        delta_err = abs((((off_s - off) - 40.0 + mpb / 2.0) % mpb) - mpb / 2.0)
+        self.assertLess(delta_err, 2.5, f"Shift tracking error {delta_err:.2f}ms")
+
+        # Manual BPM with omitted offset auto-locks exact phase matching auto mode
+        reds_man = detect_audio_redlines(audio, sample_rate=sr, bpm=174.0)
+        self.assertEqual(len(reds_man), 1)
+        off_m, mpb_m, _ = reds_man[0]
+        self.assertAlmostEqual(60000.0 / mpb_m, 174.0, delta=1e-6)
+        phase_err_m = abs(((off_m - off) + mpb_m / 2.0) % mpb_m - mpb_m / 2.0)
+        self.assertLess(phase_err_m, 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()

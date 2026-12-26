@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 from typing import Any
@@ -17,10 +18,11 @@ from safetensors.torch import load_file as load_safetensors_file, save_file as s
 from slider import Beatmap
 import torch
 
+from mappu.beatmap.breaks import add_break_periods
 from mappu.gen3.model import Gen3Config, Gen3Model
 from mappu.gen3.sampler import sample_gen3_candidates, select_best_gen3_candidate
 from mappu.inference.postprocessor import Postprocessor
-from mappu.inference.timing_refine import refine_timing_with_audio
+from mappu.inference.timing_refine import detect_audio_redlines, refine_timing_with_audio
 from mappu.placement.model import ensure_triton_libcuda_env
 from mappu.placement.schema import _extract_timing_tables, build_global_cond
 from mappu.placement.styles import (
@@ -260,6 +262,48 @@ def _resolve_optional_aux_features(
     return digest, song_dur_ms, use_stems, use_topline
 
 
+def read_audio_metadata(audio_path: Path) -> tuple[str, str]:
+    """Read `(artist, title)` from audio file tags via ffprobe, falling back to filename parsing."""
+    artist = ""
+    title = ""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(audio_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            tags = json.loads(proc.stdout).get("format", {}).get("tags", {}) or {}
+            lower_tags = {str(k).lower(): str(v).strip() for k, v in tags.items() if v is not None}
+            artist = lower_tags.get("artist") or lower_tags.get("album_artist") or ""
+            title = lower_tags.get("title") or ""
+    except Exception:
+        pass
+
+    stem = audio_path.stem.strip()
+    if not artist and not title:
+        if " - " in stem:
+            a, t = stem.split(" - ", 1)
+            artist, title = a.strip(), t.strip()
+        else:
+            title = stem or "Generated"
+    elif not title:
+        title = stem or "Generated"
+    return artist or "Unknown", title or "Generated"
+
+
+def auto_difficulty_params(target_sr: float) -> dict[str, float]:
+    """Choose osu!standard-appropriate AR/OD/HP/SM defaults scaled smoothly by target star rating."""
+    sr = float(np.clip(target_sr, 1.5, 9.5))
+    ar = round(float(np.clip(5.2 + 0.72 * sr, 6.0, 9.8)), 1)
+    od = round(float(np.clip(4.2 + 0.78 * sr, 5.0, 9.5)), 1)
+    hp = round(float(np.clip(3.2 + 0.36 * sr, 3.5, 6.5)), 1)
+    sm = round(float(np.clip(1.15 + 0.11 * sr, 1.3, 2.1)), 2)
+    return {"approach_rate": ar, "overall_difficulty": od, "hp_drain_rate": hp, "slider_multiplier": sm}
+
+
 def generate_gen3_beatmap(
     *,
     audio_path: str | Path,
@@ -267,22 +311,25 @@ def generate_gen3_beatmap(
     output_osz: str | Path,
     reference_osu_or_osz: str | Path | None = None,
     redlines: list[tuple[float, float, int]] | None = None,
-    refine_timing: bool = True,
+    bpm: float | None = None,
+    offset_ms: float | None = None,
+    meter: int = 4,
+    refine_timing: bool | None = None,
     feature_dir: str | Path | None = None,
     aux_mode: str = "none",
     target_sr: float = 5.5,
     circle_size: float = 4.0,
-    approach_rate: float = 9.2,
-    overall_difficulty: float = 8.5,
-    hp_drain_rate: float = 5.2,
-    slider_multiplier: float = 1.75,
+    approach_rate: float | None = None,
+    overall_difficulty: float | None = None,
+    hp_drain_rate: float | None = None,
+    slider_multiplier: float | None = None,
     year: float = 2024.0,
     mapper_id: int = 0,
     pos_tags: list[str] | None = None,
     neg_tags: list[str] | None = None,
-    title: str = "Generated",
-    artist: str = "Unknown",
-    version: str = "Mappu 5.5",
+    title: str | None = None,
+    artist: str | None = None,
+    version: str | None = None,
     background_path: str | Path | None = None,
     num_candidates: int = 6,
     temperature: float = 0.88,
@@ -297,6 +344,18 @@ def generate_gen3_beatmap(
     audio_path = Path(audio_path)
     feature_dir = default_feature_dir() if feature_dir is None else Path(feature_dir)
     output_osz = Path(output_osz)
+
+    auto_diff = auto_difficulty_params(target_sr)
+    if approach_rate is None:
+        approach_rate = auto_diff["approach_rate"]
+    if overall_difficulty is None:
+        overall_difficulty = auto_diff["overall_difficulty"]
+    if hp_drain_rate is None:
+        hp_drain_rate = auto_diff["hp_drain_rate"]
+    if slider_multiplier is None:
+        slider_multiplier = auto_diff["slider_multiplier"]
+    if version is None:
+        version = f"Mappu {target_sr:.1f}*"
 
     model = load_gen3_checkpoint(ckpt_path, device=device, use_ema=True, revision=revision)
     digest, song_dur_ms, use_stems, use_topline = _resolve_optional_aux_features(
@@ -317,6 +376,8 @@ def generate_gen3_beatmap(
 
     all_tps = None
     bg_path = Path(background_path) if background_path and Path(background_path).is_file() else None
+    ref_title = None
+    ref_artist = None
 
     if redlines is None and reference_osu_or_osz is not None:
         ref = Path(reference_osu_or_osz)
@@ -328,18 +389,40 @@ def generate_gen3_beatmap(
                 osu_p = sorted(tdir.glob("*.osu"))[0]
                 bm = Beatmap.parse(osu_p.read_text(encoding="utf-8-sig").lstrip("\ufeff"))
                 redlines, all_tps = _extract_timing_tables(bm)
-                title = bm.title or title
-                artist = bm.artist or artist
+                ref_title = bm.title
+                ref_artist = bm.artist
         else:
             bm = Beatmap.parse(ref.read_text(encoding="utf-8-sig").lstrip("\ufeff"))
             redlines, all_tps = _extract_timing_tables(bm)
-            title = bm.title or title
-            artist = bm.artist or artist
+            ref_title = bm.title
+            ref_artist = bm.artist
 
+    if title is None or artist is None:
+        tag_artist, tag_title = read_audio_metadata(audio_path)
+        if artist is None:
+            artist = ref_artist or tag_artist
+        if title is None:
+            title = ref_title or tag_title
+
+    auto_timed = False
     if not redlines:
-        raise ValueError("Provide --redlines or --ref-osu/.osz for Stage 0 timing.")
-
-    if refine_timing:
+        # Stage 0: automatic audio BPM & phase detection (or manual --bpm / --offset)
+        wav, sr_hz = librosa.load(str(audio_path), sr=16000, mono=True)
+        do_refine = True if refine_timing is None else bool(refine_timing)
+        redlines = detect_audio_redlines(
+            wav,
+            sample_rate=sr_hz,
+            bpm=bpm,
+            offset_ms=offset_ms,
+            meter=meter,
+            refine=do_refine,
+        )
+        auto_timed = True
+        bpm_str = ", ".join(f"{60000.0 / mpb:.2f} BPM @ {off:.0f}ms" for off, mpb, _ in redlines[:4])
+        if len(redlines) > 4:
+            bpm_str += f" (+{len(redlines) - 4} more)"
+        print(f"[Gen3] Auto-detected timing: {bpm_str}", flush=True)
+    elif refine_timing is True:
         from datetime import timedelta
         from slider import TimingPoint
         raw_tps = [
@@ -437,6 +520,7 @@ def generate_gen3_beatmap(
         target_sr=target_sr,
         osu_kwargs=osu_kwargs,
     )
+    best_osu = add_break_periods(best_osu)
 
     output_osz.parent.mkdir(parents=True, exist_ok=True)
     osu_out = output_osz.with_suffix(".osu")
@@ -482,7 +566,11 @@ def _parse_tag_args(raw: list[str] | None) -> list[str] | None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Mappu Gen-3 Full-Song Beatmap Generator")
+    p = argparse.ArgumentParser(
+        description="Mappu Gen-3 Full-Song osu!standard Beatmap Generator",
+        epilog="Example: mappu generate song.mp3 --sr 5.5 --default-style-tags",
+    )
+    p.add_argument("audio_pos", nargs="?", default=None, metavar="AUDIO", help="Input audio file (.mp3, .ogg, .flac, .wav).")
     p.add_argument("--list-tags", action="store_true", help="Print all 79 canonical osu!std community tags and exit.")
     p.add_argument(
         "--export-safetensors",
@@ -490,15 +578,18 @@ def main() -> None:
         metavar="OUT_DIR",
         help="Convert --ckpt (.pt) into safe model.safetensors + config.json in OUT_DIR and exit.",
     )
-    p.add_argument("--audio", default=None)
+    p.add_argument("--audio", default=None, help="Input audio file (alternative to positional AUDIO argument).")
     p.add_argument(
         "--ckpt",
         default=None,
         help=f"Local checkpoint (.safetensors dir/file or .pt) or HF repo ID (default: {DEFAULT_GEN3_REPO}).",
     )
     p.add_argument("--revision", default=None, help="Optional Hugging Face git revision for --ckpt repo ID.")
-    p.add_argument("--out", default=None)
-    p.add_argument("--ref-osu", default=None)
+    p.add_argument("-o", "--out", default=None, help="Output .osz path (defaults to '<audio_stem> (Mappu <sr>).osz').")
+    p.add_argument("--ref-osu", default=None, help="Optional reference .osu/.osz for exact human redlines & metadata.")
+    p.add_argument("--bpm", type=float, default=None, help="Optional manual BPM (skips global tempo search).")
+    p.add_argument("--offset", type=float, default=None, help="Optional manual first-beat offset in ms (used with --bpm).")
+    p.add_argument("--meter", type=int, default=4, help="Time signature numerator for auto/manual timing (default: 4).")
     p.add_argument("--bg", default=None, help="Optional background image path.")
     p.add_argument("--feature-dir", default=None, help="Cache directory for audio spectrograms and optional stems.")
     p.add_argument(
@@ -507,23 +598,25 @@ def main() -> None:
         default="none",
         help="Optional auxiliary audio encoders: none (default, fast & ungated), stems (BS-RoFormer), full/auto (+MuScriptor with graceful fallback).",
     )
-    p.add_argument("--no-refine-timing", action="store_true")
-    p.add_argument("--sr", type=float, default=5.5)
-    p.add_argument("--cs", type=float, default=4.0)
-    p.add_argument("--ar", type=float, default=9.2)
-    p.add_argument("--od", type=float, default=8.5)
-    p.add_argument("--hp", type=float, default=5.2)
-    p.add_argument("--sm", type=float, default=1.75)
+    timing_grp = p.add_mutually_exclusive_group()
+    timing_grp.add_argument("--refine-timing", action="store_true", help="Force audio-onset timing refinement even when --ref-osu is given.")
+    timing_grp.add_argument("--no-refine-timing", action="store_true", help="Disable audio-onset timing refinement.")
+    p.add_argument("--sr", type=float, default=5.5, help="Target star rating (default: 5.5).")
+    p.add_argument("--cs", type=float, default=4.0, help="Circle Size (default: 4.0).")
+    p.add_argument("--ar", type=float, default=None, help="Approach Rate (auto-scaled from --sr if omitted).")
+    p.add_argument("--od", type=float, default=None, help="Overall Difficulty (auto-scaled from --sr if omitted).")
+    p.add_argument("--hp", type=float, default=None, help="HP Drain Rate (auto-scaled from --sr if omitted).")
+    p.add_argument("--sm", type=float, default=None, help="Base Slider Multiplier (auto-scaled from --sr if omitted).")
     p.add_argument("--year", type=float, default=2024.0)
     p.add_argument("--mapper-user-id", type=int, default=0, help="Raw osu! mapper UserId (hashed automatically).")
     p.add_argument("--mapper-id", type=int, default=0, help="Direct hashed mapper bucket [0..4095].")
     p.add_argument("--pos-tags", action="append", default=None, help="Positive style tags (comma-separated or repeatable).")
     p.add_argument("--neg-tags", action="append", default=None, help="Negative style tags for CFG contrast (comma-separated or repeatable).")
     p.add_argument("--default-style-tags", action="store_true", help="Apply DEFAULT_POS_TAGS and DEFAULT_NEG_TAGS.")
-    p.add_argument("--title", default="Generated")
-    p.add_argument("--artist", default="Unknown")
-    p.add_argument("--version", default="Mappu 5.5")
-    p.add_argument("--candidates", type=int, default=6)
+    p.add_argument("--title", default=None, help="Beatmap title (auto-read from audio tags / filename if omitted).")
+    p.add_argument("--artist", default=None, help="Beatmap artist (auto-read from audio tags / filename if omitted).")
+    p.add_argument("--version", default=None, help="Difficulty name (default: 'Mappu <sr>*').")
+    p.add_argument("--candidates", type=int, default=6, help="Best-of-K candidates scored with Blood rosu-pp (default: 6).")
     p.add_argument("--temp", type=float, default=0.88)
     p.add_argument("--top-p", type=float, default=0.92)
     p.add_argument("--cfg", type=float, default=1.25)
@@ -543,8 +636,20 @@ def main() -> None:
         print(f"[Gen3] Exported safetensors weights to {w_path} and {c_path}", flush=True)
         return
 
-    if not args.audio or not args.out:
-        p.error("--audio and --out are required unless --list-tags or --export-safetensors is passed.")
+    audio_arg = args.audio or args.audio_pos
+    if not audio_arg:
+        p.error("Provide an input AUDIO path (positional or --audio), or use --list-tags.")
+
+    out_arg = args.out
+    if not out_arg:
+        stem = Path(audio_arg).stem
+        out_arg = f"{stem} (Mappu {args.sr:.1f}).osz"
+
+    refine_flag: bool | None = None
+    if args.refine_timing:
+        refine_flag = True
+    elif args.no_refine_timing:
+        refine_flag = False
 
     pos_tags = _parse_tag_args(args.pos_tags)
     neg_tags = _parse_tag_args(args.neg_tags)
@@ -557,11 +662,14 @@ def main() -> None:
         mapper_bucket = hash_mapper_id(int(args.mapper_user_id))
 
     generate_gen3_beatmap(
-        audio_path=args.audio,
+        audio_path=audio_arg,
         ckpt_path=args.ckpt,
-        output_osz=args.out,
+        output_osz=out_arg,
         reference_osu_or_osz=args.ref_osu,
-        refine_timing=not args.no_refine_timing,
+        bpm=args.bpm,
+        offset_ms=args.offset,
+        meter=args.meter,
+        refine_timing=refine_flag,
         feature_dir=args.feature_dir,
         aux_mode=args.aux,
         target_sr=args.sr,

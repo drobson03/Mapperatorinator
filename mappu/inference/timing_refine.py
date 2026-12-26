@@ -610,3 +610,225 @@ def refine_timing_with_audio(
             best_reds = list(red)
 
     return best_reds + green
+
+
+def _active_audio_bounds_ms(flux: np.ndarray, hop_ms: float) -> tuple[float, float]:
+    """Return `(t_lo_ms, t_hi_ms)` spanning the active non-silent portion of an onset envelope."""
+    dur_ms = float(len(flux)) * hop_ms
+    if len(flux) < 50 or float(flux.max()) <= 1e-6:
+        return 0.0, dur_ms
+    thr = max(0.05, float(np.percentile(flux, 85)) * 0.12)
+    nz = np.flatnonzero(flux >= thr)
+    if nz.size < 10:
+        return 0.0, dur_ms
+    t_lo = max(0.0, float(nz[0]) * hop_ms)
+    t_hi = min(dur_ms, float(nz[-1] + 1) * hop_ms)
+    if t_hi - t_lo < 4000.0:
+        return 0.0, dur_ms
+    return t_lo, t_hi
+
+
+def _align_downbeat_offset(
+    flux: np.ndarray,
+    hop_ms: float,
+    bpm: float,
+    beat_offset_ms: float,
+    t_lo_ms: float,
+    t_hi_ms: float,
+    meter: int = 4,
+) -> float:
+    """Pick the strongest bar-1 downbeat phase among `meter` beat offsets, near `t_lo_ms`."""
+    mpb = 60000.0 / max(40.0, float(bpm))
+    m = max(1, int(meter))
+    # Anchor near the first active onset at or after 0 ms
+    base = beat_offset_ms + math.ceil((max(0.0, t_lo_ms - mpb * 0.5) - beat_offset_ms) / mpb) * mpb
+    while base < 0.0:
+        base += mpb
+    if m <= 1 or len(flux) < 100:
+        return float(base)
+
+    n_frames = len(flux)
+    half_win = max(1, int(round(12.0 / hop_ms)))
+    scores = []
+    for k in range(m):
+        start = base + k * mpb
+        n_bars = int(max(1, (t_hi_ms - start) // (m * mpb)))
+        if n_bars < 2:
+            scores.append(0.0)
+            continue
+        bar_times = start + np.arange(n_bars, dtype=np.float64) * (m * mpb)
+        centers = np.round(bar_times / hop_ms).astype(np.int64)
+        total = 0.0
+        for c in centers:
+            lo = max(0, int(c) - half_win)
+            hi = min(n_frames, int(c) + half_win + 1)
+            if hi > lo:
+                total += float(flux[lo:hi].max())
+        scores.append(total / float(n_bars))
+
+    best_k = int(np.argmax(scores))
+    aligned = base + best_k * mpb
+    # Roll back by whole bars if more than one full bar after 0 ms
+    bar_ms = mpb * m
+    if aligned > bar_ms and aligned - bar_ms >= max(0.0, t_lo_ms - bar_ms):
+        n_back = int((aligned - max(0.0, t_lo_ms - mpb)) // bar_ms)
+        if n_back > 0 and aligned - n_back * bar_ms >= 0.0:
+            aligned -= n_back * bar_ms
+    return float(aligned)
+
+
+def _osu_tempo_prior(bpm: float) -> float:
+    """Gentle prior favoring standard osu! mapping BPMs [115, 210] over half/double-time."""
+    if 115.0 <= bpm <= 210.0:
+        return 1.0
+    if 95.0 <= bpm < 115.0 or 210.0 < bpm <= 235.0:
+        return 0.91
+    if 75.0 <= bpm < 95.0 or 235.0 < bpm <= 265.0:
+        return 0.80
+    return 0.68
+
+
+def detect_audio_redlines(
+    audio: np.ndarray,
+    sample_rate: int = 16000,
+    *,
+    bpm: Optional[float] = None,
+    offset_ms: Optional[float] = None,
+    meter: int = 4,
+    refine: bool = True,
+) -> list[tuple[float, float, int]]:
+    """Estimate osu! timing redlines ``[(offset_ms, ms_per_beat, meter), ...]`` from raw audio.
+
+    Supports three modes:
+    - Manual ``bpm`` + ``offset_ms`` (exact if ``refine=False``, or phase-locked if ``refine=True``).
+    - Manual ``bpm`` only (automatically locks exact downbeat offset against the 2 ms onset envelope).
+    - Fully automatic (multi-octave tempo discovery + 2 ms phase folding + steady vs variable-BPM
+      decision backed by :func:`refine_timing_with_audio`).
+    """
+    m = max(1, int(meter))
+    wav = np.asarray(audio, dtype=np.float32)
+    if wav.ndim == 2:
+        wav = wav.mean(axis=0)
+    dur_ms = 1000.0 * float(wav.size) / float(max(1, sample_rate))
+
+    if bpm is not None and float(bpm) > 0.0:
+        b = float(bpm)
+        mpb = 60000.0 / b
+        if offset_ms is not None and not refine:
+            return [(float(offset_ms), mpb, m)]
+        flux, hop_ms = compute_onset_envelope(wav, sample_rate=sample_rate)
+        t_lo, t_hi = _active_audio_bounds_ms(flux, hop_ms)
+        i0, i1 = max(0, int(t_lo / hop_ms)), min(len(flux), int(t_hi / hop_ms))
+        seg_flux = flux[i0:i1]
+        if seg_flux.size < 100 or float(seg_flux.max()) < 1e-5:
+            return [(float(offset_ms or 0.0), mpb, m)]
+        times_ms = (np.arange(i0, i1, dtype=np.float64) + 0.5) * hop_ms
+        attack_shift_ms = -2.0
+        if offset_ms is not None:
+            _, phi = _phase_fold_score(
+                seg_flux, times_ms, mpb, anchor_phase_ms=float(offset_ms) - attack_shift_ms, phase_window_frac=0.35
+            )
+            phi_use = (phi + attack_shift_ms) % mpb
+            k = round((float(offset_ms) - phi_use) / mpb)
+            return [(float(phi_use + k * mpb), mpb, m)]
+        _, phi = _phase_fold_score(seg_flux, times_ms, mpb)
+        phi_use = (phi + attack_shift_ms) % mpb
+        aligned = _align_downbeat_offset(flux, hop_ms, b, phi_use, t_lo, t_hi, meter=m)
+        return [(aligned, mpb, m)]
+
+    flux, hop_ms = compute_onset_envelope(wav, sample_rate=sample_rate)
+    t_lo, t_hi = _active_audio_bounds_ms(flux, hop_ms)
+    if wav.size < sample_rate * 2 or float(flux.max()) < 1e-5:
+        return [(0.0, 500.0, m)]
+
+    # Discover candidate tempos via librosa onset autocorrelation (global + local windows)
+    import librosa
+
+    hop_lib = 256
+    oenv = librosa.onset.onset_strength(y=wav, sr=sample_rate, hop_length=hop_lib)
+    raw_cands: list[float] = []
+    for start_bpm in (120.0, 165.0):
+        t_glob = librosa.feature.tempo(onset_envelope=oenv, sr=sample_rate, hop_length=hop_lib, start_bpm=start_bpm)
+        if np.size(t_glob) > 0:
+            raw_cands.append(float(np.atleast_1d(t_glob)[0]))
+
+    # Local 10 s window tempo estimates surface multi-BPM songs and alternate octaves
+    local_tempos = librosa.feature.tempo(
+        onset_envelope=oenv, sr=sample_rate, hop_length=hop_lib, aggregate=None, std_bpm=1.5
+    )
+    local_tempos = np.asarray(local_tempos, dtype=np.float64).reshape(-1)
+    if local_tempos.size > 0:
+        for q in (15, 50, 85):
+            raw_cands.append(float(np.percentile(local_tempos, q)))
+
+    # Expand across musical octaves and fold into [70, 260] BPM, deduplicating within ±2 BPM
+    expanded: list[float] = []
+    for rc in raw_cands:
+        if not math.isfinite(rc) or rc <= 20.0:
+            continue
+        for mult in (0.5, 1.0, 1.5, 2.0):
+            cand = rc * mult
+            if 70.0 <= cand <= 260.0:
+                if all(abs(cand - e) > 2.0 for e in expanded):
+                    expanded.append(cand)
+    if not expanded:
+        expanded = [120.0, 150.0, 180.0]
+
+    best_obj = -1.0
+    best_bpm = 120.0
+    best_off = 0.0
+    best_sync = 0.0
+    best_p90 = 999.0
+    for cand in expanded:
+        fb, fo, sc = fit_segment_bpm_and_offset(
+            flux, hop_ms, t_lo, t_hi, cand, bpm_search_radius=3.5
+        )
+        in_sync, _med_e, p90_e = evaluate_grid_consistency(flux, hop_ms, fb, fo, t_lo, t_hi)
+        obj = sc * (0.45 + 0.55 * in_sync) * _osu_tempo_prior(fb)
+        if obj > best_obj:
+            best_obj = obj
+            best_bpm, best_off, best_sync, best_p90 = fb, fo, in_sync, p90_e
+
+    aligned_off = _align_downbeat_offset(flux, hop_ms, best_bpm, best_off, t_lo, t_hi, meter=m)
+    single_red = [(aligned_off, 60000.0 / best_bpm, m)]
+
+    # Steady-BPM songs lock cleanly across >72% of windows with low p90 error
+    if not refine or (best_sync >= 0.72 and best_p90 <= 25.0) or dur_ms < 20000.0:
+        return single_red
+
+    # Variable-BPM / live-drift fallback: seed 10 s segments from local tempo curve and let
+    # refine_timing_with_audio merge steady regions and lock genuine tempo transitions.
+    frame_ms = 1000.0 * float(hop_lib) / float(sample_rate)
+    seg_ms = 10000.0
+    seed_tps: list[TimingPoint] = []
+    t_cur = t_lo
+    while t_cur < t_hi - 3000.0:
+        t_end = min(t_hi, t_cur + seg_ms)
+        f0 = max(0, int(t_cur / frame_ms))
+        f1 = min(local_tempos.size, max(f0 + 1, int(t_end / frame_ms)))
+        seg_t = float(np.median(local_tempos[f0:f1])) if f1 > f0 else best_bpm
+        seg_t = _normalize_octave(seg_t, best_bpm)
+        if seg_t < 70.0 or seg_t > 260.0:
+            seg_t = best_bpm
+        seed_tps.append(
+            TimingPoint(timedelta(milliseconds=round(t_cur)), 60000.0 / seg_t, m, 2, 0, 70, None, False)
+        )
+        t_cur = t_end
+
+    if len(seed_tps) < 2:
+        return single_red
+
+    refined = refine_timing_with_audio(seed_tps, wav, sample_rate=sample_rate)
+    reds = [
+        (tp.offset.total_seconds() * 1000.0, float(tp.ms_per_beat), int(tp.meter))
+        for tp in refined
+        if tp.parent is None and tp.ms_per_beat > 0
+    ]
+    if not reds:
+        return single_red
+    if len(reds) == 1:
+        r_off, r_mpb, r_m = reds[0]
+        r_bpm = 60000.0 / r_mpb
+        r_off = _align_downbeat_offset(flux, hop_ms, r_bpm, r_off, t_lo, t_hi, meter=r_m)
+        return [(r_off, r_mpb, r_m)]
+    return reds

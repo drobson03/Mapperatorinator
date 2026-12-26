@@ -456,6 +456,22 @@ class TestGen3(unittest.TestCase):
                     self.assertTrue(use_s2)
                     self.assertFalse(use_t2)
 
+    def test_auto_difficulty_params_and_filename_metadata(self):
+        from pathlib import Path
+        from mappu.gen3.pipeline import auto_difficulty_params, read_audio_metadata
+
+        low = auto_difficulty_params(3.0)
+        mid = auto_difficulty_params(5.5)
+        high = auto_difficulty_params(7.5)
+        self.assertLess(low["approach_rate"], mid["approach_rate"])
+        self.assertLess(mid["approach_rate"], high["approach_rate"])
+        self.assertLess(low["overall_difficulty"], high["overall_difficulty"])
+        self.assertLess(low["slider_multiplier"], high["slider_multiplier"])
+
+        artist, title = read_audio_metadata(Path("/nonexistent/Eidola - Niflheimr.mp3"))
+        self.assertEqual(artist, "Eidola")
+        self.assertEqual(title, "Niflheimr")
+
 
 if __name__ == "__main__":
     unittest.main()
