@@ -1,10 +1,10 @@
-"""ctypes binding for the Blood port of rosu-pp, with cross-platform `rosu-pp-py` fallback.
+"""ctypes binding for Mappu's unified Blood core (`libmappu_core.so`), with cross-platform `rosu-pp-py` fallback.
 
-Rates osu!standard beatmaps for a perfect play, with no mods or with HD.
-- On Linux x86_64 (or whenever `ROSU_BLOOD_LIB` is set), uses the fast compiled Blood library.
+Provides osu!standard star rating & PP (`mappu_rate_beatmap`) plus shared polar-flow physics masks,
+cursor state encoding, slider geometry, and Best-of-K candidate scoring (`core/`).
+- On Linux x86_64 (or whenever `MAPPU_CORE_LIB` is set), uses the compiled Blood library.
 - On Windows, macOS, or Linux ARM64 where the Linux `.so` cannot load, automatically falls
-  back to `rosu-pp-py` (`drobson03/rosu-pp-py@lazer-20260706`) so Star Rating, PP, reading,
-  and aim/speed strain metrics match the Blood port identically on every OS.
+  back to `rosu-pp-py` (`drobson03/rosu-pp-py@lazer-20260706`) and pure-Python physics.
 """
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ class Rating:
 _N_FIELDS = len(Rating.__dataclass_fields__)
 
 
-_BUNDLED_LIB = Path(__file__).with_name("librosu_blood.so")
+_BUNDLED_LIB = Path(__file__).with_name("libmappu_core.so")
 
 
 def _is_linux_x86_64() -> bool:
@@ -63,16 +63,16 @@ def _is_linux_x86_64() -> bool:
 
 
 def resolve_library_path() -> str:
-    """Return ROSU_BLOOD_LIB if set, otherwise fall back to the bundled x86_64 Linux librosu_blood.so."""
-    env_path = os.environ.get("ROSU_BLOOD_LIB", "").strip()
+    """Return MAPPU_CORE_LIB (or legacy ROSU_BLOOD_LIB) if set, otherwise bundled libmappu_core.so."""
+    env_path = os.environ.get("MAPPU_CORE_LIB", "").strip() or os.environ.get("ROSU_BLOOD_LIB", "").strip()
     if env_path:
         return env_path
     if _is_linux_x86_64() and _BUNDLED_LIB.is_file():
         return str(_BUNDLED_LIB)
     raise ImportError(
-        "ROSU_BLOOD_LIB is not set and bundled Linux x86_64 librosu_blood.so is unavailable on this platform; "
+        "MAPPU_CORE_LIB is not set and bundled Linux x86_64 libmappu_core.so is unavailable on this platform; "
         "install `git+https://github.com/drobson03/rosu-pp-py.git@lazer-20260706` for cross-platform rating "
-        "or build rosu-pp/rosu-pp-blood"
+        "or build core/"
     )
 
 
@@ -82,19 +82,19 @@ def _library() -> ctypes.CDLL:
     try:
         lib = ctypes.CDLL(path)
     except OSError as e:
-        raise ImportError(f"Cannot load the rosu-pp library ({path}): {e}") from e
+        raise ImportError(f"Cannot load the mappu_core library ({path}): {e}") from e
     doubles = ctypes.POINTER(ctypes.c_double)
-    lib.rosu_blood_calculate.argtypes = [
+    lib.mappu_rate_beatmap.argtypes = [
         ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int32, ctypes.c_int32,
         doubles, ctypes.c_size_t, doubles, ctypes.c_size_t,
     ]
-    lib.rosu_blood_calculate.restype = ctypes.c_int32
-    lib.rosu_blood_fields.argtypes = []
-    lib.rosu_blood_fields.restype = ctypes.c_uint64
+    lib.mappu_rate_beatmap.restype = ctypes.c_int32
+    lib.mappu_rate_fields.argtypes = []
+    lib.mappu_rate_fields.restype = ctypes.c_uint64
     lib.blood_last_trap_msg.argtypes = []
     lib.blood_last_trap_msg.restype = ctypes.c_char_p
-    if lib.rosu_blood_fields() != _N_FIELDS:
-        raise ImportError(f"{path} was built from a different version of rosu-pp-blood")
+    if lib.mappu_rate_fields() != _N_FIELDS:
+        raise ImportError(f"{path} was built from a different version of mappu_core")
     _bind_mappu_core(lib)
     return lib
 
@@ -430,7 +430,7 @@ def rate_beatmap(
     n = len(clock_rates)
     rates = (ctypes.c_double * n)(*clock_rates)
     out = (ctypes.c_double * (n * _N_FIELDS))()
-    status = lib.rosu_blood_calculate(data, len(data), lazer, hidden, rates, n, out, len(out))
+    status = lib.mappu_rate_beatmap(data, len(data), lazer, hidden, rates, n, out, len(out))
     if status == _UNSUPPORTED_MODE:
         raise RosuError("only osu!standard beatmaps are supported")
     if status == 0:

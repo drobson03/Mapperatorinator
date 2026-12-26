@@ -1,5 +1,5 @@
 /// tests/test_rosu_parity.py compares whole maps with numbers recorded from rosu-pp.
-namespace rosu
+namespace mappu_core
 
 const HEADER: str = "osu file format v14\n\n[Difficulty]\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.6\nSliderTickRate:1\n\n[TimingPoints]\n0,300,4,1,0,100,1,0\n\n[HitObjects]\n"
 

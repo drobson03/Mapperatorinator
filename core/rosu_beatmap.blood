@@ -1,7 +1,7 @@
 /// The part of the `.osu` format that osu!standard difficulty depends on.
 ///
 /// Like osu!, a line that does not parse is skipped and never fails the whole file.
-namespace rosu
+namespace mappu_core
 
 const MAX_VALUE: f64 = 2147483647.0
 const MAX_COORDINATE: f64 = 131072.0

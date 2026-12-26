@@ -12,7 +12,7 @@ import unittest
 from dataclasses import astuple
 from pathlib import Path
 
-from mappu.beatmap.rosu_blood import Rating, RosuError, rate_beatmap
+from mappu.core import Rating, RosuError, rate_beatmap
 
 EXPECTED = Path(__file__).with_name("rosu_expected.json")
 SEEDS = 100

@@ -64,12 +64,12 @@
       };
       # Left alone, Blood picks an unwrapped clang, which does not know where libc is.
       bloodCC = "${pkgs.llvmPackages.stdenv.cc}/bin/clang";
-      # The osu!standard part of rosu-pp, ported to Blood. The Python side loads it with ctypes.
-      rosuBlood = pkgs.llvmPackages.stdenv.mkDerivation {
-        name = "rosu-blood";
+      # Unified Mappu Blood core (osu!standard rosu-pp + physics/slider/scoring).
+      mappuCore = pkgs.llvmPackages.stdenv.mkDerivation {
+        name = "mappu-core";
         src = pkgs.lib.fileset.toSource {
-          root = ./rosu-pp/rosu-pp-blood;
-          fileset = pkgs.lib.fileset.fileFilter (f: f.hasExt "blood") ./rosu-pp/rosu-pp-blood;
+          root = ./core;
+          fileset = pkgs.lib.fileset.fileFilter (f: f.hasExt "blood") ./core;
         };
         nativeBuildInputs = [ blood pkgs.llvmPackages.bintools ];
         # Do not require a CPU newer than the rest of the environment does.
@@ -78,36 +78,36 @@
         buildPhase = ''
           runHook preBuild
           export HOME="$TMPDIR"
-          blood build . --emit cdylib -o librosu_blood.so
+          blood build . --emit cdylib -o libmappu_core.so
           runHook postBuild
         '';
         doCheck = true;
         checkPhase = "blood test";
         installPhase = ''
           runHook preInstall
-          install -D librosu_blood.so "$out/lib/librosu_blood.so"
+          install -D libmappu_core.so "$out/lib/libmappu_core.so"
           runHook postInstall
         '';
       };
-      rosuBloodLib = "${rosuBlood}/lib/librosu_blood.so";
-      # Same Blood rosu-pp compiled to standalone zero-import wasm32 for browser inference.
-      rosuBloodWasm = pkgs.stdenvNoCC.mkDerivation {
-        name = "rosu-blood-wasm";
+      mappuCoreLib = "${mappuCore}/lib/libmappu_core.so";
+      # Same unified Blood core compiled to standalone zero-import wasm32 for browser inference.
+      mappuCoreWasm = pkgs.stdenvNoCC.mkDerivation {
+        name = "mappu-core-wasm";
         src = pkgs.lib.fileset.toSource {
-          root = ./rosu-pp/rosu-pp-blood;
-          fileset = pkgs.lib.fileset.fileFilter (f: f.hasExt "blood") ./rosu-pp/rosu-pp-blood;
+          root = ./core;
+          fileset = pkgs.lib.fileset.fileFilter (f: f.hasExt "blood") ./core;
         };
         nativeBuildInputs = [ blood pkgs.llvmPackages.clang-unwrapped pkgs.lld ];
         BLOOD_CC = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
         buildPhase = ''
           runHook preBuild
           export HOME="$TMPDIR"
-          blood build . --release --opt z --target wasm32-unknown-unknown --emit cdylib -o rosu_blood.wasm
+          blood build . --release --opt z --target wasm32-unknown-unknown --emit cdylib -o mappu_core.wasm
           runHook postBuild
         '';
         installPhase = ''
           runHook preInstall
-          install -D rosu_blood.wasm "$out/lib/rosu_blood.wasm"
+          install -D mappu_core.wasm "$out/lib/mappu_core.wasm"
           runHook postInstall
         '';
       };
@@ -148,18 +148,18 @@
         text = ''
           export LD_LIBRARY_PATH="${libs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYTHONNOUSERSITE=1
-          export ROSU_BLOOD_LIB="''${ROSU_BLOOD_LIB:-${rosuBloodLib}}"
+          export MAPPU_CORE_LIB="''${MAPPU_CORE_LIB:-${mappuCoreLib}}"
           # A checkout already on PYTHONPATH (the dev shell) wins over the packaged copy.
           export PYTHONPATH="''${PYTHONPATH:+$PYTHONPATH:}${src}:${muscriptor}"
           exec python -m mappu "$@"
         '';
       };
     in {
-      packages.${system} = { default = launcher; inherit lazer blood; rosu-blood = rosuBlood; rosu-blood-wasm = rosuBloodWasm; };
+      packages.${system} = { default = launcher; inherit lazer blood; mappu-core = mappuCore; mappu-core-wasm = mappuCoreWasm; };
       devShells.${system}.default = pkgs.mkShell {
         packages = [ launcher lazer env pkgs.uv pkgs.ffmpeg_7 pkgs.openssl blood pkgs.lld ];
         LD_LIBRARY_PATH = libs;
-        ROSU_BLOOD_LIB = rosuBloodLib;
+        MAPPU_CORE_LIB = mappuCoreLib;
         BLOOD_CC = bloodCC;
         PYTHONPATH = "${muscriptor}";
         shellHook = ''
@@ -173,7 +173,7 @@
       checks.${system}.smoke = pkgs.runCommand "mappu-smoke" {
         nativeBuildInputs = [ launcher env pkgs.ffmpeg_7 ];
         LD_LIBRARY_PATH = libs;
-        ROSU_BLOOD_LIB = rosuBloodLib;
+        MAPPU_CORE_LIB = mappuCoreLib;
       } ''
         export HOME="$TMPDIR"
         python -c 'import torch; assert torch.version.cuda == "12.8"; assert torch.backends.cudnn.is_available(); print(torch.ones(2).sum())'

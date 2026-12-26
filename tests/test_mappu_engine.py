@@ -476,7 +476,7 @@ class TestMappuEngine(unittest.TestCase):
         import sys
         import types
         from unittest.mock import patch
-        from mappu.beatmap import rosu_blood
+        from mappu import core as mappu_core
         from mappu.beatmap.metrics import compute_beatmap_metrics
         from mappu.engine.pipeline import select_torch_device
 
@@ -489,7 +489,7 @@ class TestMappuEngine(unittest.TestCase):
             with patch.object(torch.backends, "mps", fake_no_mps, create=True):
                 self.assertEqual(select_torch_device("auto").type, "cpu")
 
-        # Simulate Windows/macOS where Blood librosu_blood.so cannot load -> falls back to rosu_pp_py
+        # Simulate Windows/macOS where Blood libmappu_core.so cannot load -> falls back to rosu_pp_py
         fake_mod = types.ModuleType("rosu_pp_py")
 
         class _FakeBeatmap:
@@ -525,9 +525,9 @@ class TestMappuEngine(unittest.TestCase):
         fake_mod.Performance = _FakePerf
         fake_mod.GameMode = types.SimpleNamespace(Osu=0)
 
-        with patch.object(rosu_blood, "_library", side_effect=ImportError("no linux .so on win32")):
+        with patch.object(mappu_core, "_library", side_effect=ImportError("no linux .so on win32")):
             with patch.dict(sys.modules, {"rosu_pp_py": fake_mod}):
-                self.assertEqual(rosu_blood.active_backend(), "rosu-pp-py")
+                self.assertEqual(mappu_core.active_backend(), "rosu-pp-py")
                 m = compute_beatmap_metrics(content=_make_synthetic_osu(), lazer=True)
                 self.assertIsNotNone(m)
                 self.assertAlmostEqual(m.stars, 5.42)

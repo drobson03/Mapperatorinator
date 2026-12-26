@@ -7,8 +7,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export HF_HOME="${HF_HOME:-/workspace/hf-cache}"
 mkdir -p "$HF_HOME"
 
-if [ -z "${ROSU_BLOOD_LIB:-}" ] && [ -f "$REPO_ROOT/mappu/beatmap/librosu_blood.so" ]; then
-  export ROSU_BLOOD_LIB="$REPO_ROOT/mappu/beatmap/librosu_blood.so"
+if [ -z "${MAPPU_CORE_LIB:-}" ] && [ -f "$REPO_ROOT/mappu/core/libmappu_core.so" ]; then
+  export MAPPU_CORE_LIB="$REPO_ROOT/mappu/core/libmappu_core.so"
 fi
 
 if ! command -v ffmpeg >/dev/null 2>&1; then
@@ -47,7 +47,7 @@ fi
 
 PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
 import shutil, torch
-from mappu.beatmap import rosu_blood
+from mappu import core as mappu_core
 
 sample_osu = """osu file format v14
 [General]
@@ -67,11 +67,11 @@ SliderTickRate:1
 128,192,667,1,0,0:0:0:0:
 384,192,1000,1,0,0:0:0:0:
 """
-lib_path = rosu_blood.resolve_library_path()
-rating = rosu_blood.rate_beatmap(sample_osu, lazer=True)[0]
+lib_path = mappu_core.resolve_library_path()
+rating = mappu_core.rate_beatmap(sample_osu, lazer=True)[0]
 print(f"[Bootstrap] torch={torch.__version__} cuda={torch.cuda.is_available()} "
       f"muon={hasattr(torch.optim, 'Muon')} ffmpeg={shutil.which('ffmpeg')}")
-print(f"[Bootstrap] rosu_blood={lib_path} fields={rosu_blood._library().rosu_blood_fields()} "
+print(f"[Bootstrap] mappu_core={lib_path} fields={mappu_core._library().mappu_rate_fields()} "
       f"smoke_sr={rating.stars:.3f}* aim={rating.aim:.3f} speed={rating.speed:.3f}")
 if torch.cuda.is_available():
     print(f"[Bootstrap] gpu={torch.cuda.get_device_name(0)} "

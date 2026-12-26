@@ -70,7 +70,7 @@ export async function generateBeatmapInWorker(
 
   const worker = getWorker();
   const id = nextRequestId++;
-  const wasmUrl = new URL("/rosu_blood.wasm", window.location.origin).href;
+  const wasmUrl = new URL("/mappu_core.wasm", window.location.origin).href;
 
   const input: WorkerGenerateInput = {
     precision: req.precision,

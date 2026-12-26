@@ -38,15 +38,16 @@ To update Python dependencies, edit `pyproject.toml`, run `uv lock` in the
 development shell and rebuild with `nix build`.
 Slider is pinned to the upstream author's fork.
 
-Star ratings and PP come from `rosu-pp/rosu-pp-blood`, a port of the osu!standard
-part of rosu-pp to [Blood](https://blood-lang.org/). It rates a perfect play with
-no mods or HD, at any clock rate. The flake builds it with a pinned Blood 0.0.19
-and passes the library to Python in `ROSU_BLOOD_LIB`. To try a change to it,
-build it inside `nix develop` and point the variable at your copy:
+Star ratings, PP, and shared beatmap physics/scoring come from `core/` (`mappu_core`),
+written in [Blood](https://blood-lang.org/) (including the osu!standard port of rosu-pp).
+The flake builds both the native shared library (`mappu-core` -> `libmappu_core.so`, passed
+via `MAPPU_CORE_LIB`) and the zero-import browser WebAssembly module (`mappu-core-wasm` ->
+`mappu_core.wasm`). To try a change to it, build inside `nix develop` and point `MAPPU_CORE_LIB`
+at your copy:
 
 ```sh
-(cd rosu-pp/rosu-pp-blood && blood test && blood build . --emit cdylib -o librosu_blood.so)
-export ROSU_BLOOD_LIB="$PWD/rosu-pp/rosu-pp-blood/librosu_blood.so"
+(cd core && blood test && blood build . --emit cdylib -o libmappu_core.so)
+export MAPPU_CORE_LIB="$PWD/core/libmappu_core.so"
 python -m unittest discover -s tests -p "test_rosu*.py"
 ```
 

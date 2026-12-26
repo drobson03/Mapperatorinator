@@ -1,5 +1,5 @@
 /// Turns per-object difficulty into one number per skill.
-namespace rosu
+namespace mappu_core
 
 const AIM_DECAY_WEIGHT: f64 = 0.9
 const SECTION: f64 = 400.0

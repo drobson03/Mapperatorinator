@@ -7,7 +7,7 @@ import warnings
 
 from typing import Optional
 
-from mappu.beatmap import rosu_blood
+from mappu import core as mappu_core
 
 
 # (CS, AR, OD, HP, SV) used when a beatmap or the user leaves a parameter unset.
@@ -58,11 +58,11 @@ def compute_beatmap_metrics(
     try:
         osu = Path(path).read_bytes() if path is not None else content
         rates = SPEED_RATIOS if compute_speeds else (1.0,)
-        by_speed = rosu_blood.rate_beatmap(osu, clock_rates=rates, lazer=lazer)
+        by_speed = mappu_core.rate_beatmap(osu, clock_rates=rates, lazer=lazer)
     except ImportError as e:
         warnings.warn(f"No star ratings or PP: {e}", RuntimeWarning, stacklevel=2)
         return None
-    except (rosu_blood.RosuError, OSError):
+    except (mappu_core.RosuError, OSError):
         return None
 
     base = by_speed[rates.index(1.0)]
@@ -344,7 +344,7 @@ def calculate_difficulty(
         else:
             raise ValueError("Either 'content' or 'path' must be provided")
 
-        [rating] = rosu_blood.rate_beatmap(osu, clock_rates=(float(speed),))
+        [rating] = mappu_core.rate_beatmap(osu, clock_rates=(float(speed),))
         return round(rating.stars, 2)
     except Exception as e:
         source = path if path is not None else "<content>"

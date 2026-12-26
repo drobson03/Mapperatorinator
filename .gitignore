@@ -11,8 +11,9 @@ test_inference_mai_mod.py
 *.lck
 .env
 .vscode
-/rosu-pp/rosu-pp-blood/.blood/
-/rosu-pp/rosu-pp-blood/*.so
+/core/.blood/
+/core/*.so
+/core/*.wasm
 web/node_modules/
 web/dist/
 web/.alchemy/

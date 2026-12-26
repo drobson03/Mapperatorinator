@@ -2,7 +2,7 @@
 ///
 /// Everything rosu-pp does for misses, dropped combo and imperfect hits is left out: with
 /// neither, those factors are exactly 1.
-namespace rosu
+namespace mappu_core
 
 @derive(Copy)
 pub struct Performance {

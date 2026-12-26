@@ -2,7 +2,7 @@
 ///
 /// `d` holds every difficulty object and `i` is the one being looked at. Only the forms the
 /// star rating needs are here: rosu-pp also rates aim without sliders, for scores with misses.
-namespace rosu
+namespace mappu_core
 
 const DEGREE: f64 = std.f64.PI / 180.0
 

@@ -1,10 +1,10 @@
 Package {
-    name: "rosu"
+    name: "mappu_core"
     version: "0.1.0"
     ffi: Ffi {
         symbols: [
-            "rosu_blood_calculate",
-            "rosu_blood_fields",
+            "mappu_rate_beatmap",
+            "mappu_rate_fields",
             "mappu_encode_cursor_state",
             "mappu_valid_polar_masks",
             "mappu_valid_slider_exit_mask",

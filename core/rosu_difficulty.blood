@@ -2,7 +2,7 @@
 ///
 /// Distances are scaled so that a circle has radius 50, and times are divided by the clock
 /// rate, except where a name says `raw`.
-namespace rosu
+namespace mappu_core
 
 const RADIUS: f64 = 50.0
 const DIAMETER: f64 = 100.0

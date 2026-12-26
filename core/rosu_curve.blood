@@ -1,5 +1,5 @@
 /// Slider paths: anchors to a polyline, and the running length along it.
-namespace rosu
+namespace mappu_core
 
 const BEZIER_TOLERANCE: f32 = 0.25
 const ARC_TOLERANCE: f32 = 0.1

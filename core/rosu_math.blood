@@ -1,5 +1,5 @@
 /// Shared float helpers. Each one keeps the operation order of its Rust (and C#) original.
-namespace rosu
+namespace mappu_core
 
 const EPS: f64 = std.f64.EPSILON
 

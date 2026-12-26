@@ -21,12 +21,12 @@ COMMANDS = {
 def cuda_check():
     import shutil
     import torch
-    from mappu.beatmap import rosu_blood
+    from mappu import core as mappu_core
     from mappu.engine.pipeline import select_torch_device
 
     dev = select_torch_device("auto")
     print(f"PyTorch {torch.__version__}, CUDA {torch.version.cuda}, selected device: {dev}", flush=True)
-    print(f"rosu-pp backend: {rosu_blood.active_backend()}, ffmpeg: {shutil.which('ffmpeg') or 'missing'}", flush=True)
+    print(f"mappu_core backend: {mappu_core.active_backend()}, ffmpeg: {shutil.which('ffmpeg') or 'missing'}", flush=True)
     if dev.type == "cuda":
         torch.cuda.init()
         print(torch.cuda.get_device_name())

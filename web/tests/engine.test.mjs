@@ -9,7 +9,7 @@ import {
   detectAudioRedlines,
   sampleSpec3TapFloat,
 } from "../src/engine/audioSpec.ts";
-import { createBloodCoreFromBytes } from "../src/engine/rosuWasm.ts";
+import { createMappuCoreFromBytes } from "../src/engine/mappuCore.ts";
 import {
   buildBeatGridFromRedlines,
   buildGlobalCond,
@@ -22,9 +22,9 @@ import { encodeTagNames, hashMapperId, STD_TAG_NAMES } from "../src/engine/tags.
 import { buildPlayfieldShapes } from "../src/playfield.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const wasmPath = path.resolve(__dirname, "../public/rosu_blood.wasm");
+const wasmPath = path.resolve(__dirname, "../public/mappu_core.wasm");
 
-const core = await createBloodCoreFromBytes(fs.readFileSync(wasmPath));
+const core = await createMappuCoreFromBytes(fs.readFileSync(wasmPath));
 
 // 1. Canonical tag count & BLAKE2b mapper ID parity with Python `mappu.placement.styles`
 assert.equal(STD_TAG_NAMES.length, 79);

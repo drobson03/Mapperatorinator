@@ -13,7 +13,7 @@ import {
   type Redline,
   type TimingTableEntry,
 } from "./audioSpec.ts";
-import { loadBloodCore, type BloodRating } from "./rosuWasm.ts";
+import { loadMappuCore, type BeatmapRating } from "./mappuCore.ts";
 import {
   ANGLE_VOCAB,
   CHORD_RATIO_VOCAB,
@@ -107,7 +107,7 @@ export interface GenerationResult {
   readonly durationMs: number;
   readonly redlines: readonly Redline[];
   readonly events: readonly GeneratedEvent[];
-  readonly rating: BloodRating;
+  readonly rating: BeatmapRating;
   readonly bestCandidate: number;
   readonly totalCandidates: number;
   readonly elapsedSec: number;
@@ -472,8 +472,8 @@ export async function runBeatmapGeneration(
     if (signal?.aborted) throw new DOMException("Generation cancelled", "AbortError");
   };
 
-  // 1. Load ONNX sessions + unified Blood WASM core in parallel
-  const corePromise = loadBloodCore(input.wasmUrl ?? "/rosu_blood.wasm");
+  // 1. Load ONNX sessions + unified Mappu Core WASM in parallel
+  const corePromise = loadMappuCore(input.wasmUrl ?? "/mappu_core.wasm");
   const sessions = await ensureSessions(input.precision, onProgress, signal);
   const core = await corePromise;
   checkAbort();
@@ -1071,7 +1071,7 @@ export async function runBeatmapGeneration(
   let bestIdx = 0;
   let bestOsu = "";
   let bestEvents: GeneratedEvent[] = [];
-  let bestRating: BloodRating | null = null;
+  let bestRating: BeatmapRating | null = null;
 
   for (let k = 0; k < K; k++) {
     if (allEvents[k].length < 8) continue;

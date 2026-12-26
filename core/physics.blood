@@ -1,8 +1,8 @@
 /// Unified Mappu beatmap physics, polar-flow codec, slider geometry, and Best-of-K scoring.
 ///
-/// Compiled once into both native `librosu_blood.so` (Python CLI/training) and
-/// `rosu_blood.wasm` (browser Web Worker) so Python and TypeScript share one source of truth.
-namespace rosu
+/// Compiled once into both native `libmappu_core.so` (Python CLI/training) and
+/// `mappu_core.wasm` (browser Web Worker) so Python and TypeScript share one source of truth.
+namespace mappu_core
 
 const MAPPU_PLAYFIELD_W: f64 = 512.0
 const MAPPU_PLAYFIELD_H: f64 = 384.0
@@ -603,7 +603,7 @@ fn reconstruct_slider_anchors_impl(
 /// Rate a candidate `.osu` file with Blood `rosu-pp` AND compute Best-of-K selection score in one call.
 ///
 /// Writes `MAPPU_SCORE_FIELDS` (22) `f64`s to `out_fields`:
-///   - `0..20`: exact `rosu_blood_calculate` fields at `1.0x` rate
+///   - `0..20`: exact `mappu_rate_beatmap` fields at `1.0x` rate
 ///   - `20`: consecutive-object 1R overlap ratio (`ov1r`, excluding stacks `< 2 px`)
 ///   - `21`: composite Best-of-K loss (`|stars - target_sr| + spike_pen + stack_pen`)
 @export("mappu_score_candidate")

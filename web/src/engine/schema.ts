@@ -1,13 +1,13 @@
 /** Beat-grid builder, token tables, and .osu / .osz serializer.
  *
  * All physics masks, cursor-state encoding, slider curve decoding/reconstruction,
- * and Best-of-K scoring delegate directly to the unified Blood WASM core (`BloodCore`),
- * sharing one implementation with Python (`rosu-pp/rosu-pp-blood/mappu_core.blood`).
+ * and Best-of-K scoring delegate directly to `MappuCore` (`mappu_core.wasm`),
+ * sharing one Blood implementation with Python (`core/physics.blood`).
  */
 
 import { zipSync, strToU8 } from "fflate";
 import type { Redline, TimingTableEntry } from "./audioSpec.ts";
-import type { BloodCore } from "./rosuWasm.ts";
+import type { MappuCore } from "./mappuCore.ts";
 
 export const PLAYFIELD_W = 512.0;
 export const PLAYFIELD_H = 384.0;
@@ -270,7 +270,7 @@ export interface DecodeOsuOptions {
 }
 
 export function decodeToOsu(
-  core: BloodCore,
+  core: MappuCore,
   slotTimeMs: Float32Array,
   redlines: readonly Redline[],
   events: readonly GeneratedEvent[],

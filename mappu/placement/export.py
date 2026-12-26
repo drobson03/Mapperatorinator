@@ -9,7 +9,7 @@ import zipfile
 
 import numpy as np
 
-from mappu.beatmap.rosu_blood import blood_reconstruct_slider_anchors
+from mappu.core import blood_reconstruct_slider_anchors
 from mappu.inference.postprocessor import Postprocessor
 from mappu.inference.slider_path import SliderPath
 from mappu.placement.schema import (

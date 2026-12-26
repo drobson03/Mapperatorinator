@@ -1,8 +1,10 @@
-/// osu!standard star rating and performance points, ported from the Rust rosu-pp next door.
+/// Unified Mappu native/WASM core: osu!standard star rating & PP (`rosu-pp` Blood port)
+/// plus polar-flow physics masks, slider geometry, and Best-of-K candidate scoring.
 ///
-/// The library has one C function. `mappu/beatmap/rosu_blood.py` is its caller, and
-/// `FIELDS` there must match `write_fields` here.
-namespace rosu
+/// Compiled once into both `libmappu_core.so` (`mappu/core/`) and `mappu_core.wasm`
+/// (`web/public/mappu_core.wasm`). `FIELDS` here must match `mappu/core/__init__.py`
+/// and `web/src/engine/mappuCore.ts`.
+namespace mappu_core
 
 const FIELDS: u64 = 20
 
@@ -16,8 +18,8 @@ const BAD_ARGUMENTS: i32 = 3
 ///
 /// Never returns 0 itself: a trap in a Blood library makes the call return 0, so that is how
 /// the caller tells a crash from a result.
-@export("rosu_blood_calculate")
-pub fn rosu_blood_calculate(text: [u8], lazer: i32, hidden: i32, rates: [f64], mut out: [f64]) -> i32 {
+@export("mappu_rate_beatmap")
+pub fn mappu_rate_beatmap(text: [u8], lazer: i32, hidden: i32, rates: [f64], mut out: [f64]) -> i32 {
     calculate(text, lazer != 0, hidden != 0, rates, mut out)
 }
 
@@ -44,8 +46,8 @@ fn calculate(text: [u8], lazer: bool, hidden: bool, rates: [f64], mut out: [f64]
 }
 
 /// `FIELDS`, so that the caller can check it was built against the same layout.
-@export("rosu_blood_fields")
-pub fn rosu_blood_fields() -> u64 { FIELDS }
+@export("mappu_rate_fields")
+pub fn mappu_rate_fields() -> u64 { FIELDS }
 
 priv fn mean(xs: Vec<f64>) -> f64 {
     if xs.len() == 0 { return 0.0 }

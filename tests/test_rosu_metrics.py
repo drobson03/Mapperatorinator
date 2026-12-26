@@ -16,7 +16,7 @@ from mappu.rl.grpo import (
     update,
 )
 from mappu.beatmap.metrics import SPEED_RATIOS, compute_beatmap_metrics, compute_window_metrics, format_beatmap_metrics, hits_to_osu_content, sr_pp_reward
-from mappu.beatmap.rosu_blood import rate_beatmap
+from mappu.core import rate_beatmap
 from test_grpo import tiny_base
 from mappu.rl.checkpoint import load_or_init_model
 from mappu.rl.data import load_config

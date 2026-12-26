@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional as F
 
 from mappu.beatmap.metrics import compute_beatmap_metrics, osu_content_stack_metrics
-from mappu.beatmap.rosu_blood import blood_score_candidate
+from mappu.core import blood_score_candidate
 from mappu.engine.model import MappuModel
 from mappu.engine.schema import (
     ANGLE_VOCAB,

@@ -564,7 +564,7 @@ export const App = Html.component({
         ),
         h.div.class("topbar-meta").children(
           h.span.class(gpuBadgeClass).children(gpuBadgeText),
-          h.span.class("badge").children("Blood rosu-pp WASM"),
+          h.span.class("badge").children("Mappu Core WASM"),
           h.a
             .class("badge")
             .attrs({ href: "https://github.com/drobson03/mappu", target: "_blank", rel: "noreferrer" })
@@ -991,10 +991,10 @@ export const App = Html.component({
                 ),
               ),
               h.div.class("step-box").children(
-                h.div.class("step-num").children("Stage 2 · Blood WASM"),
-                h.div.class("step-title").children("Exact rosu-pp Selection"),
+                h.div.class("step-num").children("Stage 2 · Mappu Core WASM"),
+                h.div.class("step-title").children("Exact rosu-pp & Physics"),
                 h.p.class("step-desc").children(
-                  "A 190 KB zero-import Blood WebAssembly module rates every candidate locally and picks the map with the closest star rating and cleanest geometry.",
+                  "A 203 KB zero-import Blood WebAssembly core (`mappu_core.wasm`) drives physics masks, slider geometry, and exact rosu-pp Best-of-K selection in a Web Worker.",
                 ),
               ),
               h.div.class("step-box").children(

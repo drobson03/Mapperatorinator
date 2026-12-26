@@ -46,7 +46,7 @@ mappu = [
   "configs/**/*.yaml",
   "inference/template.osu",
   "rl/rlhf_ui.html",
-  "beatmap/librosu_blood.so",
+  "core/libmappu_core.so",
 ]
 
 [tool.uv]

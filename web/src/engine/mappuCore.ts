@@ -1,6 +1,6 @@
-/** Same-origin zero-import Blood `rosu-pp` + unified Mappu physics/slider/scoring WASM bindings (`rosu_blood.wasm`). */
+/** Same-origin zero-import Mappu Core WASM bindings (`mappu_core.wasm`, built from `core/`). */
 
-export interface BloodRating {
+export interface BeatmapRating {
   readonly stars: number;
   readonly aim: number;
   readonly speed: number;
@@ -23,19 +23,19 @@ export interface BloodRating {
   readonly aimDifficultSliderCount: number;
 }
 
-export interface BloodCandidateScore {
-  readonly rating: BloodRating;
+export interface CandidateScore {
+  readonly rating: BeatmapRating;
   readonly consecOverlap: number;
   readonly score: number;
 }
 
-export interface BloodWasmExports {
+export interface MappuCoreExports {
   readonly memory: WebAssembly.Memory;
   readonly __wasm_call_ctors?: () => void;
   readonly blood_alloc: (size: number, align: number) => number;
   readonly blood_free: (ptr: number, size: number) => void;
-  readonly rosu_blood_fields: () => bigint;
-  readonly rosu_blood_calculate: (
+  readonly mappu_rate_fields: () => bigint;
+  readonly mappu_rate_beatmap: (
     textPtr: number,
     textLen: number,
     lazer: number,
@@ -125,7 +125,7 @@ const CURSOR_STATE_DIM = 46;
 const DIST_VOCAB = 96;
 const ANGLE_VOCAB = 72;
 
-function unpackRating(vals: Float64Array, offset = 0): BloodRating {
+function unpackRating(vals: Float64Array, offset = 0): BeatmapRating {
   return {
     stars: vals[offset + 0],
     aim: vals[offset + 1],
@@ -150,9 +150,9 @@ function unpackRating(vals: Float64Array, offset = 0): BloodRating {
   };
 }
 
-/** Persistent handle to the unified Blood WASM core with reusable zero-churn scratch buffers. */
-export class BloodCore {
-  readonly exports: BloodWasmExports;
+/** Persistent handle to `mappu_core.wasm` with reusable zero-churn scratch buffers. */
+export class MappuCore {
+  readonly exports: MappuCoreExports;
   private readonly encoder = new TextEncoder();
 
   // Reusable scratch buffers in WASM linear memory (zero per-step alloc/free overhead)
@@ -166,7 +166,7 @@ export class BloodCore {
   private readonly anchorsOutPtr: number;
   private readonly scoreOutPtr: number;
 
-  constructor(ex: BloodWasmExports) {
+  constructor(ex: MappuCoreExports) {
     this.exports = ex;
     this.cursorStatePtr = ex.blood_alloc(CURSOR_STATE_DIM * 4, 4);
     this.distMaskPtr = ex.blood_alloc(DIST_VOCAB, 1);
@@ -349,7 +349,7 @@ export class BloodCore {
     targetSr: number,
     circleSize: number,
     lazer = true,
-  ): BloodCandidateScore {
+  ): CandidateScore {
     const bytes = typeof osuText === "string" ? this.encoder.encode(osuText) : osuText;
     const textPtr = this.exports.blood_alloc(Math.max(1, bytes.length), 1);
     try {
@@ -378,41 +378,41 @@ export class BloodCore {
   rateBeatmap(
     osuText: string | Uint8Array,
     options?: { readonly clockRates?: readonly number[]; readonly lazer?: boolean; readonly hidden?: boolean },
-  ): BloodRating[] {
+  ): BeatmapRating[] {
     return rateBeatmapWithExports(this.exports, osuText, options);
   }
 }
 
-export async function createBloodCoreFromBytes(bytes: BufferSource): Promise<BloodCore> {
+export async function createMappuCoreFromBytes(bytes: BufferSource): Promise<MappuCore> {
   const { instance } = await WebAssembly.instantiate(bytes, {});
-  const ex = instance.exports as unknown as BloodWasmExports;
+  const ex = instance.exports as unknown as MappuCoreExports;
   if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
-  const fields = Number(ex.rosu_blood_fields());
+  const fields = Number(ex.mappu_rate_fields());
   if (fields !== N_FIELDS) {
-    throw new Error(`Unexpected rosu_blood_fields=${fields} (expected ${N_FIELDS})`);
+    throw new Error(`Unexpected mappu_rate_fields=${fields} (expected ${N_FIELDS})`);
   }
-  return new BloodCore(ex);
+  return new MappuCore(ex);
 }
 
-let cachedCore: Promise<BloodCore> | null = null;
+let cachedCore: Promise<MappuCore> | null = null;
 
-export function loadBloodCore(url = "/rosu_blood.wasm"): Promise<BloodCore> {
+export function loadMappuCore(url = "/mappu_core.wasm"): Promise<MappuCore> {
   if (!cachedCore) {
     cachedCore = (async () => {
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
       const bytes = await resp.arrayBuffer();
-      return createBloodCoreFromBytes(bytes);
+      return createMappuCoreFromBytes(bytes);
     })();
   }
   return cachedCore;
 }
 
 export function rateBeatmapWithExports(
-  ex: BloodWasmExports,
+  ex: MappuCoreExports,
   osuText: string | Uint8Array,
   options?: { readonly clockRates?: readonly number[]; readonly lazer?: boolean; readonly hidden?: boolean },
-): BloodRating[] {
+): BeatmapRating[] {
   const bytes = typeof osuText === "string" ? new TextEncoder().encode(osuText) : osuText;
   const rates = options?.clockRates ?? [1.0];
   const lazer = (options?.lazer ?? true) ? 1 : 0;
@@ -424,7 +424,7 @@ export function rateBeatmapWithExports(
   try {
     new Uint8Array(ex.memory.buffer, textPtr, bytes.length).set(bytes);
     new Float64Array(ex.memory.buffer, ratesPtr, rates.length).set(rates);
-    const status = ex.rosu_blood_calculate(
+    const status = ex.mappu_rate_beatmap(
       textPtr,
       bytes.length,
       lazer,
@@ -435,10 +435,10 @@ export function rateBeatmapWithExports(
       rates.length * N_FIELDS,
     );
     if (status !== 1) {
-      throw new Error(`rosu_blood_calculate returned status ${status}`);
+      throw new Error(`mappu_rate_beatmap returned status ${status}`);
     }
     const vals = new Float64Array(ex.memory.buffer, outPtr, rates.length * N_FIELDS);
-    const out: BloodRating[] = [];
+    const out: BeatmapRating[] = [];
     for (let i = 0; i < rates.length; i++) {
       out.push(unpackRating(vals, i * N_FIELDS));
     }

@@ -1,5 +1,5 @@
 /// Hit objects with their timing and slider geometry worked out, and stacking.
-namespace rosu
+namespace mappu_core
 
 const STACK_DISTANCE: f32 = 3.0
 const TAIL_LENIENCY: f64 = 36.0

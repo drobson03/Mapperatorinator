@@ -8,7 +8,7 @@ from typing import Sequence
 import numpy as np
 from slider import Beatmap, Circle, Slider, Spinner
 
-from mappu.beatmap.rosu_blood import (
+from mappu.core import (
     blood_advance_slider_cursor,
     blood_decode_slider_curve,
     blood_encode_cursor_state,

@@ -2,7 +2,7 @@
 ///
 /// Reading and rhythm look at a window of objects around each object. What such a window needs
 /// is kept here in columns, so that `f64x4` loops can go through it four objects at a time.
-namespace rosu
+namespace mappu_core
 
 /// Unused entries on both sides of every column, so that a group of four may stick out of the
 /// map. They are chosen to add nothing to any sum.

@@ -32,7 +32,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from mappu.beatmap import rosu_blood
+from mappu import core as mappu_core
 from mappu.beatmap.metrics import compute_beatmap_metrics
 from mappu.dataset.metadata import get_web_submitted_date
 from mappu.engine.data import (
@@ -69,7 +69,7 @@ _AUDIO_EXTS = (".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus")
 
 def _rosu_available() -> bool:
     try:
-        rosu_blood._library()
+        mappu_core._library()
         return True
     except ImportError:
         return False
@@ -320,8 +320,8 @@ def extract_web_shards(
 
     if use_rosu and not _rosu_available():
         raise RuntimeError(
-            "Blood rosu-pp (librosu_blood.so) failed to load; refusing to fall back to stale HF metadata. "
-            "Ensure mappu/beatmap/librosu_blood.so is present or set ROSU_BLOOD_LIB "
+            "Mappu Blood core (libmappu_core.so) failed to load; refusing to fall back to stale HF metadata. "
+            "Ensure mappu/core/libmappu_core.so is present or set MAPPU_CORE_LIB "
             "(or pass --no-use-rosu explicitly)."
         )
 
