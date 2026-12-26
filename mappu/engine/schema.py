@@ -8,6 +8,13 @@ from typing import Sequence
 import numpy as np
 from slider import Beatmap, Circle, Slider, Spinner
 
+from mappu.beatmap.rosu_blood import (
+    blood_advance_slider_cursor,
+    blood_decode_slider_curve,
+    blood_encode_cursor_state,
+    blood_valid_polar_masks,
+    blood_valid_slider_exit_mask,
+)
 from mappu.placement.export import reconstruct_slider_curve
 from mappu.placement.schema import (
     GLOBAL_COND_DIM,
@@ -160,6 +167,9 @@ def encode_cursor_state(
     prev_dist_px: float = 0.0,
 ) -> np.ndarray:
     """Build explicit 46-dim physical cursor state feature vector."""
+    res = blood_encode_cursor_state(ex, ey, theta, prev_kind, prev_odd_rep, prev_dist_px)
+    if res is not None:
+        return res
     nx = (ex - 256.0) / 256.0
     ny = (ey - 192.0) / 192.0
     ct = math.cos(theta)
@@ -258,6 +268,11 @@ def decode_slider_local_curve(
     c2_perp_bin: int,
 ) -> tuple[np.ndarray, float]:
     """Decode slider local polar bins -> normalized `(u1, u2, u3)` of shape `(3, 2)` and exit tangent angle."""
+    res = blood_decode_slider_curve(
+        theta_in, exit_ang_bin, chord_ratio_bin, c1_along_bin, c1_perp_bin, c2_along_bin, c2_perp_bin
+    )
+    if res is not None:
+        return res
     chord_ang = wrap_angle(theta_in + dequantize_angle(exit_ang_bin, 0.0))
     ux, uy = math.cos(chord_ang), math.sin(chord_ang)
     px, py = -uy, ux  # perpendicular left
@@ -288,6 +303,9 @@ def advance_slider_cursor(
     theta_in: float,
 ) -> tuple[float, float, float]:
     """Compute exact physical `(end_x, end_y, exit_theta)` after completing a slider."""
+    res = blood_advance_slider_cursor(hx, hy, u_vec, pixel_length, repeats, theta_in)
+    if res is not None:
+        return res
     scale = max(float(pixel_length), MIN_SLIDER_SCALE_PX)
     u = np.asarray(u_vec, dtype=np.float64).reshape(3, 2)
     if int(repeats) % 2 == 1:
@@ -322,6 +340,9 @@ def compute_valid_polar_masks(
     - When `apply_physics=True`, masks impossible slider-tail teleports, >325 px fast cross-screen jumps,
       and acute high-speed 180° snaps directly in logit space.
     """
+    res = blood_valid_polar_masks(ex, ey, theta, dt_tail_ms, prev_was_slider, margin, apply_physics)
+    if res is not None:
+        return res
     ang_abs = theta + ANGLE_BIN_CENTERS[None, :]     # (1, 72)
     dist = DIST_BIN_CENTERS[:, None]                 # (96, 1)
     hx = ex + dist * np.cos(ang_abs)                 # (96, 72)
@@ -368,6 +389,9 @@ def compute_valid_slider_exit_mask(
     margin: float = 12.0,
 ) -> np.ndarray:
     """Boolean mask `(72,)` of slider exit angles whose chord stays comfortably in-bounds."""
+    res = blood_valid_slider_exit_mask(hx, hy, theta_in, pixel_length, margin)
+    if res is not None:
+        return res
     ang_abs = theta_in + ANGLE_BIN_CENTERS
     # Check at 0.85 * pixel_length so slightly curved sliders also remain cleanly inside playfield
     check_len = max(16.0, float(pixel_length) * 0.88)

@@ -1,0 +1,675 @@
+/// Unified Mappu beatmap physics, polar-flow codec, slider geometry, and Best-of-K scoring.
+///
+/// Compiled once into both native `librosu_blood.so` (Python CLI/training) and
+/// `rosu_blood.wasm` (browser Web Worker) so Python and TypeScript share one source of truth.
+namespace rosu
+
+const MAPPU_PLAYFIELD_W: f64 = 512.0
+const MAPPU_PLAYFIELD_H: f64 = 384.0
+const MAPPU_MIN_SLIDER_PX: f64 = 16.0
+const MAPPU_HEAD_MARGIN: f64 = 8.0
+const MAPPU_CTRL_MARGIN: f64 = 4.0
+const MAPPU_LINEAR_DEV_PX: f64 = 2.5
+
+const MAPPU_DIST_VOCAB: u64 = 96
+const MAPPU_ANGLE_VOCAB: u64 = 72
+const MAPPU_CHORD_RATIO_VOCAB: i32 = 25
+const MAPPU_C_ALONG_VOCAB: i32 = 21
+const MAPPU_C_PERP_VOCAB: i32 = 33
+const MAPPU_CURSOR_STATE_DIM: u64 = 46
+const MAPPU_SCORE_FIELDS: u64 = 22
+
+priv fn mappu_wrap_angle(rad: f64) -> f64 {
+    let tau = 2.0 * std.f64.PI
+    let m = (rad + std.f64.PI) % tau
+    let pos = if m < 0.0 { m + tau } else { m }
+    pos - std.f64.PI
+}
+
+priv fn mappu_hypot(dx: f64, dy: f64) -> f64 {
+    (dx * dx + dy * dy).sqrt()
+}
+
+priv fn mappu_round_i32(x: f64) -> i32 {
+    if x >= 0.0 {
+        std.f64.floor(x + 0.5).to_i32()
+    } else {
+        std.f64.ceil(x - 0.5).to_i32()
+    }
+}
+
+priv fn mappu_dist_center(bin_idx: u64) -> f64 {
+    if bin_idx == 0 { return 0.0 }
+    let t = (bin_idx - 1).to_f64() / (MAPPU_DIST_VOCAB - 2).to_f64()
+    // Match float32-quantized table in schema.py
+    (5.0 + 455.0 * std.f64.pow(t, 1.45)).to_f32().to_f64()
+}
+
+priv fn mappu_angle_center(bin_idx: u64) -> f64 {
+    let step = (2.0 * std.f64.PI) / MAPPU_ANGLE_VOCAB.to_f64()
+    ((bin_idx.to_f64() - (MAPPU_ANGLE_VOCAB / 2).to_f64()) * step).to_f32().to_f64()
+}
+
+priv fn mappu_linspace_f32(lo: f64, hi: f64, n: i32, idx: i32) -> f64 {
+    let c = if idx < 0 { 0 } else if idx >= n { n - 1 } else { idx }
+    (lo + (hi - lo) * c.to_f64() / (n - 1).to_f64()).to_f32().to_f64()
+}
+
+/// Exact 46-dim physical cursor state vector matching `encode_cursor_state` in Python.
+@export("mappu_encode_cursor_state")
+pub fn mappu_encode_cursor_state(
+    ex: f64,
+    ey: f64,
+    theta: f64,
+    prev_kind: i32,
+    prev_odd_rep: i32,
+    prev_dist_px: f64,
+    mut out_state: [f32],
+) -> i32 {
+    encode_cursor_state_impl(ex, ey, theta, prev_kind, prev_odd_rep != 0, prev_dist_px, mut out_state)
+}
+
+fn encode_cursor_state_impl(
+    ex: f64,
+    ey: f64,
+    theta: f64,
+    prev_kind: i32,
+    prev_odd_rep: bool,
+    prev_dist_px: f64,
+    mut out: [f32],
+) -> i32 {
+    if out.len() != MAPPU_CURSOR_STATE_DIM { return BAD_ARGUMENTS }
+
+    let nx = (ex - 256.0) / 256.0
+    let ny = (ey - 192.0) / 192.0
+    let ct = std.f64.cos(theta)
+    let st = std.f64.sin(theta)
+
+    let cx = 256.0 - ex
+    let cy = 192.0 - ey
+
+    out[0] = nx.to_f32()
+    out[1] = ny.to_f32()
+    out[2] = ct.to_f32()
+    out[3] = st.to_f32()
+    out[4] = (ex / MAPPU_PLAYFIELD_W).to_f32()
+    out[5] = ((MAPPU_PLAYFIELD_W - ex) / MAPPU_PLAYFIELD_W).to_f32()
+    out[6] = (ey / MAPPU_PLAYFIELD_H).to_f32()
+    out[7] = ((MAPPU_PLAYFIELD_H - ey) / MAPPU_PLAYFIELD_H).to_f32()
+    out[8] = ((cx * ct + cy * st) / 256.0).to_f32()
+    out[9] = ((-cx * st + cy * ct) / 256.0).to_f32()
+    out[10] = (mappu_hypot(cx, cy) / 320.0).to_f32()
+
+    let pk = if prev_kind < 0 { 0 } else if prev_kind > 4 { 4 } else { prev_kind }
+    for i in 0..5 {
+        out[11 + i] = if i.to_i32() == pk { 1.0 } else { 0.0 }
+    }
+    out[16] = if prev_odd_rep { 1.0 } else { 0.0 }
+    let d_pos = fmax(0.0, prev_dist_px)
+    out[17] = (std.f64.ln(1.0 + d_pos) / 6.0).to_f32()
+
+    let freqs: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]
+    for i in 0..7 {
+        let px = nx * std.f64.PI * freqs[i]
+        let py = ny * std.f64.PI * freqs[i]
+        out[18 + i] = std.f64.sin(px).to_f32()
+        out[25 + i] = std.f64.cos(px).to_f32()
+        out[32 + i] = std.f64.sin(py).to_f32()
+        out[39 + i] = std.f64.cos(py).to_f32()
+    }
+    OK
+}
+
+/// Hard playfield + physics validity masks `(out_dist[96], out_pair[96 * 72])`.
+@export("mappu_valid_polar_masks")
+pub fn mappu_valid_polar_masks(
+    ex: f64,
+    ey: f64,
+    theta: f64,
+    dt_tail_ms: f64,
+    prev_was_slider: i32,
+    margin: f64,
+    apply_physics: i32,
+    mut out_dist: [u8],
+    mut out_pair: [u8],
+) -> i32 {
+    valid_polar_masks_impl(
+        ex, ey, theta, dt_tail_ms, prev_was_slider != 0, margin, apply_physics != 0,
+        mut out_dist, mut out_pair,
+    )
+}
+
+fn valid_polar_masks_impl(
+    ex: f64,
+    ey: f64,
+    theta: f64,
+    dt_tail_ms: f64,
+    prev_was_slider: bool,
+    margin: f64,
+    apply_physics: bool,
+    mut out_dist: [u8],
+    mut out_pair: [u8],
+) -> i32 {
+    if out_dist.len() != MAPPU_DIST_VOCAB || out_pair.len() != MAPPU_DIST_VOCAB * MAPPU_ANGLE_VOCAB {
+        return BAD_ARGUMENTS
+    }
+
+    let cos_a = Vec.filled<f64>(MAPPU_ANGLE_VOCAB, 0.0)
+    let sin_a = Vec.filled<f64>(MAPPU_ANGLE_VOCAB, 0.0)
+    let rel_deg = Vec.filled<f64>(MAPPU_ANGLE_VOCAB, 0.0)
+    for a in 0..MAPPU_ANGLE_VOCAB {
+        let ac = mappu_angle_center(a)
+        let ang_abs = theta + ac
+        cos_a[a] = std.f64.cos(ang_abs)
+        sin_a[a] = std.f64.sin(ang_abs)
+        rel_deg[a] = (ac * 180.0 / std.f64.PI).abs()
+    }
+
+    let in_bounds = Vec.filled<u8>(MAPPU_DIST_VOCAB * MAPPU_ANGLE_VOCAB, 0)
+    let stack_ok = ex >= 4.0 && ex <= MAPPU_PLAYFIELD_W - 4.0 && ey >= 4.0 && ey <= MAPPU_PLAYFIELD_H - 4.0
+    let dt = fmax(1.0, dt_tail_ms)
+    let max_slider_d = fmin(155.0, 1.55 * dt)
+
+    let any_valid = false
+    let any_ib = false
+
+    for d in 0..MAPPU_DIST_VOCAB {
+        let dist = mappu_dist_center(d)
+        let row = d * MAPPU_ANGLE_VOCAB
+        let phys_d_ok = if !apply_physics {
+            true
+        } else {
+            let ok1 = if prev_was_slider && dt <= 115.0 { dist <= max_slider_d } else { true }
+            let ok2 = if dt <= 230.0 { dist <= 325.0 } else { true }
+            ok1 && ok2
+        }
+        for a in 0..MAPPU_ANGLE_VOCAB {
+            let ib = if d == 0 && stack_ok {
+                true
+            } else {
+                let hx = ex + dist * cos_a[a]
+                let hy = ey + dist * sin_a[a]
+                hx >= margin && hx <= MAPPU_PLAYFIELD_W - margin && hy >= margin && hy <= MAPPU_PLAYFIELD_H - margin
+            }
+            if ib {
+                in_bounds[row + a] = 1
+                any_ib = true
+            }
+            let snap_bad = apply_physics && dt <= 120.0 && dist >= 28.0 && rel_deg[a] >= 145.0
+            let ok = ib && phys_d_ok && !snap_bad
+            out_pair[row + a] = if ok { 1 } else { 0 }
+            if ok { any_valid = true }
+        }
+    }
+
+    if !any_valid {
+        if any_ib {
+            for i in 0..(MAPPU_DIST_VOCAB * MAPPU_ANGLE_VOCAB) {
+                out_pair[i] = in_bounds[i]
+            }
+        } else {
+            for a in 0..MAPPU_ANGLE_VOCAB { out_pair[a] = 1 }
+        }
+    }
+
+    for d in 0..MAPPU_DIST_VOCAB {
+        let row = d * MAPPU_ANGLE_VOCAB
+        let row_ok: u8 = 0
+        for a in 0..MAPPU_ANGLE_VOCAB {
+            if out_pair[row + a] != 0 {
+                row_ok = 1
+                break
+            }
+        }
+        out_dist[d] = row_ok
+    }
+    OK
+}
+
+/// Boolean mask `[72]` of slider exit angles whose chord stays comfortably inside the playfield.
+@export("mappu_valid_slider_exit_mask")
+pub fn mappu_valid_slider_exit_mask(
+    hx: f64,
+    hy: f64,
+    theta_in: f64,
+    pixel_length: f64,
+    margin: f64,
+    mut out_mask: [u8],
+) -> i32 {
+    valid_slider_exit_mask_impl(hx, hy, theta_in, pixel_length, margin, mut out_mask)
+}
+
+fn valid_slider_exit_mask_impl(
+    hx: f64,
+    hy: f64,
+    theta_in: f64,
+    pixel_length: f64,
+    margin: f64,
+    mut out_mask: [u8],
+) -> i32 {
+    if out_mask.len() != MAPPU_ANGLE_VOCAB { return BAD_ARGUMENTS }
+
+    let check_len = fmax(16.0, pixel_length * 0.88)
+    let dists = Vec.filled<f64>(MAPPU_ANGLE_VOCAB, 0.0)
+    let any_ok = false
+
+    for a in 0..MAPPU_ANGLE_VOCAB {
+        let ang = theta_in + mappu_angle_center(a)
+        let tx = hx + check_len * std.f64.cos(ang)
+        let ty = hy + check_len * std.f64.sin(ang)
+        dists[a] = mappu_hypot(tx - 256.0, ty - 192.0)
+        if tx >= margin && tx <= MAPPU_PLAYFIELD_W - margin && ty >= margin && ty <= MAPPU_PLAYFIELD_H - margin {
+            out_mask[a] = 1
+            any_ok = true
+        } else {
+            out_mask[a] = 0
+        }
+    }
+
+    if !any_ok {
+        // Select the 8 exit angles closest to playfield center.
+        let used = Vec.filled<u8>(MAPPU_ANGLE_VOCAB, 0)
+        for _ in 0..8 {
+            let best_a: u64 = 0
+            let best_d: f64 = 1e30
+            for a in 0..MAPPU_ANGLE_VOCAB {
+                if used[a] == 0 && dists[a] < best_d {
+                    best_d = dists[a]
+                    best_a = a
+                }
+            }
+            used[best_a] = 1
+            out_mask[best_a] = 1
+        }
+    }
+    OK
+}
+
+/// Decode slider local polar bins -> `[u1x, u1y, u2x, u2y, u3x, u3y, exit_tangent]`.
+@export("mappu_decode_slider_curve")
+pub fn mappu_decode_slider_curve(
+    theta_in: f64,
+    exit_ang_bin: i32,
+    chord_ratio_bin: i32,
+    c1_along_bin: i32,
+    c1_perp_bin: i32,
+    c2_along_bin: i32,
+    c2_perp_bin: i32,
+    mut out_uvec: [f64],
+) -> i32 {
+    decode_slider_curve_impl(
+        theta_in, exit_ang_bin, chord_ratio_bin, c1_along_bin, c1_perp_bin, c2_along_bin, c2_perp_bin,
+        mut out_uvec,
+    )
+}
+
+fn decode_slider_curve_impl(
+    theta_in: f64,
+    exit_ang_bin: i32,
+    chord_ratio_bin: i32,
+    c1_along_bin: i32,
+    c1_perp_bin: i32,
+    c2_along_bin: i32,
+    c2_perp_bin: i32,
+    mut out: [f64],
+) -> i32 {
+    if out.len() != 7 { return BAD_ARGUMENTS }
+
+    let n_ang = MAPPU_ANGLE_VOCAB.to_i32()
+    let eb = ((exit_ang_bin % n_ang) + n_ang) % n_ang
+    let chord_ang = mappu_wrap_angle(theta_in + mappu_wrap_angle(mappu_angle_center(eb.to_u64())))
+    let ux = std.f64.cos(chord_ang)
+    let uy = std.f64.sin(chord_ang)
+    let px = -uy
+    let py = ux
+
+    let cr = mappu_linspace_f32(0.16, 1.0, MAPPU_CHORD_RATIO_VOCAB, chord_ratio_bin)
+    let c1a = mappu_linspace_f32(-0.10, 0.90, MAPPU_C_ALONG_VOCAB, c1_along_bin)
+    let c1p = mappu_linspace_f32(-0.80, 0.80, MAPPU_C_PERP_VOCAB, c1_perp_bin)
+    let c2a = mappu_linspace_f32(0.10, 1.10, MAPPU_C_ALONG_VOCAB, c2_along_bin)
+    let c2p = mappu_linspace_f32(-0.80, 0.80, MAPPU_C_PERP_VOCAB, c2_perp_bin)
+
+    let u1x = (cr * (c1a * ux + c1p * px)).to_f32().to_f64()
+    let u1y = (cr * (c1a * uy + c1p * py)).to_f32().to_f64()
+    let u2x = (cr * (c2a * ux + c2p * px)).to_f32().to_f64()
+    let u2y = (cr * (c2a * uy + c2p * py)).to_f32().to_f64()
+    let u3x = (cr * ux).to_f32().to_f64()
+    let u3y = (cr * uy).to_f32().to_f64()
+
+    let tdx = u3x - u2x
+    let tdy = u3y - u2y
+    let exit_tan = if mappu_hypot(tdx, tdy) > 1e-4 {
+        std.f64.atan2(tdy, tdx)
+    } else {
+        chord_ang
+    }
+
+    out[0] = u1x
+    out[1] = u1y
+    out[2] = u2x
+    out[3] = u2y
+    out[4] = u3x
+    out[5] = u3y
+    out[6] = mappu_wrap_angle(exit_tan)
+    OK
+}
+
+/// Advance physical cursor `(end_x, end_y, exit_theta)` after completing a slider.
+@export("mappu_advance_slider_cursor")
+pub fn mappu_advance_slider_cursor(
+    hx: f64,
+    hy: f64,
+    uvec: [f64],
+    pixel_length: f64,
+    repeats: i32,
+    theta_in: f64,
+    mut out_cursor: [f64],
+) -> i32 {
+    advance_slider_cursor_impl(hx, hy, uvec, pixel_length, repeats, theta_in, mut out_cursor)
+}
+
+fn advance_slider_cursor_impl(
+    hx: f64,
+    hy: f64,
+    uvec: [f64],
+    pixel_length: f64,
+    repeats: i32,
+    theta_in: f64,
+    mut out: [f64],
+) -> i32 {
+    if uvec.len() < 6 || out.len() != 3 { return BAD_ARGUMENTS }
+
+    let scale = fmax(pixel_length, MAPPU_MIN_SLIDER_PX)
+    let u1x = uvec[0]
+    let u1y = uvec[1]
+    let u2x = uvec[2]
+    let u2y = uvec[3]
+    let u3x = uvec[4]
+    let u3y = uvec[5]
+
+    if repeats % 2 == 1 {
+        let ex = fclamp(hx + scale * u3x, 4.0, MAPPU_PLAYFIELD_W - 4.0)
+        let ey = fclamp(hy + scale * u3y, 4.0, MAPPU_PLAYFIELD_H - 4.0)
+        let tdx = u3x - u2x
+        let tdy = u3y - u2y
+        if mappu_hypot(tdx, tdy) < 1e-4 {
+            tdx = u3x
+            tdy = u3y
+        }
+        let eth = if mappu_hypot(tdx, tdy) > 1e-4 {
+            std.f64.atan2(tdy, tdx)
+        } else {
+            theta_in
+        }
+        out[0] = ex
+        out[1] = ey
+        out[2] = mappu_wrap_angle(eth)
+    } else {
+        let tdx = -u1x
+        let tdy = -u1y
+        if mappu_hypot(tdx, tdy) < 1e-4 {
+            tdx = -u3x
+            tdy = -u3y
+        }
+        let eth = if mappu_hypot(tdx, tdy) > 1e-4 {
+            std.f64.atan2(tdy, tdx)
+        } else {
+            mappu_wrap_angle(theta_in + std.f64.PI)
+        }
+        out[0] = hx
+        out[1] = hy
+        out[2] = mappu_wrap_angle(eth)
+    }
+    OK
+}
+
+priv fn cubic_bezier_arc_len(
+    x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64,
+) -> f64 {
+    let steps: u64 = 24
+    let px = x0
+    let py = y0
+    let total = 0.0
+    for s in 1..(steps + 1) {
+        let t = s.to_f64() / steps.to_f64()
+        let u = 1.0 - t
+        let w0 = u * u * u
+        let w1 = 3.0 * u * u * t
+        let w2 = 3.0 * u * t * t
+        let w3 = t * t * t
+        let nx = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3
+        let ny = w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3
+        total += mappu_hypot(nx - px, ny - py)
+        px = nx
+        py = ny
+    }
+    total
+}
+
+/// Reconstruct valid osu! integer slider anchor pairs after the head.
+///
+/// Writes `count * 2` integers `[x1, y1, ...]` to `out_anchors` (length >= 6) and
+/// returns `count` (`1` => Linear `'L'`, `2` or `3` => Bezier `'B'`). Returns negative on error.
+@export("mappu_reconstruct_slider_anchors")
+pub fn mappu_reconstruct_slider_anchors(
+    hx: f64,
+    hy: f64,
+    uvec: [f64],
+    pixel_length: f64,
+    mut out_anchors: [i32],
+) -> i32 {
+    reconstruct_slider_anchors_impl(hx, hy, uvec, pixel_length, mut out_anchors)
+}
+
+fn reconstruct_slider_anchors_impl(
+    hx_in: f64,
+    hy_in: f64,
+    uvec: [f64],
+    pixel_length: f64,
+    mut out: [i32],
+) -> i32 {
+    if uvec.len() < 6 || out.len() < 6 { return -BAD_ARGUMENTS }
+
+    let x0 = fclamp(hx_in, MAPPU_HEAD_MARGIN, MAPPU_PLAYFIELD_W - MAPPU_HEAD_MARGIN)
+    let y0 = fclamp(hy_in, MAPPU_HEAD_MARGIN, MAPPU_PLAYFIELD_H - MAPPU_HEAD_MARGIN)
+    let length = fmax(1.0, pixel_length)
+    let scale = fmax(length, MAPPU_MIN_SLIDER_PX)
+
+    let p1x = x0 + scale * uvec[0]
+    let p1y = y0 + scale * uvec[1]
+    let p2x = x0 + scale * uvec[2]
+    let p2y = y0 + scale * uvec[3]
+    let p3x = x0 + scale * uvec[4]
+    let p3y = y0 + scale * uvec[5]
+
+    let chord_dx = p3x - x0
+    let chord_dy = p3y - y0
+    let chord_len = mappu_hypot(chord_dx, chord_dy)
+    let poly_len = mappu_hypot(p1x - x0, p1y - y0)
+        + mappu_hypot(p2x - p1x, p2y - p1y)
+        + mappu_hypot(p3x - p2x, p3y - p2y)
+
+    if chord_len < 2.0 && poly_len < 4.0 {
+        let ddx = MAPPU_PLAYFIELD_W * 0.5 - x0
+        let ddy = MAPPU_PLAYFIELD_H * 0.5 - y0
+        let nrm = mappu_hypot(ddx, ddy)
+        let dirx = if nrm > 1e-3 { ddx / nrm } else { 1.0 }
+        let diry = if nrm > 1e-3 { ddy / nrm } else { 0.0 }
+        let ex = fclamp(x0 + dirx * length, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_W - MAPPU_CTRL_MARGIN)
+        let ey = fclamp(y0 + diry * length, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_H - MAPPU_CTRL_MARGIN)
+        out[0] = mappu_round_i32(ex)
+        out[1] = mappu_round_i32(ey)
+        return 1
+    }
+
+    // Check near-linearity
+    let nearly_linear = if chord_len < 1e-3 {
+        true
+    } else {
+        let ux = chord_dx / chord_len
+        let uy = chord_dy / chord_len
+        let r1x = p1x - x0
+        let r1y = p1y - y0
+        let proj1 = r1x * ux + r1y * uy
+        let perp1 = mappu_hypot(r1x - proj1 * ux, r1y - proj1 * uy)
+        let r2x = p2x - x0
+        let r2y = p2y - y0
+        let proj2 = r2x * ux + r2y * uy
+        let perp2 = mappu_hypot(r2x - proj2 * ux, r2y - proj2 * uy)
+        perp1 <= MAPPU_LINEAR_DEV_PX && proj1 >= -2.0 && proj1 <= chord_len + 2.0
+            && perp2 <= MAPPU_LINEAR_DEV_PX && proj2 >= -2.0 && proj2 <= chord_len + 2.0
+    }
+
+    if nearly_linear {
+        let dirx = if chord_len >= 1e-3 { chord_dx / chord_len } else { 1.0 }
+        let diry = if chord_len >= 1e-3 { chord_dy / chord_len } else { 0.0 }
+        let ex0 = x0 + dirx * length
+        let ey0 = y0 + diry * length
+        if ex0 < MAPPU_CTRL_MARGIN || ex0 > MAPPU_PLAYFIELD_W - MAPPU_CTRL_MARGIN { dirx = -dirx }
+        if ey0 < MAPPU_CTRL_MARGIN || ey0 > MAPPU_PLAYFIELD_H - MAPPU_CTRL_MARGIN { diry = -diry }
+        let ex = fclamp(x0 + dirx * length, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_W - MAPPU_CTRL_MARGIN)
+        let ey = fclamp(y0 + diry * length, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_H - MAPPU_CTRL_MARGIN)
+        if mappu_hypot(ex - x0, ey - y0) < 1.0 {
+            ex = fclamp(x0 + fmin(length, 8.0), MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_W - MAPPU_CTRL_MARGIN)
+            ey = y0
+        }
+        out[0] = mappu_round_i32(ex)
+        out[1] = mappu_round_i32(ey)
+        return 1
+    }
+
+    // Solve cubic Bezier interpolating p(0), p(1/3), p(2/3), p(1)
+    let b1x = (-5.0 * x0 + 18.0 * p1x - 9.0 * p2x + 2.0 * p3x) / 6.0
+    let b1y = (-5.0 * y0 + 18.0 * p1y - 9.0 * p2y + 2.0 * p3y) / 6.0
+    let b2x = (2.0 * x0 - 9.0 * p1x + 18.0 * p2x - 5.0 * p3x) / 6.0
+    let b2y = (2.0 * y0 - 9.0 * p1y + 18.0 * p2y - 5.0 * p3y) / 6.0
+    let b3x = p3x
+    let b3y = p3y
+
+    let max_dev = fmax(mappu_hypot(b1x - x0, b1y - y0), mappu_hypot(b2x - x0, b2y - y0))
+    let bad_bezier = std.f64.is_nan(b1x) || std.f64.is_nan(b1y) || std.f64.is_nan(b2x) || std.f64.is_nan(b2y)
+        || max_dev > fmax(1.6 * length, 240.0)
+    if bad_bezier {
+        b1x = p1x
+        b1y = p1y
+        b2x = p2x
+        b2y = p2y
+    }
+
+    let cur_len = cubic_bezier_arc_len(x0, y0, b1x, b1y, b2x, b2y, b3x, b3y)
+    if cur_len > 1e-3 {
+        let ratio = fclamp(length / cur_len, 0.25, 4.0)
+        b1x = x0 + (b1x - x0) * ratio
+        b1y = y0 + (b1y - y0) * ratio
+        b2x = x0 + (b2x - x0) * ratio
+        b2y = y0 + (b2y - y0) * ratio
+        b3x = x0 + (b3x - x0) * ratio
+        b3y = y0 + (b3y - y0) * ratio
+    }
+
+    let cx: [i32; 3] = [
+        mappu_round_i32(fclamp(b1x, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_W - MAPPU_CTRL_MARGIN)),
+        mappu_round_i32(fclamp(b2x, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_W - MAPPU_CTRL_MARGIN)),
+        mappu_round_i32(fclamp(b3x, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_W - MAPPU_CTRL_MARGIN)),
+    ]
+    let cy: [i32; 3] = [
+        mappu_round_i32(fclamp(b1y, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_H - MAPPU_CTRL_MARGIN)),
+        mappu_round_i32(fclamp(b2y, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_H - MAPPU_CTRL_MARGIN)),
+        mappu_round_i32(fclamp(b3y, MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_H - MAPPU_CTRL_MARGIN)),
+    ]
+
+    let prev_x = mappu_round_i32(x0)
+    let prev_y = mappu_round_i32(y0)
+    let count: i32 = 0
+    for i in 0..3 {
+        if cx[i] != prev_x || cy[i] != prev_y {
+            let idx = (count * 2).to_u64()
+            out[idx] = cx[i]
+            out[idx + 1] = cy[i]
+            prev_x = cx[i]
+            prev_y = cy[i]
+            count += 1
+        }
+    }
+
+    if count == 0 {
+        out[0] = mappu_round_i32(fclamp(x0 + fmin(length, 16.0), MAPPU_CTRL_MARGIN, MAPPU_PLAYFIELD_W - MAPPU_CTRL_MARGIN))
+        out[1] = mappu_round_i32(y0)
+        return 1
+    }
+    count
+}
+
+/// Rate a candidate `.osu` file with Blood `rosu-pp` AND compute Best-of-K selection score in one call.
+///
+/// Writes `MAPPU_SCORE_FIELDS` (22) `f64`s to `out_fields`:
+///   - `0..20`: exact `rosu_blood_calculate` fields at `1.0x` rate
+///   - `20`: consecutive-object 1R overlap ratio (`ov1r`, excluding stacks `< 2 px`)
+///   - `21`: composite Best-of-K loss (`|stars - target_sr| + spike_pen + stack_pen`)
+@export("mappu_score_candidate")
+pub fn mappu_score_candidate(
+    osu_text: [u8],
+    target_sr: f64,
+    circle_size: f64,
+    lazer: i32,
+    mut out_fields: [f64],
+) -> i32 {
+    score_candidate_impl(osu_text, target_sr, circle_size, lazer != 0, mut out_fields)
+}
+
+fn score_candidate_impl(
+    osu_text: [u8],
+    target_sr: f64,
+    circle_size: f64,
+    lazer: bool,
+    mut out: [f64],
+) -> i32 {
+    if out.len() != MAPPU_SCORE_FIELDS { return BAD_ARGUMENTS }
+
+    let map = decode(osu_text)
+    if map.mode != 0 { return UNSUPPORTED_MODE }
+
+    let objs = build_objects(map)
+    let setup = Setup.new(map, 1.0, false)
+    stack_objects(mut objs, map.version, setup.raw_preempt * map.stack_leniency.to_f64(), setup.scale)
+    let ratings = rate(build_diff_objects(objs, setup), setup)
+    let pp = if objs.items.len() == 0 {
+        Performance { total: 0.0, aim: 0.0, speed: 0.0, accuracy: 0.0, reading: 0.0 }
+    } else {
+        perfect_play(ratings, setup, objs, lazer)
+    }
+    write_fields(objs, setup, ratings, pp, 0, mut out)
+
+    // Consecutive-object 1R overlap ratio (using unstacked raw beatmap positions).
+    let radius = 54.4 - 4.48 * circle_size
+    let n_pairs: u64 = 0
+    let n_ov: u64 = 0
+    let n_raw = map.hit_objects.len()
+    if n_raw >= 2 {
+        for i in 1..n_raw {
+            let a = map.hit_objects[i - 1]
+            let b = map.hit_objects[i]
+            if a.kind == HitKind.Spinner || b.kind == HitKind.Spinner { continue }
+            let d = mappu_hypot((b.pos.x - a.pos.x).to_f64(), (b.pos.y - a.pos.y).to_f64())
+            n_pairs += 1
+            if d > 2.0 && d < radius {
+                n_ov += 1
+            }
+        }
+    }
+    let ov1r = if n_pairs > 0 { n_ov.to_f64() / n_pairs.to_f64() } else { 0.0 }
+    out[20] = ov1r
+
+    let stars = out[0]
+    let max_aim_s = out[13]
+    let mean_aim_s = out[14]
+    let max_spd_s = out[15]
+    let mean_spd_s = out[16]
+    let mean_strain = fmax(fmax(mean_aim_s, mean_spd_s), 1.0)
+    let peak_strain = fmax(max_aim_s, max_spd_s)
+    let sr_err = (stars - target_sr).abs()
+    let spike_pen = 0.15 * fmax(0.0, peak_strain / mean_strain - 2.6)
+    let stack_pen = 1.5 * fmax(0.0, ov1r - 0.14)
+    out[21] = sr_err + spike_pen + stack_pen
+    OK
+}

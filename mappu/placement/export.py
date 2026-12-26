@@ -9,6 +9,7 @@ import zipfile
 
 import numpy as np
 
+from mappu.beatmap.rosu_blood import blood_reconstruct_slider_anchors
 from mappu.inference.postprocessor import Postprocessor
 from mappu.inference.slider_path import SliderPath
 from mappu.placement.schema import (
@@ -84,6 +85,9 @@ def reconstruct_slider_curve(
     - Curve arc length is at least ``pixel_length`` (so osu! never stretches/breaks the slider)
       and closely matches ``pixel_length``.
     """
+    res = blood_reconstruct_slider_anchors(float(head_xy[0]), float(head_xy[1]), u_vec, float(pixel_length))
+    if res is not None:
+        return res
     hx, hy = _clamp_head(float(head_xy[0]), float(head_xy[1]))
     p0 = np.array([hx, hy], dtype=np.float64)
     length = max(1.0, float(pixel_length))

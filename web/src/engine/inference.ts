@@ -1,17 +1,19 @@
-/** Browser WebGPU / WASM inference runner for Mappu ONNX (`encoder`, `cond`, `outer_step`, `micro_step`). */
+/** WebGPU (GPU-resident KV cache) / WASM ONNX inference runner backed by unified Blood WASM core.
+ *
+ * Designed to execute inside a dedicated Web Worker (`worker.ts`) with zero DOM/AudioContext dependency.
+ */
 
 import * as ort from "onnxruntime-web";
 import {
   AUDIO_SPEC_DIM,
   computeStereoHpssSpec,
-  decodeAudioToStereo22k,
   detectAudioRedlines,
   parseReferenceFile,
   sampleSpec3TapFloat,
   type Redline,
   type TimingTableEntry,
 } from "./audioSpec.ts";
-import { loadRosuBloodWasm, rateBeatmapWithExports, type BloodRating } from "./rosuWasm.ts";
+import { loadBloodCore, type BloodRating } from "./rosuWasm.ts";
 import {
   ANGLE_VOCAB,
   CHORD_RATIO_VOCAB,
@@ -42,19 +44,13 @@ import {
   SPAN_VOCAB,
   SV_DEFAULT_BIN,
   SV_TABLE,
-  advanceSliderCursor,
   autoDifficultyParams,
   buildBeatGridFromRedlines,
   buildGlobalCond,
   buildOszBytes,
-  computeConsecOverlapRatio,
-  computeValidPolarMasks,
-  computeValidSliderExitMask,
-  decodeSliderLocalCurve,
   decodeToOsu,
   dequantizeAngle,
   dequantizeDist,
-  encodeCursorState,
   wrapAngle,
   type GeneratedEvent,
 } from "./schema.ts";
@@ -62,9 +58,7 @@ import { encodeTagNames, hashMapperId, TAG_DIM } from "./tags.ts";
 
 export type ModelPrecision = "int8" | "fp16";
 
-export interface GenerateOptions {
-  readonly audioFile: File;
-  readonly refFile?: File | null;
+export interface GenerateParams {
   readonly precision: ModelPrecision;
   readonly targetSr: number;
   readonly circleSize: number;
@@ -82,10 +76,22 @@ export interface GenerateOptions {
   readonly seed: number;
 }
 
+export interface WorkerGenerateInput extends GenerateParams {
+  readonly left: Float32Array;
+  readonly right: Float32Array;
+  readonly sampleRate: number;
+  readonly durationMs: number;
+  readonly audioBytes: Uint8Array;
+  readonly audioFileName: string;
+  readonly refBytes?: Uint8Array | null;
+  readonly refFileName?: string | null;
+  readonly wasmUrl?: string;
+}
+
 export interface ProgressUpdate {
   readonly stage: "model" | "audio" | "encode" | "sample" | "score";
   readonly label: string;
-  readonly fraction: number; // 0..1 within overall run
+  readonly fraction: number;
   readonly backend?: string;
 }
 
@@ -120,6 +126,7 @@ const N_LAYERS = 12;
 interface LoadedSessions {
   readonly precision: ModelPrecision;
   readonly backend: string;
+  readonly gpuKv: boolean;
   readonly encoder: ort.InferenceSession;
   readonly cond: ort.InferenceSession;
   readonly outer: ort.InferenceSession;
@@ -127,6 +134,17 @@ interface LoadedSessions {
 }
 
 let cachedSessions: LoadedSessions | null = null;
+
+function safeDispose(tensor: ort.Tensor | null | undefined): void {
+  if (!tensor) return;
+  try {
+    if (tensor.location === "gpu-buffer" && typeof tensor.dispose === "function") {
+      tensor.dispose();
+    }
+  } catch {
+    // Ignore double-dispose
+  }
+}
 
 function makeRng(seed: number): () => number {
   let s = (seed >>> 0) || 1;
@@ -153,7 +171,7 @@ async function fetchCachedBytes(
         return buf;
       }
     } catch {
-      // Cache API unavailable (private browsing / sandbox)
+      // Cache API unavailable
     }
   }
 
@@ -214,6 +232,78 @@ export async function detectWebGpuSupport(): Promise<boolean> {
   }
 }
 
+async function createSessionsWithGpuKv(
+  buffers: readonly Uint8Array[],
+  hasWebGpu: boolean,
+): Promise<Omit<LoadedSessions, "precision">> {
+  if (hasWebGpu) {
+    // Prefer GPU-resident KV cache + cross-attention + AdaLN buffers to avoid GPU<->CPU readbacks per step
+    try {
+      const [encoder, cond, outer, micro] = await Promise.all([
+        ort.InferenceSession.create(buffers[0], {
+          executionProviders: ["webgpu"],
+          preferredOutputLocation: {
+            h_fine: "cpu",
+            h_fine_down: "cpu",
+            beat_mask: "gpu-buffer",
+            cross_k: "gpu-buffer",
+            cross_v: "gpu-buffer",
+          },
+        }),
+        ort.InferenceSession.create(buffers[1], {
+          executionProviders: ["webgpu"],
+          preferredOutputLocation: { ada_params: "gpu-buffer" },
+        }),
+        ort.InferenceSession.create(buffers[2], {
+          executionProviders: ["webgpu"],
+          preferredOutputLocation: {
+            delta_logits: "cpu",
+            s0: "gpu-buffer",
+            present_k: "gpu-buffer",
+            present_v: "gpu-buffer",
+          },
+        }),
+        ort.InferenceSession.create(buffers[3], {
+          executionProviders: ["webgpu"],
+          preferredOutputLocation: {
+            seq_out: "gpu-buffer",
+            type_nc: "cpu",
+            span: "cpu",
+            repeat: "cpu",
+            sv: "cpu",
+            dist: "cpu",
+            dist_res: "cpu",
+            angle: "cpu",
+            angle_res: "cpu",
+            exit_ang: "cpu",
+            chord_ratio: "cpu",
+            c1_along: "cpu",
+            c1_perp: "cpu",
+            c2_along: "cpu",
+            c2_perp: "cpu",
+          },
+        }),
+      ]);
+      return { backend: "WebGPU (GPU-KV)", gpuKv: true, encoder, cond, outer, micro };
+    } catch {
+      // Fall back to standard WebGPU with CPU-mirrored tensors
+      try {
+        const [encoder, cond, outer, micro] = await Promise.all(
+          buffers.map((b) => ort.InferenceSession.create(b, { executionProviders: ["webgpu", "wasm"] })),
+        );
+        return { backend: "WebGPU", gpuKv: false, encoder, cond, outer, micro };
+      } catch {
+        // Fall through to WASM CPU
+      }
+    }
+  }
+
+  const [encoder, cond, outer, micro] = await Promise.all(
+    buffers.map((b) => ort.InferenceSession.create(b, { executionProviders: ["wasm"] })),
+  );
+  return { backend: "WASM CPU", gpuKv: false, encoder, cond, outer, micro };
+}
+
 async function ensureSessions(
   precision: ModelPrecision,
   onProgress: (p: ProgressUpdate) => void,
@@ -230,14 +320,13 @@ async function ensureSessions(
   }
 
   const hasWebGpu = await detectWebGpuSupport();
-  // Serve ONNX Runtime WASM/WebGPU glue from jsDelivr so Cloudflare Static Assets stays well below 25 MiB/file
   ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
-  const providers: ort.InferenceSession.ExecutionProviderConfig[] = hasWebGpu ? ["webgpu", "wasm"] : ["wasm"];
-  const backendLabel = hasWebGpu ? "WebGPU" : "WASM CPU";
+  const initialLabel = hasWebGpu ? "WebGPU" : "WASM CPU";
 
   const files = ["encoder.onnx", "cond.onnx", "outer_step.onnx", "micro_step.onnx"] as const;
   const loadedBytes = [0, 0, 0, 0];
-  const totalBytes = precision === "int8" ? [39.8e6, 31.5e6, 54.8e6, 5.8e6] : [78.4e6, 62.1e6, 108.2e6, 11.4e6];
+  const totalBytes =
+    precision === "int8" ? [39.8e6, 31.5e6, 54.8e6, 5.8e6] : [78.4e6, 62.1e6, 108.2e6, 11.4e6];
 
   const reportDownload = (fileIdx: number) => {
     const sumLoaded = loadedBytes.reduce((a, b) => a + b, 0);
@@ -247,7 +336,7 @@ async function ensureSessions(
       stage: "model",
       label: `Downloading ${files[fileIdx]} (${(sumLoaded / 1e6).toFixed(1)} / ${(sumTotal / 1e6).toFixed(0)} MB)`,
       fraction: 0.02 + 0.16 * pct,
-      backend: backendLabel,
+      backend: initialLabel,
     });
   };
 
@@ -269,21 +358,13 @@ async function ensureSessions(
 
   onProgress({
     stage: "model",
-    label: `Initializing ${backendLabel} ONNX sessions...`,
+    label: `Initializing ${initialLabel} ONNX sessions...`,
     fraction: 0.19,
-    backend: backendLabel,
+    backend: initialLabel,
   });
 
-  const makeSession = async (buf: Uint8Array): Promise<ort.InferenceSession> => {
-    try {
-      return await ort.InferenceSession.create(buf, { executionProviders: providers });
-    } catch {
-      return await ort.InferenceSession.create(buf, { executionProviders: ["wasm"] });
-    }
-  };
-
-  const [encoder, cond, outer, micro] = await Promise.all(buffers.map(makeSession));
-  cachedSessions = { precision, backend: backendLabel, encoder, cond, outer, micro };
+  const built = await createSessionsWithGpuKv(buffers, hasWebGpu);
+  cachedSessions = { precision, ...built };
   return cachedSessions;
 }
 
@@ -381,12 +462,8 @@ function sanitizeFilename(s: string): string {
   return s.replace(/[<>:"/\\|?*]+/g, "_").trim() || "mappu";
 }
 
-function yieldToUi(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-export async function generateBeatmapInBrowser(
-  opts: GenerateOptions,
+export async function runBeatmapGeneration(
+  input: WorkerGenerateInput,
   onProgress: (p: ProgressUpdate) => void,
   signal?: AbortSignal,
 ): Promise<GenerationResult> {
@@ -395,22 +472,20 @@ export async function generateBeatmapInBrowser(
     if (signal?.aborted) throw new DOMException("Generation cancelled", "AbortError");
   };
 
-  // 1. Load ONNX sessions + Blood WASM in parallel
-  const wasmPromise = loadRosuBloodWasm();
-  const sessions = await ensureSessions(opts.precision, onProgress, signal);
-  const wasmEx = await wasmPromise;
+  // 1. Load ONNX sessions + unified Blood WASM core in parallel
+  const corePromise = loadBloodCore(input.wasmUrl ?? "/rosu_blood.wasm");
+  const sessions = await ensureSessions(input.precision, onProgress, signal);
+  const core = await corePromise;
   checkAbort();
 
-  // 2. Decode audio + extract stereo HPSS spectrogram + Stage-0 timing
-  onProgress({ stage: "audio", label: "Decoding audio & extracting stereo spectrogram...", fraction: 0.22, backend: sessions.backend });
-  await yieldToUi();
-
-  const audioRawBuf = await opts.audioFile.arrayBuffer();
-  const audioBytes = new Uint8Array(audioRawBuf);
-  const decoded = await decodeAudioToStereo22k(audioRawBuf);
-  checkAbort();
-
-  const { specInt8, nFrames } = computeStereoHpssSpec(decoded.left, decoded.right, decoded.sampleRate);
+  // 2. Stereo HPSS spectrogram + Stage-0 BPM/phase detection (all off main thread inside Worker)
+  onProgress({
+    stage: "audio",
+    label: "Extracting stereo HPSS spectrogram...",
+    fraction: 0.23,
+    backend: sessions.backend,
+  });
+  const { specInt8, nFrames } = computeStereoHpssSpec(input.left, input.right, input.sampleRate);
   checkAbort();
 
   let redlines: Redline[] = [];
@@ -418,9 +493,8 @@ export async function generateBeatmapInBrowser(
   let refTitle = "";
   let refArtist = "";
 
-  if (opts.refFile) {
-    const refBytes = new Uint8Array(await opts.refFile.arrayBuffer());
-    const refInfo = parseReferenceFile(opts.refFile.name, refBytes);
+  if (input.refBytes && input.refFileName) {
+    const refInfo = parseReferenceFile(input.refFileName, input.refBytes);
     redlines = refInfo.redlines;
     allTps = refInfo.allTps;
     refTitle = refInfo.title;
@@ -428,16 +502,19 @@ export async function generateBeatmapInBrowser(
   }
 
   if (redlines.length === 0) {
-    onProgress({ stage: "audio", label: "Auto-detecting BPM & beat phase...", fraction: 0.28, backend: sessions.backend });
-    await yieldToUi();
-    redlines = detectAudioRedlines(decoded.left, decoded.right, decoded.sampleRate, {
-      bpm: opts.manualBpm,
-      offsetMs: opts.manualOffsetMs,
+    onProgress({
+      stage: "audio",
+      label: "Auto-detecting BPM & downbeat phase...",
+      fraction: 0.28,
+      backend: sessions.backend,
+    });
+    redlines = detectAudioRedlines(input.left, input.right, input.sampleRate, {
+      bpm: input.manualBpm,
+      offsetMs: input.manualOffsetMs,
       meter: 4,
     });
   }
 
-  // Roll first redline back by whole bars if it starts late
   const [r0Off, r0Mpb, r0Meter] = redlines[0];
   const barMs = r0Mpb * Math.max(1, r0Meter);
   if (r0Off > barMs) {
@@ -446,12 +523,11 @@ export async function generateBeatmapInBrowser(
   }
 
   const startMs = Math.max(0.0, redlines[0][0]);
-  const endMs = Math.max(startMs + 5000.0, decoded.durationMs - 500.0);
+  const endMs = Math.max(startMs + 5000.0, input.durationMs - 500.0);
   const { slotTimeMs, beatPos, gridCond } = buildBeatGridFromRedlines(redlines, startMs, endMs, allTps);
   const rawT = slotTimeMs.length;
-  const specGrid = sampleSpec3TapFloat(specInt8, nFrames, decoded.durationMs, slotTimeMs);
+  const specGrid = sampleSpec3TapFloat(specInt8, nFrames, input.durationMs, slotTimeMs);
 
-  // Pad T to a multiple of 12 slots/beat
   const T = Math.ceil(rawT / SLOTS_PER_BEAT) * SLOTS_PER_BEAT;
   const specPad = new Float32Array(T * AUDIO_SPEC_DIM);
   specPad.set(specGrid);
@@ -463,14 +539,13 @@ export async function generateBeatmapInBrowser(
   const slotMask = new Uint8Array(T);
   slotMask.fill(1, 0, rawT);
 
-  // 3. Run full-song Encoder + Conditioning once
+  // 3. Full-song Encoder + AdaLN Conditioning (keep cross-K/V, beat_mask, ada_params GPU-resident!)
   onProgress({
     stage: "encode",
-    label: `Encoding full song (${(60000 / redlines[0][1]).toFixed(1)} BPM, ${rawT} grid slots)...`,
+    label: `Encoding song (${(60000 / redlines[0][1]).toFixed(1)} BPM · ${rawT} slots)...`,
     fraction: 0.34,
     backend: sessions.backend,
   });
-  await yieldToUi();
   checkAbort();
 
   const encOut = await sessions.encoder.run({
@@ -486,14 +561,14 @@ export async function generateBeatmapInBrowser(
   const crossKTensor = encOut.cross_k;
   const crossVTensor = encOut.cross_v;
 
-  const autoDiff = autoDifficultyParams(opts.targetSr);
-  const K = Math.max(1, Math.min(8, Math.round(opts.candidates)));
-  const useCfg = Math.abs(opts.cfgScale - 1.0) > 1e-4;
+  const autoDiff = autoDifficultyParams(input.targetSr);
+  const K = Math.max(1, Math.min(8, Math.round(input.candidates)));
+  const useCfg = Math.abs(input.cfgScale - 1.0) > 1e-4;
   const bEff = useCfg ? 2 * K : K;
 
   const gcSingle = buildGlobalCond({
-    targetSr: opts.targetSr,
-    circleSize: opts.circleSize,
+    targetSr: input.targetSr,
+    circleSize: input.circleSize,
     approachRate: autoDiff.approachRate,
     overallDifficulty: autoDiff.overallDifficulty,
     sliderMultiplier: autoDiff.sliderMultiplier,
@@ -502,12 +577,12 @@ export async function generateBeatmapInBrowser(
   const gcBatch = new Float32Array(bEff * 9);
   for (let b = 0; b < bEff; b++) gcBatch.set(gcSingle, b * 9);
 
-  const mapperBucket = hashMapperId(opts.mapperUserId);
+  const mapperBucket = hashMapperId(input.mapperUserId);
   const mapperBatch = new BigInt64Array(bEff);
   for (let k = 0; k < K; k++) mapperBatch[k] = BigInt(mapperBucket);
 
-  const posTv = encodeTagNames(opts.posTags);
-  const negTv = encodeTagNames(opts.negTags);
+  const posTv = encodeTagNames(input.posTags);
+  const negTv = encodeTagNames(input.negTags);
   const tagBatch = new Float32Array(bEff * TAG_DIM);
   for (let k = 0; k < K; k++) tagBatch.set(posTv, k * TAG_DIM);
   if (useCfg) {
@@ -521,9 +596,9 @@ export async function generateBeatmapInBrowser(
   });
   const adaTensor = condOut.ada_params;
 
-  // 4. Autoregressive KV-cached sampling loop across all K candidates in parallel
-  const rng = makeRng(opts.seed);
-  const maxSteps = Math.min(2400, Math.max(256, Math.round((decoded.durationMs / 1000.0) * 10)));
+  // 4. Autoregressive KV-cached sampling loop (GPU-resident KV cache + Blood WASM physics/slider core)
+  const rng = makeRng(input.seed);
+  const maxSteps = Math.min(2400, Math.max(256, Math.round((input.durationMs / 1000.0) * 10)));
   const curSlots = new Int32Array(K);
   const exList = new Float64Array(K).fill(256.0);
   const eyList = new Float64Array(K).fill(192.0);
@@ -570,359 +645,413 @@ export async function generateBeatmapInBrowser(
     });
   };
 
-  for (let stepI = 0; stepI < maxSteps; stepI++) {
-    if (finished.every((f) => f === 1)) break;
-    checkAbort();
+  try {
+    for (let stepI = 0; stepI < maxSteps; stepI++) {
+      if (finished.every((f) => f === 1)) break;
+      checkAbort();
 
-    const cStates = new Float32Array(bEff * CURSOR_STATE_DIM);
-    const laRaw = new Float32Array(bEff * NUM_LOOKAHEAD * 64);
-    const stepBp = new Float32Array(bEff);
+      const cStates = new Float32Array(bEff * CURSOR_STATE_DIM);
+      const laRaw = new Float32Array(bEff * NUM_LOOKAHEAD * 64);
+      const stepBp = new Float32Array(bEff);
 
-    for (let k = 0; k < K; k++) {
-      const cs = encodeCursorState(exList[k], eyList[k], thetaList[k], prevKind[k], prevOdd[k] !== 0, prevDist[k]);
-      cStates.set(cs, k * CURSOR_STATE_DIM);
-      if (useCfg) cStates.set(cs, (K + k) * CURSOR_STATE_DIM);
-
-      const s = curSlots[k];
-      const bpVal = beatPos[Math.min(rawT - 1, s)];
-      stepBp[k] = bpVal;
-      if (useCfg) stepBp[K + k] = bpVal;
-
-      const laDst = k * NUM_LOOKAHEAD * 64;
-      for (let j = 0; j < NUM_LOOKAHEAD; j++) {
-        const slotIdx = Math.max(0, Math.min(T - 1, s + LOOKAHEAD_OFFSETS[j]));
-        laRaw.set(hDownData.subarray(slotIdx * 64, (slotIdx + 1) * 64), laDst + j * 64);
-      }
-      if (useCfg) {
-        laRaw.set(laRaw.subarray(laDst, laDst + NUM_LOOKAHEAD * 64), (K + k) * NUM_LOOKAHEAD * 64);
-      }
-    }
-
-    const outerOut = await sessions.outer.run({
-      step_idx: new ort.Tensor("float32", new Float32Array([stepI]), [1]),
-      is_bos: new ort.Tensor("bool", new Uint8Array([stepI === 0 ? 1 : 0]), [1]),
-      prev_tokens: new ort.Tensor("int64", prevTokens, [bEff, 11]),
-      cursor_state: new ort.Tensor("float32", cStates, [bEff, CURSOR_STATE_DIM]),
-      la_raw: new ort.Tensor("float32", laRaw, [bEff, NUM_LOOKAHEAD * 64]),
-      step_beat_pos: new ort.Tensor("float32", stepBp, [bEff]),
-      ada_params: adaTensor,
-      beat_mask: beatMaskTensor,
-      cross_k: crossKTensor,
-      cross_v: crossVTensor,
-      past_k: pastK,
-      past_v: pastV,
-    });
-
-    pastK = outerOut.present_k;
-    pastV = outerOut.present_v;
-    const s0Tensor = outerOut.s0;
-
-    // Micro-step 0: delta_tok (rhythm CFG = 1.0)
-    const deltaLogits = applyCfg(outerOut.delta_logits.data as Float32Array, DELTA_VOCAB, K, 1.0);
-    const deltaMask = new Uint8Array(K * DELTA_VOCAB).fill(1);
-    const deltaTok = new Int32Array(K);
-    const startSlots = new Int32Array(K);
-
-    for (let k = 0; k < K; k++) {
-      const mOff = k * DELTA_VOCAB;
-      const rem = rawT - 1 - curSlots[k];
-      if (finished[k] || rem <= 1) {
-        deltaMask.fill(0, mOff, mOff + DELTA_VOCAB);
-        deltaMask[mOff + DELTA_EOS] = 1;
-      } else {
-        if (prevKind[k] === PREV_CIRCLE || prevKind[k] === PREV_SKIP || curSlots[k] > 0) deltaMask[mOff + 0] = 0;
-        if (rem < DELTA_MAX_GAP) deltaMask.fill(0, mOff + rem + 1, mOff + DELTA_MAX_GAP + 1);
-        if (rem <= 48) deltaMask[mOff + DELTA_SKIP_48] = 0;
-        if (curSlots[k] < Math.floor(0.9 * rawT)) deltaMask[mOff + DELTA_EOS] = 0;
-      }
-      const dtok = sampleCategoricalRow(deltaLogits, mOff, DELTA_VOCAB, opts.temperature, opts.topP, rng, deltaMask, mOff);
-      deltaTok[k] = dtok;
-      if (dtok === DELTA_EOS) {
-        finished[k] = 1;
-        startSlots[k] = curSlots[k];
-      } else if (dtok === DELTA_SKIP_48) {
-        startSlots[k] = Math.min(rawT - 1, curSlots[k] + 48);
-      } else {
-        startSlots[k] = Math.min(rawT - 1, curSlots[k] + dtok);
-      }
-    }
-
-    const curAudio = new Float32Array(bEff * D_MODEL);
-    for (let k = 0; k < K; k++) {
-      const sl = startSlots[k];
-      curAudio.set(hFineData.subarray(sl * D_MODEL, (sl + 1) * D_MODEL), k * D_MODEL);
-      if (useCfg) curAudio.set(hFineData.subarray(sl * D_MODEL, (sl + 1) * D_MODEL), (K + k) * D_MODEL);
-    }
-
-    // Micro-step 1: type_nc
-    const m1 = await runMicro(s0Tensor, 1, deltaTok, null, null, curAudio);
-    const typeLogits = applyCfg(m1.type_nc.data as Float32Array, 6, K, 1.0);
-    const typeNc = new Int32Array(K);
-    for (let k = 0; k < K; k++) {
-      if (startSlots[k] < Math.floor(0.9 * rawT)) {
-        typeLogits[k * 6 + 4] -= 6.0;
-        typeLogits[k * 6 + 5] -= 6.0;
-      }
-      typeNc[k] = sampleCategoricalRow(typeLogits, k * 6, 6, opts.temperature, opts.topP, rng);
-    }
-
-    // Micro-step 2: span & repeats
-    const m2 = await runMicro(m1.seq_out, 2, typeNc, null, null, curAudio);
-    const spanLogits = applyCfg(m2.span.data as Float32Array, SPAN_VOCAB, K, opts.cfgScale);
-    const repLogits = applyCfg(m2.repeat.data as Float32Array, REPEAT_VOCAB, K, opts.cfgScale);
-    const spanTok = new Int32Array(K);
-    const repTok = new Int32Array(K);
-    const spanMask = new Uint8Array(SPAN_VOCAB);
-
-    for (let k = 0; k < K; k++) {
-      const ot = typeNc[k] >> 1;
-      spanMask.fill(1);
-      spanMask[0] = 0;
-      if (ot === OBJ_CIRCLE) {
-        spanMask.fill(0);
-        spanMask[0] = 1;
-      } else if (ot === OBJ_SLIDER) {
-        const rem = Math.max(1, rawT - 1 - startSlots[k]);
-        if (rem < SPAN_VOCAB - 1) spanMask.fill(0, rem + 1);
-      } else {
-        spanMask[1] = 0;
-        spanMask[2] = 0;
-      }
-      spanTok[k] = sampleCategoricalRow(spanLogits, k * SPAN_VOCAB, SPAN_VOCAB, opts.temperature, opts.topP, rng, spanMask);
-      let r = sampleCategoricalRow(repLogits, k * REPEAT_VOCAB, REPEAT_VOCAB, opts.temperature, opts.topP, rng);
-      if (ot !== OBJ_SLIDER) {
-        r = 0;
-      } else {
-        const sp = Math.max(1, spanTok[k]);
-        const maxR = Math.max(1, Math.min(REPEAT_VOCAB, Math.floor((rawT - 1 - startSlots[k]) / sp)));
-        if (r + 1 > maxR) r = maxR - 1;
-      }
-      repTok[k] = r;
-    }
-
-    // Micro-step 3: sv_tok
-    const m3 = await runMicro(m2.seq_out, 3, spanTok, repTok, null, curAudio);
-    const svLogits = applyCfg(m3.sv.data as Float32Array, SV_TABLE.length, K, opts.cfgScale);
-    const svTok = new Int32Array(K);
-    for (let k = 0; k < K; k++) {
-      svTok[k] = (typeNc[k] >> 1) === OBJ_SLIDER
-        ? sampleCategoricalRow(svLogits, k * SV_TABLE.length, SV_TABLE.length, opts.temperature, opts.topP, rng)
-        : SV_DEFAULT_BIN;
-    }
-
-    // Micro-step 4: dist & dist_res
-    const m4 = await runMicro(m3.seq_out, 4, svTok, null, null, curAudio);
-    const distLogits = applyCfg(m4.dist.data as Float32Array, DIST_VOCAB, K, opts.cfgScale);
-    const distResPred = m4.dist_res.data as Float32Array;
-    const distTok = new Int32Array(K);
-    const distRes = new Float32Array(K);
-    const pairMasks: Uint8Array[] = [];
-
-    for (let k = 0; k < K; k++) {
-      const dtTail = Math.max(1.0, slotTimeMs[startSlots[k]] - slotTimeMs[curSlots[k]]);
-      const { validDist, validPair } = computeValidPolarMasks(
-        exList[k], eyList[k], thetaList[k], dtTail, prevKind[k] === PREV_SLIDER, 24.0, true,
-      );
-      pairMasks.push(validPair);
-      distTok[k] = sampleCategoricalRow(distLogits, k * DIST_VOCAB, DIST_VOCAB, opts.temperature, opts.topP, rng, validDist);
-      distRes[k] = distTok[k] > 0 ? distResPred[k] : 0;
-    }
-
-    // Micro-step 5: angle & angle_res
-    const m5 = await runMicro(m4.seq_out, 5, distTok, null, distRes, curAudio);
-    const angLogits = applyCfg(m5.angle.data as Float32Array, ANGLE_VOCAB, K, opts.cfgScale);
-    const angResPred = m5.angle_res.data as Float32Array;
-    const angTok = new Int32Array(K);
-    const angRes = new Float32Array(K);
-    const hxList = new Float64Array(K);
-    const hyList = new Float64Array(K);
-    const thetaInList = new Float64Array(K);
-    const plList = new Float64Array(K);
-
-    for (let k = 0; k < K; k++) {
-      const angMaskOffset = distTok[k] * ANGLE_VOCAB;
-      angTok[k] = sampleCategoricalRow(angLogits, k * ANGLE_VOCAB, ANGLE_VOCAB, opts.temperature, opts.topP, rng, pairMasks[k], angMaskOffset);
-      angRes[k] = distTok[k] > 0 ? angResPred[k] : 0;
-
-      const dPx = dequantizeDist(distTok[k], distRes[k]);
-      if (distTok[k] === 0) {
-        hxList[k] = exList[k];
-        hyList[k] = eyList[k];
-        thetaInList[k] = thetaList[k];
-      } else {
-        const absA = wrapAngle(thetaList[k] + dequantizeAngle(angTok[k], angRes[k]));
-        hxList[k] = Math.max(8.0, Math.min(PLAYFIELD_W - 8.0, exList[k] + dPx * Math.cos(absA)));
-        hyList[k] = Math.max(8.0, Math.min(PLAYFIELD_H - 8.0, eyList[k] + dPx * Math.sin(absA)));
-        thetaInList[k] = absA;
-      }
-      if ((typeNc[k] >> 1) === OBJ_SLIDER) {
-        const sp = Math.max(1, spanTok[k]);
-        const rp = repTok[k] + 1;
-        const eSlot = Math.min(rawT - 1, startSlots[k] + sp * rp);
-        const sb = Math.max(1e-3, (beatPos[eSlot] - beatPos[startSlots[k]]) / rp);
-        plList[k] = Math.max(MIN_SLIDER_SCALE_PX, sb * 100.0 * sm * SV_TABLE[svTok[k]]);
-      }
-    }
-
-    // Micro-step 6..9: slider curve tokens (only run if any active candidate is a slider!)
-    const anySlider = Array.from({ length: K }, (_, k) => !finished[k] && deltaTok[k] < DELTA_SKIP_48 && (typeNc[k] >> 1) === OBJ_SLIDER).some(Boolean);
-    const exitAngTok = new Int32Array(K).fill(SLIDER_EXIT_VOCAB >> 1);
-    const crTok = new Int32Array(K).fill(CHORD_RATIO_VOCAB - 1);
-    const c1aTok = new Int32Array(K);
-    const c1pTok = new Int32Array(K).fill(C_PERP_ZERO_BIN);
-    const c2aTok = new Int32Array(K);
-    const c2pTok = new Int32Array(K).fill(C_PERP_ZERO_BIN);
-
-    if (anySlider) {
-      const m6 = await runMicro(m5.seq_out, 6, angTok, null, angRes, curAudio);
-      const exitLogits = applyCfg(m6.exit_ang.data as Float32Array, SLIDER_EXIT_VOCAB, K, opts.cfgScale);
       for (let k = 0; k < K; k++) {
-        if ((typeNc[k] >> 1) === OBJ_SLIDER) {
-          const exMask = computeValidSliderExitMask(hxList[k], hyList[k], thetaInList[k], plList[k], 12.0);
-          exitAngTok[k] = sampleCategoricalRow(exitLogits, k * SLIDER_EXIT_VOCAB, SLIDER_EXIT_VOCAB, opts.temperature, opts.topP, rng, exMask);
+        const cs = core.encodeCursorState(
+          exList[k],
+          eyList[k],
+          thetaList[k],
+          prevKind[k],
+          prevOdd[k] !== 0,
+          prevDist[k],
+        );
+        cStates.set(cs, k * CURSOR_STATE_DIM);
+        if (useCfg) cStates.set(cs, (K + k) * CURSOR_STATE_DIM);
+
+        const s = curSlots[k];
+        const bpVal = beatPos[Math.min(rawT - 1, s)];
+        stepBp[k] = bpVal;
+        if (useCfg) stepBp[K + k] = bpVal;
+
+        const laDst = k * NUM_LOOKAHEAD * 64;
+        for (let j = 0; j < NUM_LOOKAHEAD; j++) {
+          const slotIdx = Math.max(0, Math.min(T - 1, s + LOOKAHEAD_OFFSETS[j]));
+          laRaw.set(hDownData.subarray(slotIdx * 64, (slotIdx + 1) * 64), laDst + j * 64);
+        }
+        if (useCfg) {
+          laRaw.set(laRaw.subarray(laDst, laDst + NUM_LOOKAHEAD * 64), (K + k) * NUM_LOOKAHEAD * 64);
         }
       }
-      const m7 = await runMicro(m6.seq_out, 7, exitAngTok, null, null, curAudio);
-      const crLogits = applyCfg(m7.chord_ratio.data as Float32Array, CHORD_RATIO_VOCAB, K, opts.cfgScale);
-      const c1aLogits = applyCfg(m7.c1_along.data as Float32Array, 21, K, opts.cfgScale);
-      for (let k = 0; k < K; k++) {
-        crTok[k] = sampleCategoricalRow(crLogits, k * CHORD_RATIO_VOCAB, CHORD_RATIO_VOCAB, opts.temperature, opts.topP, rng);
-        c1aTok[k] = sampleCategoricalRow(c1aLogits, k * 21, 21, opts.temperature, opts.topP, rng);
-      }
-      const m8 = await runMicro(m7.seq_out, 8, crTok, c1aTok, null, curAudio);
-      const c1pLogits = applyCfg(m8.c1_perp.data as Float32Array, 33, K, opts.cfgScale);
-      const c2aLogits = applyCfg(m8.c2_along.data as Float32Array, 21, K, opts.cfgScale);
-      for (let k = 0; k < K; k++) {
-        c1pTok[k] = sampleCategoricalRow(c1pLogits, k * 33, 33, opts.temperature, opts.topP, rng);
-        c2aTok[k] = sampleCategoricalRow(c2aLogits, k * 21, 21, opts.temperature, opts.topP, rng);
-      }
-      const m9 = await runMicro(m8.seq_out, 9, c1pTok, c2aTok, null, curAudio);
-      const c2pLogits = applyCfg(m9.c2_perp.data as Float32Array, 33, K, opts.cfgScale);
-      for (let k = 0; k < K; k++) {
-        c2pTok[k] = sampleCategoricalRow(c2pLogits, k * 33, 33, opts.temperature, opts.topP, rng);
-      }
-    }
 
-    // Advance physical state & record events
-    for (let k = 0; k < K; k++) {
-      const dtok = deltaTok[k];
-      if (!finished[k] && dtok !== DELTA_EOS) {
-        if (dtok === DELTA_SKIP_48) {
-          curSlots[k] = startSlots[k];
-          prevKind[k] = PREV_SKIP;
-          prevOdd[k] = 0;
-          typeNc[k] = 0;
-          spanTok[k] = 0;
-          repTok[k] = 0;
-          svTok[k] = SV_DEFAULT_BIN;
-          distTok[k] = 0;
-          angTok[k] = ANGLE_VOCAB >> 1;
-          exitAngTok[k] = SLIDER_EXIT_VOCAB >> 1;
-          crTok[k] = CHORD_RATIO_VOCAB - 1;
-          c1pTok[k] = C_PERP_ZERO_BIN;
-          c2pTok[k] = C_PERP_ZERO_BIN;
+      const outerOut = await sessions.outer.run({
+        step_idx: new ort.Tensor("float32", new Float32Array([stepI]), [1]),
+        is_bos: new ort.Tensor("bool", new Uint8Array([stepI === 0 ? 1 : 0]), [1]),
+        prev_tokens: new ort.Tensor("int64", prevTokens, [bEff, 11]),
+        cursor_state: new ort.Tensor("float32", cStates, [bEff, CURSOR_STATE_DIM]),
+        la_raw: new ort.Tensor("float32", laRaw, [bEff, NUM_LOOKAHEAD * 64]),
+        step_beat_pos: new ort.Tensor("float32", stepBp, [bEff]),
+        ada_params: adaTensor,
+        beat_mask: beatMaskTensor,
+        cross_k: crossKTensor,
+        cross_v: crossVTensor,
+        past_k: pastK,
+        past_v: pastV,
+      });
+
+      // Release previous step's GPU KV buffers immediately
+      safeDispose(pastK);
+      safeDispose(pastV);
+      pastK = outerOut.present_k;
+      pastV = outerOut.present_v;
+      const s0Tensor = outerOut.s0;
+
+      // Micro-step 0: delta_tok
+      const deltaLogits = applyCfg(outerOut.delta_logits.data as Float32Array, DELTA_VOCAB, K, 1.0);
+      const deltaMask = new Uint8Array(K * DELTA_VOCAB).fill(1);
+      const deltaTok = new Int32Array(K);
+      const startSlots = new Int32Array(K);
+
+      for (let k = 0; k < K; k++) {
+        const mOff = k * DELTA_VOCAB;
+        const rem = rawT - 1 - curSlots[k];
+        if (finished[k] || rem <= 1) {
+          deltaMask.fill(0, mOff, mOff + DELTA_VOCAB);
+          deltaMask[mOff + DELTA_EOS] = 1;
         } else {
-          const sSlot = startSlots[k];
-          const tMs = slotTimeMs[sSlot];
-          const ot = typeNc[k] >> 1;
-          const nc = allEvents[k].length === 0 ? true : (typeNc[k] & 1) === 1;
-          if (ot === OBJ_SPINNER) {
-            const sp = Math.max(1, spanTok[k]);
-            const eSlot = Math.min(rawT - 1, sSlot + sp * 4);
-            allEvents[k].push({ objType: OBJ_SPINNER, newCombo: nc, timeMs: tMs, endTimeMs: slotTimeMs[eSlot], x: 256, y: 192 });
-            curSlots[k] = eSlot;
-            exList[k] = 256;
-            eyList[k] = 192;
-            prevKind[k] = PREV_SPINNER;
+          if (prevKind[k] === PREV_CIRCLE || prevKind[k] === PREV_SKIP || curSlots[k] > 0) deltaMask[mOff + 0] = 0;
+          if (rem < DELTA_MAX_GAP) deltaMask.fill(0, mOff + rem + 1, mOff + DELTA_MAX_GAP + 1);
+          if (rem <= 48) deltaMask[mOff + DELTA_SKIP_48] = 0;
+          if (curSlots[k] < Math.floor(0.9 * rawT)) deltaMask[mOff + DELTA_EOS] = 0;
+        }
+        const dtok = sampleCategoricalRow(deltaLogits, mOff, DELTA_VOCAB, input.temperature, input.topP, rng, deltaMask, mOff);
+        deltaTok[k] = dtok;
+        if (dtok === DELTA_EOS) {
+          finished[k] = 1;
+          startSlots[k] = curSlots[k];
+        } else if (dtok === DELTA_SKIP_48) {
+          startSlots[k] = Math.min(rawT - 1, curSlots[k] + 48);
+        } else {
+          startSlots[k] = Math.min(rawT - 1, curSlots[k] + dtok);
+        }
+      }
+
+      const curAudio = new Float32Array(bEff * D_MODEL);
+      for (let k = 0; k < K; k++) {
+        const sl = startSlots[k];
+        curAudio.set(hFineData.subarray(sl * D_MODEL, (sl + 1) * D_MODEL), k * D_MODEL);
+        if (useCfg) curAudio.set(hFineData.subarray(sl * D_MODEL, (sl + 1) * D_MODEL), (K + k) * D_MODEL);
+      }
+
+      // Micro-step 1..5 (disposing intermediate GPU seq_out buffers immediately after each consumer)
+      const m1 = await runMicro(s0Tensor, 1, deltaTok, null, null, curAudio);
+      safeDispose(s0Tensor);
+      const typeLogits = applyCfg(m1.type_nc.data as Float32Array, 6, K, 1.0);
+      const typeNc = new Int32Array(K);
+      for (let k = 0; k < K; k++) {
+        if (startSlots[k] < Math.floor(0.9 * rawT)) {
+          typeLogits[k * 6 + 4] -= 6.0;
+          typeLogits[k * 6 + 5] -= 6.0;
+        }
+        typeNc[k] = sampleCategoricalRow(typeLogits, k * 6, 6, input.temperature, input.topP, rng);
+      }
+
+      const m2 = await runMicro(m1.seq_out, 2, typeNc, null, null, curAudio);
+      safeDispose(m1.seq_out);
+      const spanLogits = applyCfg(m2.span.data as Float32Array, SPAN_VOCAB, K, input.cfgScale);
+      const repLogits = applyCfg(m2.repeat.data as Float32Array, REPEAT_VOCAB, K, input.cfgScale);
+      const spanTok = new Int32Array(K);
+      const repTok = new Int32Array(K);
+      const spanMask = new Uint8Array(SPAN_VOCAB);
+
+      for (let k = 0; k < K; k++) {
+        const ot = typeNc[k] >> 1;
+        spanMask.fill(1);
+        spanMask[0] = 0;
+        if (ot === OBJ_CIRCLE) {
+          spanMask.fill(0);
+          spanMask[0] = 1;
+        } else if (ot === OBJ_SLIDER) {
+          const rem = Math.max(1, rawT - 1 - startSlots[k]);
+          if (rem < SPAN_VOCAB - 1) spanMask.fill(0, rem + 1);
+        } else {
+          spanMask[1] = 0;
+          spanMask[2] = 0;
+        }
+        spanTok[k] = sampleCategoricalRow(spanLogits, k * SPAN_VOCAB, SPAN_VOCAB, input.temperature, input.topP, rng, spanMask);
+        let r = sampleCategoricalRow(repLogits, k * REPEAT_VOCAB, REPEAT_VOCAB, input.temperature, input.topP, rng);
+        if (ot !== OBJ_SLIDER) {
+          r = 0;
+        } else {
+          const sp = Math.max(1, spanTok[k]);
+          const maxR = Math.max(1, Math.min(REPEAT_VOCAB, Math.floor((rawT - 1 - startSlots[k]) / sp)));
+          if (r + 1 > maxR) r = maxR - 1;
+        }
+        repTok[k] = r;
+      }
+
+      const m3 = await runMicro(m2.seq_out, 3, spanTok, repTok, null, curAudio);
+      safeDispose(m2.seq_out);
+      const svLogits = applyCfg(m3.sv.data as Float32Array, SV_TABLE.length, K, input.cfgScale);
+      const svTok = new Int32Array(K);
+      for (let k = 0; k < K; k++) {
+        svTok[k] =
+          (typeNc[k] >> 1) === OBJ_SLIDER
+            ? sampleCategoricalRow(svLogits, k * SV_TABLE.length, SV_TABLE.length, input.temperature, input.topP, rng)
+            : SV_DEFAULT_BIN;
+      }
+
+      const m4 = await runMicro(m3.seq_out, 4, svTok, null, null, curAudio);
+      safeDispose(m3.seq_out);
+      const distLogits = applyCfg(m4.dist.data as Float32Array, DIST_VOCAB, K, input.cfgScale);
+      const distResPred = m4.dist_res.data as Float32Array;
+      const distTok = new Int32Array(K);
+      const distRes = new Float32Array(K);
+      const pairMasks: Uint8Array[] = [];
+
+      for (let k = 0; k < K; k++) {
+        const dtTail = Math.max(1.0, slotTimeMs[startSlots[k]] - slotTimeMs[curSlots[k]]);
+        const { validDist, validPair } = core.validPolarMasks(
+          exList[k],
+          eyList[k],
+          thetaList[k],
+          dtTail,
+          prevKind[k] === PREV_SLIDER,
+          24.0,
+          true,
+        );
+        pairMasks.push(validPair);
+        distTok[k] = sampleCategoricalRow(distLogits, k * DIST_VOCAB, DIST_VOCAB, input.temperature, input.topP, rng, validDist);
+        distRes[k] = distTok[k] > 0 ? distResPred[k] : 0;
+      }
+
+      const m5 = await runMicro(m4.seq_out, 5, distTok, null, distRes, curAudio);
+      safeDispose(m4.seq_out);
+      const angLogits = applyCfg(m5.angle.data as Float32Array, ANGLE_VOCAB, K, input.cfgScale);
+      const angResPred = m5.angle_res.data as Float32Array;
+      const angTok = new Int32Array(K);
+      const angRes = new Float32Array(K);
+      const hxList = new Float64Array(K);
+      const hyList = new Float64Array(K);
+      const thetaInList = new Float64Array(K);
+      const plList = new Float64Array(K);
+
+      for (let k = 0; k < K; k++) {
+        const angMaskOffset = distTok[k] * ANGLE_VOCAB;
+        angTok[k] = sampleCategoricalRow(
+          angLogits,
+          k * ANGLE_VOCAB,
+          ANGLE_VOCAB,
+          input.temperature,
+          input.topP,
+          rng,
+          pairMasks[k],
+          angMaskOffset,
+        );
+        angRes[k] = distTok[k] > 0 ? angResPred[k] : 0;
+
+        const dPx = dequantizeDist(distTok[k], distRes[k]);
+        if (distTok[k] === 0) {
+          hxList[k] = exList[k];
+          hyList[k] = eyList[k];
+          thetaInList[k] = thetaList[k];
+        } else {
+          const absA = wrapAngle(thetaList[k] + dequantizeAngle(angTok[k], angRes[k]));
+          hxList[k] = Math.max(8.0, Math.min(PLAYFIELD_W - 8.0, exList[k] + dPx * Math.cos(absA)));
+          hyList[k] = Math.max(8.0, Math.min(PLAYFIELD_H - 8.0, eyList[k] + dPx * Math.sin(absA)));
+          thetaInList[k] = absA;
+        }
+        if ((typeNc[k] >> 1) === OBJ_SLIDER) {
+          const sp = Math.max(1, spanTok[k]);
+          const rp = repTok[k] + 1;
+          const eSlot = Math.min(rawT - 1, startSlots[k] + sp * rp);
+          const sb = Math.max(1e-3, (beatPos[eSlot] - beatPos[startSlots[k]]) / rp);
+          plList[k] = Math.max(MIN_SLIDER_SCALE_PX, sb * 100.0 * sm * SV_TABLE[svTok[k]]);
+        }
+      }
+
+      const anySlider = Array.from(
+        { length: K },
+        (_, k) => !finished[k] && deltaTok[k] < DELTA_SKIP_48 && (typeNc[k] >> 1) === OBJ_SLIDER,
+      ).some(Boolean);
+      const exitAngTok = new Int32Array(K).fill(SLIDER_EXIT_VOCAB >> 1);
+      const crTok = new Int32Array(K).fill(CHORD_RATIO_VOCAB - 1);
+      const c1aTok = new Int32Array(K);
+      const c1pTok = new Int32Array(K).fill(C_PERP_ZERO_BIN);
+      const c2aTok = new Int32Array(K);
+      const c2pTok = new Int32Array(K).fill(C_PERP_ZERO_BIN);
+
+      if (anySlider) {
+        const m6 = await runMicro(m5.seq_out, 6, angTok, null, angRes, curAudio);
+        safeDispose(m5.seq_out);
+        const exitLogits = applyCfg(m6.exit_ang.data as Float32Array, SLIDER_EXIT_VOCAB, K, input.cfgScale);
+        for (let k = 0; k < K; k++) {
+          if ((typeNc[k] >> 1) === OBJ_SLIDER) {
+            const exMask = core.validSliderExitMask(hxList[k], hyList[k], thetaInList[k], plList[k], 12.0);
+            exitAngTok[k] = sampleCategoricalRow(exitLogits, k * SLIDER_EXIT_VOCAB, SLIDER_EXIT_VOCAB, input.temperature, input.topP, rng, exMask);
+          }
+        }
+        const m7 = await runMicro(m6.seq_out, 7, exitAngTok, null, null, curAudio);
+        safeDispose(m6.seq_out);
+        const crLogits = applyCfg(m7.chord_ratio.data as Float32Array, CHORD_RATIO_VOCAB, K, input.cfgScale);
+        const c1aLogits = applyCfg(m7.c1_along.data as Float32Array, 21, K, input.cfgScale);
+        for (let k = 0; k < K; k++) {
+          crTok[k] = sampleCategoricalRow(crLogits, k * CHORD_RATIO_VOCAB, CHORD_RATIO_VOCAB, input.temperature, input.topP, rng);
+          c1aTok[k] = sampleCategoricalRow(c1aLogits, k * 21, 21, input.temperature, input.topP, rng);
+        }
+        const m8 = await runMicro(m7.seq_out, 8, crTok, c1aTok, null, curAudio);
+        safeDispose(m7.seq_out);
+        const c1pLogits = applyCfg(m8.c1_perp.data as Float32Array, 33, K, input.cfgScale);
+        const c2aLogits = applyCfg(m8.c2_along.data as Float32Array, 21, K, input.cfgScale);
+        for (let k = 0; k < K; k++) {
+          c1pTok[k] = sampleCategoricalRow(c1pLogits, k * 33, 33, input.temperature, input.topP, rng);
+          c2aTok[k] = sampleCategoricalRow(c2aLogits, k * 21, 21, input.temperature, input.topP, rng);
+        }
+        const m9 = await runMicro(m8.seq_out, 9, c1pTok, c2aTok, null, curAudio);
+        safeDispose(m8.seq_out);
+        const c2pLogits = applyCfg(m9.c2_perp.data as Float32Array, 33, K, input.cfgScale);
+        safeDispose(m9.seq_out);
+        for (let k = 0; k < K; k++) {
+          c2pTok[k] = sampleCategoricalRow(c2pLogits, k * 33, 33, input.temperature, input.topP, rng);
+        }
+      } else {
+        safeDispose(m5.seq_out);
+      }
+
+      // Advance physical state & record events via unified Blood core
+      for (let k = 0; k < K; k++) {
+        const dtok = deltaTok[k];
+        if (!finished[k] && dtok !== DELTA_EOS) {
+          if (dtok === DELTA_SKIP_48) {
+            curSlots[k] = startSlots[k];
+            prevKind[k] = PREV_SKIP;
             prevOdd[k] = 0;
-            prevDist[k] = 0;
+            typeNc[k] = 0;
+            spanTok[k] = 0;
+            repTok[k] = 0;
+            svTok[k] = SV_DEFAULT_BIN;
             distTok[k] = 0;
             angTok[k] = ANGLE_VOCAB >> 1;
             exitAngTok[k] = SLIDER_EXIT_VOCAB >> 1;
             crTok[k] = CHORD_RATIO_VOCAB - 1;
             c1pTok[k] = C_PERP_ZERO_BIN;
             c2pTok[k] = C_PERP_ZERO_BIN;
-          } else if (ot === OBJ_CIRCLE) {
-            const dPx = Math.hypot(hxList[k] - exList[k], hyList[k] - eyList[k]);
-            allEvents[k].push({ objType: OBJ_CIRCLE, newCombo: nc, timeMs: tMs, endTimeMs: tMs, x: hxList[k], y: hyList[k] });
-            curSlots[k] = sSlot;
-            exList[k] = hxList[k];
-            eyList[k] = hyList[k];
-            thetaList[k] = thetaInList[k];
-            prevKind[k] = PREV_CIRCLE;
-            prevOdd[k] = 0;
-            prevDist[k] = dPx;
-            exitAngTok[k] = SLIDER_EXIT_VOCAB >> 1;
-            crTok[k] = CHORD_RATIO_VOCAB - 1;
-            c1pTok[k] = C_PERP_ZERO_BIN;
-            c2pTok[k] = C_PERP_ZERO_BIN;
           } else {
-            const dPx = Math.hypot(hxList[k] - exList[k], hyList[k] - eyList[k]);
-            const sp = Math.max(1, spanTok[k]);
-            const rp = repTok[k] + 1;
-            const svm = SV_TABLE[svTok[k]];
-            const eSlot = Math.min(rawT - 1, sSlot + sp * rp);
-            const uVec = decodeSliderLocalCurve(
-              thetaInList[k], exitAngTok[k], crTok[k], c1aTok[k], c1pTok[k], c2aTok[k], c2pTok[k],
-            );
-            allEvents[k].push({
-              objType: OBJ_SLIDER,
-              newCombo: nc,
-              timeMs: tMs,
-              endTimeMs: slotTimeMs[eSlot],
-              x: hxList[k],
-              y: hyList[k],
-              pixelLength: plList[k],
-              repeats: rp,
-              svMult: svm,
-              uVec,
-            });
-            curSlots[k] = eSlot;
-            const [nex, ney, neth] = advanceSliderCursor(hxList[k], hyList[k], uVec, plList[k], rp, thetaInList[k]);
-            exList[k] = nex;
-            eyList[k] = ney;
-            thetaList[k] = neth;
-            prevKind[k] = PREV_SLIDER;
-            prevOdd[k] = rp % 2 === 1 ? 1 : 0;
-            prevDist[k] = dPx;
+            const sSlot = startSlots[k];
+            const tMs = slotTimeMs[sSlot];
+            const ot = typeNc[k] >> 1;
+            const nc = allEvents[k].length === 0 ? true : (typeNc[k] & 1) === 1;
+            if (ot === OBJ_SPINNER) {
+              const sp = Math.max(1, spanTok[k]);
+              const eSlot = Math.min(rawT - 1, sSlot + sp * 4);
+              allEvents[k].push({ objType: OBJ_SPINNER, newCombo: nc, timeMs: tMs, endTimeMs: slotTimeMs[eSlot], x: 256, y: 192 });
+              curSlots[k] = eSlot;
+              exList[k] = 256;
+              eyList[k] = 192;
+              prevKind[k] = PREV_SPINNER;
+              prevOdd[k] = 0;
+              prevDist[k] = 0;
+              distTok[k] = 0;
+              angTok[k] = ANGLE_VOCAB >> 1;
+              exitAngTok[k] = SLIDER_EXIT_VOCAB >> 1;
+              crTok[k] = CHORD_RATIO_VOCAB - 1;
+              c1pTok[k] = C_PERP_ZERO_BIN;
+              c2pTok[k] = C_PERP_ZERO_BIN;
+            } else if (ot === OBJ_CIRCLE) {
+              const dPx = Math.hypot(hxList[k] - exList[k], hyList[k] - eyList[k]);
+              allEvents[k].push({ objType: OBJ_CIRCLE, newCombo: nc, timeMs: tMs, endTimeMs: tMs, x: hxList[k], y: hyList[k] });
+              curSlots[k] = sSlot;
+              exList[k] = hxList[k];
+              eyList[k] = hyList[k];
+              thetaList[k] = thetaInList[k];
+              prevKind[k] = PREV_CIRCLE;
+              prevOdd[k] = 0;
+              prevDist[k] = dPx;
+              exitAngTok[k] = SLIDER_EXIT_VOCAB >> 1;
+              crTok[k] = CHORD_RATIO_VOCAB - 1;
+              c1pTok[k] = C_PERP_ZERO_BIN;
+              c2pTok[k] = C_PERP_ZERO_BIN;
+            } else {
+              const dPx = Math.hypot(hxList[k] - exList[k], hyList[k] - eyList[k]);
+              const sp = Math.max(1, spanTok[k]);
+              const rp = repTok[k] + 1;
+              const svm = SV_TABLE[svTok[k]];
+              const eSlot = Math.min(rawT - 1, sSlot + sp * rp);
+              const uVec = core.decodeSliderCurve(
+                thetaInList[k],
+                exitAngTok[k],
+                crTok[k],
+                c1aTok[k],
+                c1pTok[k],
+                c2aTok[k],
+                c2pTok[k],
+              );
+              allEvents[k].push({
+                objType: OBJ_SLIDER,
+                newCombo: nc,
+                timeMs: tMs,
+                endTimeMs: slotTimeMs[eSlot],
+                x: hxList[k],
+                y: hyList[k],
+                pixelLength: plList[k],
+                repeats: rp,
+                svMult: svm,
+                uVec,
+              });
+              curSlots[k] = eSlot;
+              const [nex, ney, neth] = core.advanceSliderCursor(hxList[k], hyList[k], uVec, plList[k], rp, thetaInList[k]);
+              exList[k] = nex;
+              eyList[k] = ney;
+              thetaList[k] = neth;
+              prevKind[k] = PREV_SLIDER;
+              prevOdd[k] = rp % 2 === 1 ? 1 : 0;
+              prevDist[k] = dPx;
+            }
           }
+        }
+
+        const row = [
+          deltaTok[k], typeNc[k], spanTok[k], repTok[k], svTok[k],
+          distTok[k], angTok[k], exitAngTok[k], crTok[k], c1pTok[k], c2pTok[k],
+        ];
+        for (let j = 0; j < 11; j++) {
+          prevTokens[k * 11 + j] = BigInt(row[j]);
+          if (useCfg) prevTokens[(K + k) * 11 + j] = BigInt(row[j]);
         }
       }
 
-      // Write summary tokens for next step
-      const row = [
-        deltaTok[k], typeNc[k], spanTok[k], repTok[k], svTok[k],
-        distTok[k], angTok[k], exitAngTok[k], crTok[k], c1pTok[k], c2pTok[k],
-      ];
-      for (let j = 0; j < 11; j++) {
-        prevTokens[k * 11 + j] = BigInt(row[j]);
-        if (useCfg) prevTokens[(K + k) * 11 + j] = BigInt(row[j]);
+      if (stepI % 16 === 0) {
+        let maxSlot = 0;
+        for (let k = 0; k < K; k++) if (curSlots[k] > maxSlot) maxSlot = curSlots[k];
+        const songProg = Math.min(1, maxSlot / Math.max(1, rawT - 1));
+        onProgress({
+          stage: "sample",
+          label: `Generating beatmap (${Math.round(songProg * 100)}% · ${allEvents[0].length} objects · Bo${K})`,
+          fraction: 0.36 + 0.56 * songProg,
+          backend: sessions.backend,
+        });
       }
     }
-
-    if (stepI % 16 === 0) {
-      let maxSlot = 0;
-      for (let k = 0; k < K; k++) if (curSlots[k] > maxSlot) maxSlot = curSlots[k];
-      const songProg = Math.min(1, maxSlot / Math.max(1, rawT - 1));
-      onProgress({
-        stage: "sample",
-        label: `Generating beatmap (${Math.round(songProg * 100)}% of song · ${allEvents[0].length} objects · Bo${K})`,
-        fraction: 0.36 + 0.56 * songProg,
-        backend: sessions.backend,
-      });
-      await yieldToUi();
-    }
+  } finally {
+    // Always release GPU-resident buffers
+    safeDispose(pastK);
+    safeDispose(pastV);
+    safeDispose(beatMaskTensor);
+    safeDispose(crossKTensor);
+    safeDispose(crossVTensor);
+    safeDispose(adaTensor);
   }
 
-  // 5. Score candidates with same-origin Blood WASM (`rosu_blood.wasm`)
-  onProgress({ stage: "score", label: `Scoring ${K} candidates with Blood rosu-pp WASM...`, fraction: 0.94, backend: sessions.backend });
-  await yieldToUi();
+  // 5. Score candidates in one unified Blood WASM call (`mappu_score_candidate`)
+  onProgress({
+    stage: "score",
+    label: `Scoring ${K} candidates with Blood rosu-pp WASM...`,
+    fraction: 0.94,
+    backend: sessions.backend,
+  });
 
-  const fileMeta = parseArtistTitleFromFilename(opts.audioFile.name);
-  const artist = opts.artistOverride.trim() || refArtist || fileMeta.artist;
-  const title = opts.titleOverride.trim() || refTitle || fileMeta.title;
-  const version = `Mappu ${opts.targetSr.toFixed(1)}*`;
-  const audioExt = (opts.audioFile.name.split(".").pop() || "mp3").toLowerCase();
+  const fileMeta = parseArtistTitleFromFilename(input.audioFileName);
+  const artist = input.artistOverride.trim() || refArtist || fileMeta.artist;
+  const title = input.titleOverride.trim() || refTitle || fileMeta.title;
+  const version = `Mappu ${input.targetSr.toFixed(1)}*`;
+  const audioExt = (input.audioFileName.split(".").pop() || "mp3").toLowerCase();
   const audioFilename = `audio.${audioExt}`;
 
   const osuOpts = {
@@ -931,7 +1060,7 @@ export async function generateBeatmapInBrowser(
     creator: "Mappu",
     version,
     audioFilename,
-    circleSize: opts.circleSize,
+    circleSize: input.circleSize,
     approachRate: autoDiff.approachRate,
     overallDifficulty: autoDiff.overallDifficulty,
     hpDrainRate: autoDiff.hpDrainRate,
@@ -946,23 +1075,16 @@ export async function generateBeatmapInBrowser(
 
   for (let k = 0; k < K; k++) {
     if (allEvents[k].length < 8) continue;
-    const { osuText, resolvedEvents } = decodeToOsu(slotTimeMs, redlines, allEvents[k], osuOpts);
+    const { osuText, resolvedEvents } = decodeToOsu(core, slotTimeMs, redlines, allEvents[k], osuOpts);
     try {
-      const [rating] = rateBeatmapWithExports(wasmEx, osuText, { clockRates: [1.0], lazer: true });
-      if (!(rating.stars > 0.1)) continue;
-      const srErr = Math.abs(rating.stars - opts.targetSr);
-      const meanStrain = Math.max(rating.meanAimStrain, rating.meanSpeedStrain, 1.0);
-      const peakStrain = Math.max(rating.maxAimStrain, rating.maxSpeedStrain);
-      const spikePen = 0.15 * Math.max(0.0, peakStrain / meanStrain - 2.6);
-      const consecOv = computeConsecOverlapRatio(resolvedEvents, opts.circleSize);
-      const stackPen = 1.5 * Math.max(0.0, consecOv - 0.14);
-      const score = srErr + spikePen + stackPen;
-      if (score < bestScore) {
-        bestScore = score;
+      const scored = core.scoreCandidate(osuText, input.targetSr, input.circleSize, true);
+      if (!(scored.rating.stars > 0.1)) continue;
+      if (scored.score < bestScore) {
+        bestScore = scored.score;
         bestIdx = k;
         bestOsu = osuText;
         bestEvents = resolvedEvents;
-        bestRating = rating;
+        bestRating = scored.rating;
       }
     } catch {
       // Skip degenerate candidate
@@ -970,16 +1092,16 @@ export async function generateBeatmapInBrowser(
   }
 
   if (!bestOsu || !bestRating) {
-    const fb = decodeToOsu(slotTimeMs, redlines, allEvents[0] ?? [], osuOpts);
+    const fb = decodeToOsu(core, slotTimeMs, redlines, allEvents[0] ?? [], osuOpts);
     bestOsu = fb.osuText;
     bestEvents = fb.resolvedEvents;
-    [bestRating] = rateBeatmapWithExports(wasmEx, bestOsu, { clockRates: [1.0], lazer: true });
+    [bestRating] = core.rateBeatmap(bestOsu, { clockRates: [1.0], lazer: true });
   }
 
   const safeBase = sanitizeFilename(`${artist} - ${title} (${version})`);
   const osuFilename = `${safeBase}.osu`;
   const oszFilename = `${safeBase}.osz`;
-  const oszBytes = buildOszBytes(bestOsu, osuFilename, audioBytes, audioFilename);
+  const oszBytes = buildOszBytes(bestOsu, osuFilename, input.audioBytes, audioFilename);
 
   return {
     osuText: bestOsu,
@@ -990,7 +1112,7 @@ export async function generateBeatmapInBrowser(
     title,
     artist,
     version,
-    durationMs: decoded.durationMs,
+    durationMs: input.durationMs,
     redlines,
     events: bestEvents,
     rating: bestRating,
@@ -998,7 +1120,7 @@ export async function generateBeatmapInBrowser(
     totalCandidates: K,
     elapsedSec: (performance.now() - t0) / 1000,
     backend: sessions.backend,
-    circleSize: opts.circleSize,
+    circleSize: input.circleSize,
     approachRate: autoDiff.approachRate,
   };
 }

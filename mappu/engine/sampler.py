@@ -9,6 +9,7 @@ import torch
 from torch.nn import functional as F
 
 from mappu.beatmap.metrics import compute_beatmap_metrics, osu_content_stack_metrics
+from mappu.beatmap.rosu_blood import blood_score_candidate
 from mappu.engine.model import MappuModel
 from mappu.engine.schema import (
     ANGLE_VOCAB,
@@ -627,27 +628,44 @@ def select_best_candidate(
             events=evs,
             **osu_kwargs,
         )
-        m = compute_beatmap_metrics(content=osu_text, lazer=True)
-        sm = osu_content_stack_metrics(osu_text)
-        if m is None or m.stars <= 0.1:
-            continue
-        sr_err = abs(m.stars - float(target_sr))
-        mean_strain = max(m.mean_aim_strain, m.mean_speed_strain, 1.0)
-        peak_strain = max(m.max_aim_strain, m.max_speed_strain)
-        spike_pen = 0.15 * max(0.0, (peak_strain / mean_strain) - 2.6)
-        stack_pen = 1.5 * max(0.0, sm["consec_overlap"] - 0.14)
-        score = sr_err + spike_pen + stack_pen
+        cs = float(osu_kwargs.get("circle_size", 4.0))
+        scored = blood_score_candidate(osu_text, target_sr=float(target_sr), circle_size=cs, lazer=True)
+        if scored is not None:
+            r, consec_ov, score = scored
+            if r.stars <= 0.1:
+                continue
+            info = {
+                "sr": round(float(r.stars), 3),
+                "pp": round(float(r.pp), 1),
+                "aim_sr": round(float(r.aim), 3),
+                "speed_sr": round(float(r.speed), 3),
+                "objects": len(evs),
+                "ov1r_pct": round(consec_ov * 100.0, 1),
+                "consec_ov_pct": round(consec_ov * 100.0, 1),
+                "score": round(float(score), 4),
+            }
+        else:
+            m = compute_beatmap_metrics(content=osu_text, lazer=True)
+            sm = osu_content_stack_metrics(osu_text)
+            if m is None or m.stars <= 0.1:
+                continue
+            sr_err = abs(m.stars - float(target_sr))
+            mean_strain = max(m.mean_aim_strain, m.mean_speed_strain, 1.0)
+            peak_strain = max(m.max_aim_strain, m.max_speed_strain)
+            spike_pen = 0.15 * max(0.0, (peak_strain / mean_strain) - 2.6)
+            stack_pen = 1.5 * max(0.0, sm["consec_overlap"] - 0.14)
+            score = sr_err + spike_pen + stack_pen
 
-        info = {
-            "sr": round(float(m.stars), 3),
-            "pp": round(float(m.pp), 1),
-            "aim_sr": round(float(m.aim), 3),
-            "speed_sr": round(float(m.speed), 3),
-            "objects": len(evs),
-            "ov1r_pct": round(sm["overlap_1r"] * 100.0, 1),
-            "consec_ov_pct": round(sm["consec_overlap"] * 100.0, 1),
-            "score": round(float(score), 4),
-        }
+            info = {
+                "sr": round(float(m.stars), 3),
+                "pp": round(float(m.pp), 1),
+                "aim_sr": round(float(m.aim), 3),
+                "speed_sr": round(float(m.speed), 3),
+                "objects": len(evs),
+                "ov1r_pct": round(sm["overlap_1r"] * 100.0, 1),
+                "consec_ov_pct": round(sm["consec_overlap"] * 100.0, 1),
+                "score": round(float(score), 4),
+            }
         if score < best_score:
             best_score = score
             best_osu = osu_text

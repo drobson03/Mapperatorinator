@@ -5,9 +5,9 @@ import { Command, Component, UiSchema } from "effect/ui";
 import { Canvas, Html, HtmlFiles, HtmlSubscription } from "effect/ui/html";
 import {
   detectWebGpuSupport,
-  generateBeatmapInBrowser,
-  type GenerateOptions,
-} from "./engine/inference.ts";
+  generateBeatmapInWorker,
+  type BrowserGenerateRequest,
+} from "./engine/workerClient.ts";
 import { autoDifficultyParams, OBJ_SLIDER } from "./engine/schema.ts";
 import {
   DEFAULT_NEG_TAGS,
@@ -183,7 +183,7 @@ const RunGenerate = Command.make(
 
         const parsedBpm = Number.parseFloat(args.manualBpm);
         const parsedOffset = Number.parseFloat(args.manualOffsetMs);
-        const opts: GenerateOptions = {
+        const opts: BrowserGenerateRequest = {
           audioFile,
           refFile: runtimeStore.refFile,
           precision: args.precision,
@@ -203,7 +203,7 @@ const RunGenerate = Command.make(
           seed: args.seed,
         };
 
-        void generateBeatmapInBrowser(
+        void generateBeatmapInWorker(
           opts,
           (p) => {
             Queue.offerUnsafe(

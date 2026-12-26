@@ -52,3 +52,39 @@ test "objects are sorted by time" {
     let map = map_of("1,1,2000,1,0\n2,2,1000,1,0\n")
     assert map.hit_objects[0].start_time == 1000.0
 }
+
+test "mappu polar masks keep coordinates in bounds and block high-speed snaps" {
+    let dmask = Vec.filled<u8>(MAPPU_DIST_VOCAB, 0)
+    let pmask = Vec.filled<u8>(MAPPU_DIST_VOCAB * MAPPU_ANGLE_VOCAB, 0)
+    let st = valid_polar_masks_impl(30.0, 30.0, 0.0, 90.0, false, 24.0, true, mut dmask[..], mut pmask[..])
+    assert st == OK
+    assert dmask[0] == 1
+    // Bin 0 of angle is -pi (-180 deg), which should be masked for fast dist >= 28 px
+    assert pmask[40 * MAPPU_ANGLE_VOCAB + 0] == 0
+}
+
+test "mappu slider curve decode, cursor advance, and anchor reconstruction" {
+    let uvec = Vec.filled<f64>(7, 0.0)
+    assert decode_slider_curve_impl(0.0, 36, 24, 10, 16, 10, 16, mut uvec[..]) == OK
+    assert close(uvec[4], 1.0)
+    let cur = Vec.filled<f64>(3, 0.0)
+    assert advance_slider_cursor_impl(100.0, 100.0, uvec[..6], 120.0, 1, 0.0, mut cur[..]) == OK
+    assert close(cur[0], 220.0)
+    assert close(cur[1], 100.0)
+    let anchors = Vec.filled<i32>(6, 0)
+    let cnt = reconstruct_slider_anchors_impl(100.0, 100.0, uvec[..6], 120.0, mut anchors[..])
+    assert cnt == 1
+    assert anchors[0] == 220
+    assert anchors[1] == 100
+}
+
+test "mappu candidate scorer matches rosu rating and computes overlap" {
+    let fields = Vec.filled<f64>(MAPPU_SCORE_FIELDS, 0.0)
+    let status = score_candidate_impl(
+        std.bytes.of_str("${HEADER}${MIXED}").view_of(), 5.0, 4.0, true, mut fields[..]
+    )
+    assert status == OK
+    assert close(fields[0], 1.3580469992518818)
+    assert fields[20] >= 0.0 && fields[20] <= 1.0
+    assert fields[21] >= (5.0 - fields[0]).abs() - 1e-9
+}

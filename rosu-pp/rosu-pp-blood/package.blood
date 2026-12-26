@@ -1,5 +1,17 @@
 Package {
     name: "rosu"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["rosu_blood_calculate", "rosu_blood_fields"] }
+    ffi: Ffi {
+        symbols: [
+            "rosu_blood_calculate",
+            "rosu_blood_fields",
+            "mappu_encode_cursor_state",
+            "mappu_valid_polar_masks",
+            "mappu_valid_slider_exit_mask",
+            "mappu_decode_slider_curve",
+            "mappu_advance_slider_cursor",
+            "mappu_reconstruct_slider_anchors",
+            "mappu_score_candidate",
+        ]
+    }
 }

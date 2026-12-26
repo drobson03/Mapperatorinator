@@ -95,7 +95,216 @@ def _library() -> ctypes.CDLL:
     lib.blood_last_trap_msg.restype = ctypes.c_char_p
     if lib.rosu_blood_fields() != _N_FIELDS:
         raise ImportError(f"{path} was built from a different version of rosu-pp-blood")
+    _bind_mappu_core(lib)
     return lib
+
+
+def _bind_mappu_core(lib: ctypes.CDLL) -> None:
+    """Bind optional unified Mappu beatmap/physics/scoring symbols exported by mappu_core.blood."""
+    if not hasattr(lib, "mappu_valid_polar_masks"):
+        return
+    u8p = ctypes.POINTER(ctypes.c_uint8)
+    f32p = ctypes.POINTER(ctypes.c_float)
+    f64p = ctypes.POINTER(ctypes.c_double)
+    i32p = ctypes.POINTER(ctypes.c_int32)
+
+    lib.mappu_encode_cursor_state.argtypes = [
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+        f32p, ctypes.c_size_t,
+    ]
+    lib.mappu_encode_cursor_state.restype = ctypes.c_int32
+
+    lib.mappu_valid_polar_masks.argtypes = [
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_int32, ctypes.c_double, ctypes.c_int32,
+        u8p, ctypes.c_size_t, u8p, ctypes.c_size_t,
+    ]
+    lib.mappu_valid_polar_masks.restype = ctypes.c_int32
+
+    lib.mappu_valid_slider_exit_mask.argtypes = [
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_double, u8p, ctypes.c_size_t,
+    ]
+    lib.mappu_valid_slider_exit_mask.restype = ctypes.c_int32
+
+    lib.mappu_decode_slider_curve.argtypes = [
+        ctypes.c_double,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        f64p, ctypes.c_size_t,
+    ]
+    lib.mappu_decode_slider_curve.restype = ctypes.c_int32
+
+    lib.mappu_advance_slider_cursor.argtypes = [
+        ctypes.c_double, ctypes.c_double, f64p, ctypes.c_size_t,
+        ctypes.c_double, ctypes.c_int32, ctypes.c_double,
+        f64p, ctypes.c_size_t,
+    ]
+    lib.mappu_advance_slider_cursor.restype = ctypes.c_int32
+
+    lib.mappu_reconstruct_slider_anchors.argtypes = [
+        ctypes.c_double, ctypes.c_double, f64p, ctypes.c_size_t,
+        ctypes.c_double, i32p, ctypes.c_size_t,
+    ]
+    lib.mappu_reconstruct_slider_anchors.restype = ctypes.c_int32
+
+    lib.mappu_score_candidate.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+        f64p, ctypes.c_size_t,
+    ]
+    lib.mappu_score_candidate.restype = ctypes.c_int32
+
+
+@lru_cache(maxsize=1)
+def _mappu_core_lib() -> ctypes.CDLL | None:
+    try:
+        lib = _library()
+    except ImportError:
+        return None
+    return lib if hasattr(lib, "mappu_valid_polar_masks") else None
+
+
+def blood_encode_cursor_state(
+    ex: float, ey: float, theta: float, prev_kind: int, prev_odd_rep: bool, prev_dist_px: float
+):
+    lib = _mappu_core_lib()
+    if lib is None:
+        return None
+    import numpy as np
+    out = np.empty(46, dtype=np.float32)
+    st = lib.mappu_encode_cursor_state(
+        float(ex), float(ey), float(theta), int(prev_kind), int(bool(prev_odd_rep)), float(prev_dist_px),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 46,
+    )
+    return out if st == _OK else None
+
+
+def blood_valid_polar_masks(
+    ex: float,
+    ey: float,
+    theta: float,
+    dt_tail_ms: float,
+    prev_was_slider: bool,
+    margin: float,
+    apply_physics: bool,
+):
+    lib = _mappu_core_lib()
+    if lib is None:
+        return None
+    import numpy as np
+    out_dist = np.empty(96, dtype=np.uint8)
+    out_pair = np.empty((96, 72), dtype=np.uint8)
+    st = lib.mappu_valid_polar_masks(
+        float(ex), float(ey), float(theta), float(dt_tail_ms),
+        int(bool(prev_was_slider)), float(margin), int(bool(apply_physics)),
+        out_dist.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), 96,
+        out_pair.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), 96 * 72,
+    )
+    if st != _OK:
+        return None
+    return out_dist.astype(bool), out_pair.astype(bool)
+
+
+def blood_valid_slider_exit_mask(
+    hx: float, hy: float, theta_in: float, pixel_length: float, margin: float
+):
+    lib = _mappu_core_lib()
+    if lib is None:
+        return None
+    import numpy as np
+    out = np.empty(72, dtype=np.uint8)
+    st = lib.mappu_valid_slider_exit_mask(
+        float(hx), float(hy), float(theta_in), float(pixel_length), float(margin),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), 72,
+    )
+    return out.astype(bool) if st == _OK else None
+
+
+def blood_decode_slider_curve(
+    theta_in: float,
+    exit_ang_bin: int,
+    chord_ratio_bin: int,
+    c1_along_bin: int,
+    c1_perp_bin: int,
+    c2_along_bin: int,
+    c2_perp_bin: int,
+):
+    lib = _mappu_core_lib()
+    if lib is None:
+        return None
+    import numpy as np
+    out = np.empty(7, dtype=np.float64)
+    st = lib.mappu_decode_slider_curve(
+        float(theta_in), int(exit_ang_bin), int(chord_ratio_bin),
+        int(c1_along_bin), int(c1_perp_bin), int(c2_along_bin), int(c2_perp_bin),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), 7,
+    )
+    if st != _OK:
+        return None
+    return out[:6].astype(np.float32).reshape(3, 2), float(out[6])
+
+
+def blood_advance_slider_cursor(
+    hx: float, hy: float, u_vec, pixel_length: float, repeats: int, theta_in: float
+):
+    lib = _mappu_core_lib()
+    if lib is None:
+        return None
+    import numpy as np
+    u = np.ascontiguousarray(u_vec, dtype=np.float64).reshape(6)
+    out = np.empty(3, dtype=np.float64)
+    st = lib.mappu_advance_slider_cursor(
+        float(hx), float(hy),
+        u.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), 6,
+        float(pixel_length), int(repeats), float(theta_in),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), 3,
+    )
+    if st != _OK:
+        return None
+    return float(out[0]), float(out[1]), float(out[2])
+
+
+def blood_reconstruct_slider_anchors(hx: float, hy: float, u_vec, pixel_length: float):
+    lib = _mappu_core_lib()
+    if lib is None:
+        return None
+    import numpy as np
+    u = np.ascontiguousarray(u_vec, dtype=np.float64).reshape(6)
+    out = np.empty(6, dtype=np.int32)
+    count = lib.mappu_reconstruct_slider_anchors(
+        float(hx), float(hy),
+        u.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), 6,
+        float(pixel_length),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), 6,
+    )
+    if count <= 0:
+        return None
+    pts = [(int(out[2 * i]), int(out[2 * i + 1])) for i in range(count)]
+    return ("L" if count == 1 else "B"), pts
+
+
+def blood_score_candidate(
+    osu: str | bytes,
+    *,
+    target_sr: float,
+    circle_size: float,
+    lazer: bool = True,
+) -> tuple[Rating, float, float] | None:
+    """Rate a candidate `.osu` AND compute `(Rating, consec_ov1r, composite_score)` in one Blood call."""
+    lib = _mappu_core_lib()
+    if lib is None:
+        return None
+    data = osu.encode("utf-8", "surrogatepass") if isinstance(osu, str) else bytes(osu)
+    out = (ctypes.c_double * (_N_FIELDS + 2))()
+    status = lib.mappu_score_candidate(
+        data, len(data), float(target_sr), float(circle_size), int(bool(lazer)), out, _N_FIELDS + 2,
+    )
+    if status != _OK:
+        return None
+    rating = Rating(*out[:_N_FIELDS])
+    return rating, float(out[_N_FIELDS]), float(out[_N_FIELDS + 1])
 
 
 def _rate_beatmap_rosu_pp_py(

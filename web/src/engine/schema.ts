@@ -1,10 +1,13 @@
-/** Beat-grid builder, polar-flow codec, hard playfield/physics masks, and .osu / .osz serializer.
+/** Beat-grid builder, token tables, and .osu / .osz serializer.
  *
- * Exact TypeScript port of `mappu/engine/schema.py`, `mappu/rhythm/grid.py`, and `mappu/placement/export.py`.
+ * All physics masks, cursor-state encoding, slider curve decoding/reconstruction,
+ * and Best-of-K scoring delegate directly to the unified Blood WASM core (`BloodCore`),
+ * sharing one implementation with Python (`rosu-pp/rosu-pp-blood/mappu_core.blood`).
  */
 
 import { zipSync, strToU8 } from "fflate";
 import type { Redline, TimingTableEntry } from "./audioSpec.ts";
+import type { BloodCore } from "./rosuWasm.ts";
 
 export const PLAYFIELD_W = 512.0;
 export const PLAYFIELD_H = 384.0;
@@ -27,7 +30,7 @@ export const SV_TABLE = new Float32Array([
   1.0,
   1.05, 1.1, 1.15, 1.2, 1.25, 1.33, 1.4, 1.5, 1.65, 1.8, 2.1, 2.5,
 ]);
-export const SV_VOCAB = SV_TABLE.length; // 25
+export const SV_VOCAB = SV_TABLE.length;
 export const SV_DEFAULT_BIN = 12;
 
 export const DIST_VOCAB = 96;
@@ -56,12 +59,7 @@ for (let i = 0; i < ANGLE_VOCAB; i++) {
 }
 
 export const CHORD_RATIO_VOCAB = 25;
-export const CHORD_RATIO_CENTERS = linspaceF32(0.16, 1.0, CHORD_RATIO_VOCAB);
-export const C_ALONG_VOCAB = 21;
-export const C1_ALONG_CENTERS = linspaceF32(-0.1, 0.9, C_ALONG_VOCAB);
-export const C2_ALONG_CENTERS = linspaceF32(0.1, 1.1, C_ALONG_VOCAB);
 export const C_PERP_VOCAB = 33;
-export const C_PERP_CENTERS = linspaceF32(-0.8, 0.8, C_PERP_VOCAB);
 export const C_PERP_ZERO_BIN = C_PERP_VOCAB >> 1;
 
 export const LOOKAHEAD_OFFSETS = [-6, -3, 0, 2, 3, 4, 6, 8, 9, 12, 18, 24, 36, 48] as const;
@@ -71,8 +69,6 @@ export const SLOTS_PER_BEAT = 12;
 export const BEAT_SNAP_TICKS_24 = [0, 3, 4, 6, 8, 9, 12, 15, 16, 18, 20, 21] as const;
 export const BEAT_SNAP_FRACS = BEAT_SNAP_TICKS_24.map((t) => t / 24.0);
 export const GRID_COND_DIM = 13;
-
-export const FOURIER_FREQS = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0] as const;
 export const CURSOR_STATE_DIM = 46;
 
 export const PREV_BOS = 0;
@@ -94,12 +90,6 @@ export interface GeneratedEvent {
   readonly uVec?: readonly [readonly [number, number], readonly [number, number], readonly [number, number]];
   readonly curveType?: "L" | "B";
   readonly anchors?: readonly (readonly [number, number])[];
-}
-
-function linspaceF32(lo: number, hi: number, n: number): Float32Array {
-  const out = new Float32Array(n);
-  for (let i = 0; i < n; i++) out[i] = lo + ((hi - lo) * i) / (n - 1);
-  return out;
 }
 
 export function wrapAngle(rad: number): number {
@@ -266,282 +256,6 @@ export function buildBeatGridFromRedlines(
   return { slotTimeMs, beatPos, gridCond };
 }
 
-export function encodeCursorState(
-  ex: number,
-  ey: number,
-  theta: number,
-  prevKind: number,
-  prevOddRep = false,
-  prevDistPx = 0.0,
-): Float32Array {
-  const out = new Float32Array(CURSOR_STATE_DIM);
-  const nx = (ex - 256.0) / 256.0;
-  const ny = (ey - 192.0) / 192.0;
-  const ct = Math.cos(theta);
-  const st = Math.sin(theta);
-  const cx = 256.0 - ex;
-  const cy = 192.0 - ey;
-
-  out[0] = nx;
-  out[1] = ny;
-  out[2] = ct;
-  out[3] = st;
-  out[4] = ex / PLAYFIELD_W;
-  out[5] = (PLAYFIELD_W - ex) / PLAYFIELD_W;
-  out[6] = ey / PLAYFIELD_H;
-  out[7] = (PLAYFIELD_H - ey) / PLAYFIELD_H;
-  out[8] = (cx * ct + cy * st) / 256.0;
-  out[9] = (-cx * st + cy * ct) / 256.0;
-  out[10] = Math.hypot(cx, cy) / 320.0;
-  out[11 + Math.max(0, Math.min(4, prevKind))] = 1.0;
-  out[16] = prevOddRep ? 1.0 : 0.0;
-  out[17] = Math.log1p(Math.max(0.0, prevDistPx)) / 6.0;
-
-  for (let i = 0; i < FOURIER_FREQS.length; i++) {
-    const px = nx * Math.PI * FOURIER_FREQS[i];
-    const py = ny * Math.PI * FOURIER_FREQS[i];
-    out[18 + i] = Math.sin(px);
-    out[25 + i] = Math.cos(px);
-    out[32 + i] = Math.sin(py);
-    out[39 + i] = Math.cos(py);
-  }
-  return out;
-}
-
-export function computeValidPolarMasks(
-  ex: number,
-  ey: number,
-  theta: number,
-  dtTailMs: number,
-  prevWasSlider: boolean,
-  margin = 24.0,
-  applyPhysics = true,
-): { validDist: Uint8Array; validPair: Uint8Array } {
-  const inBounds = new Uint8Array(DIST_VOCAB * ANGLE_VOCAB);
-  const valid = new Uint8Array(DIST_VOCAB * ANGLE_VOCAB);
-  const dt = Math.max(1.0, dtTailMs);
-  const sliderCap = prevWasSlider && dt <= 115.0 ? Math.min(155.0, 1.55 * dt) : 1e9;
-  const fastCap = dt <= 230.0 ? 325.0 : 1e9;
-  const checkAcute = applyPhysics && dt <= 120.0;
-  const cursorInPlayfield = ex >= 4.0 && ex <= PLAYFIELD_W - 4.0 && ey >= 4.0 && ey <= PLAYFIELD_H - 4.0;
-
-  let anyValid = 0;
-  let anyInBounds = 0;
-  for (let d = 0; d < DIST_VOCAB; d++) {
-    const dist = DIST_BIN_CENTERS[d];
-    const row = d * ANGLE_VOCAB;
-    for (let a = 0; a < ANGLE_VOCAB; a++) {
-      let okB: number;
-      if (d === 0 && cursorInPlayfield) {
-        okB = 1;
-      } else {
-        const ang = theta + ANGLE_BIN_CENTERS[a];
-        const hx = ex + dist * Math.cos(ang);
-        const hy = ey + dist * Math.sin(ang);
-        okB = hx >= margin && hx <= PLAYFIELD_W - margin && hy >= margin && hy <= PLAYFIELD_H - margin ? 1 : 0;
-      }
-      inBounds[row + a] = okB;
-      anyInBounds |= okB;
-
-      let ok = okB;
-      if (ok && applyPhysics) {
-        if (dist > sliderCap || dist > fastCap) ok = 0;
-        if (ok && checkAcute && dist >= 28.0 && Math.abs((ANGLE_BIN_CENTERS[a] * 180) / Math.PI) >= 145.0) {
-          ok = 0;
-        }
-      }
-      valid[row + a] = ok;
-      anyValid |= ok;
-    }
-  }
-
-  const chosen = anyValid ? valid : anyInBounds ? inBounds : (() => {
-    const fb = new Uint8Array(DIST_VOCAB * ANGLE_VOCAB);
-    fb.fill(1, 0, ANGLE_VOCAB);
-    return fb;
-  })();
-
-  const validDist = new Uint8Array(DIST_VOCAB);
-  for (let d = 0; d < DIST_VOCAB; d++) {
-    const row = d * ANGLE_VOCAB;
-    for (let a = 0; a < ANGLE_VOCAB; a++) {
-      if (chosen[row + a]) {
-        validDist[d] = 1;
-        break;
-      }
-    }
-  }
-  return { validDist, validPair: chosen };
-}
-
-export function computeValidSliderExitMask(
-  hx: number,
-  hy: number,
-  thetaIn: number,
-  pixelLength: number,
-  margin = 12.0,
-): Uint8Array {
-  const valid = new Uint8Array(SLIDER_EXIT_VOCAB);
-  const checkLen = Math.max(16.0, pixelLength * 0.88);
-  let any = 0;
-  const distCenter = new Float32Array(SLIDER_EXIT_VOCAB);
-  for (let a = 0; a < SLIDER_EXIT_VOCAB; a++) {
-    const ang = thetaIn + ANGLE_BIN_CENTERS[a];
-    const tx = hx + checkLen * Math.cos(ang);
-    const ty = hy + checkLen * Math.sin(ang);
-    distCenter[a] = Math.hypot(tx - 256.0, ty - 192.0);
-    if (tx >= margin && tx <= PLAYFIELD_W - margin && ty >= margin && ty <= PLAYFIELD_H - margin) {
-      valid[a] = 1;
-      any = 1;
-    }
-  }
-  if (!any) {
-    const idxs = Array.from({ length: SLIDER_EXIT_VOCAB }, (_, i) => i).sort((a, b) => distCenter[a] - distCenter[b]);
-    for (let i = 0; i < 8; i++) valid[idxs[i]] = 1;
-  }
-  return valid;
-}
-
-export function decodeSliderLocalCurve(
-  thetaIn: number,
-  exitAngBin: number,
-  chordRatioBin: number,
-  c1AlongBin: number,
-  c1PerpBin: number,
-  c2AlongBin: number,
-  c2PerpBin: number,
-): readonly [readonly [number, number], readonly [number, number], readonly [number, number]] {
-  const chordAng = wrapAngle(thetaIn + dequantizeAngle(exitAngBin, 0.0));
-  const ux = Math.cos(chordAng);
-  const uy = Math.sin(chordAng);
-  const px = -uy;
-  const py = ux;
-
-  const cr = CHORD_RATIO_CENTERS[Math.max(0, Math.min(CHORD_RATIO_VOCAB - 1, chordRatioBin))];
-  const c1a = C1_ALONG_CENTERS[Math.max(0, Math.min(C_ALONG_VOCAB - 1, c1AlongBin))];
-  const c1p = C_PERP_CENTERS[Math.max(0, Math.min(C_PERP_VOCAB - 1, c1PerpBin))];
-  const c2a = C2_ALONG_CENTERS[Math.max(0, Math.min(C_ALONG_VOCAB - 1, c2AlongBin))];
-  const c2p = C_PERP_CENTERS[Math.max(0, Math.min(C_PERP_VOCAB - 1, c2PerpBin))];
-
-  return [
-    [cr * (c1a * ux + c1p * px), cr * (c1a * uy + c1p * py)],
-    [cr * (c2a * ux + c2p * px), cr * (c2a * uy + c2p * py)],
-    [cr * ux, cr * uy],
-  ];
-}
-
-export function advanceSliderCursor(
-  hx: number,
-  hy: number,
-  uVec: readonly [readonly [number, number], readonly [number, number], readonly [number, number]],
-  pixelLength: number,
-  repeats: number,
-  thetaIn: number,
-): [number, number, number] {
-  const scale = Math.max(pixelLength, MIN_SLIDER_SCALE_PX);
-  if (repeats % 2 === 1) {
-    const ex = Math.max(4.0, Math.min(PLAYFIELD_W - 4.0, hx + scale * uVec[2][0]));
-    const ey = Math.max(4.0, Math.min(PLAYFIELD_H - 4.0, hy + scale * uVec[2][1]));
-    let tdx = uVec[2][0] - uVec[1][0];
-    let tdy = uVec[2][1] - uVec[1][1];
-    if (Math.hypot(tdx, tdy) < 1e-4) {
-      tdx = uVec[2][0];
-      tdy = uVec[2][1];
-    }
-    const exitTheta = Math.hypot(tdx, tdy) > 1e-4 ? Math.atan2(tdy, tdx) : thetaIn;
-    return [ex, ey, wrapAngle(exitTheta)];
-  }
-  let tdx = -uVec[0][0];
-  let tdy = -uVec[0][1];
-  if (Math.hypot(tdx, tdy) < 1e-4) {
-    tdx = -uVec[2][0];
-    tdy = -uVec[2][1];
-  }
-  const exitTheta = Math.hypot(tdx, tdy) > 1e-4 ? Math.atan2(tdy, tdx) : wrapAngle(thetaIn + Math.PI);
-  return [hx, hy, wrapAngle(exitTheta)];
-}
-
-function cubicBezierLength(pts: readonly (readonly [number, number])[], steps = 24): number {
-  const [p0, p1, p2, p3] = pts;
-  let lx = p0[0];
-  let ly = p0[1];
-  let len = 0;
-  for (let i = 1; i <= steps; i++) {
-    const t = i / steps;
-    const mt = 1 - t;
-    const x = mt * mt * mt * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t * t * t * p3[0];
-    const y = mt * mt * mt * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t * t * t * p3[1];
-    len += Math.hypot(x - lx, y - ly);
-    lx = x;
-    ly = y;
-  }
-  return len;
-}
-
-export function reconstructSliderCurve(
-  hx: number,
-  hy: number,
-  uVec: readonly [readonly [number, number], readonly [number, number], readonly [number, number]],
-  pixelLength: number,
-): { curveType: "L" | "B"; anchors: Array<readonly [number, number]> } {
-  const x0 = Math.max(8, Math.min(PLAYFIELD_W - 8, hx));
-  const y0 = Math.max(8, Math.min(PLAYFIELD_H - 8, hy));
-  const length = Math.max(1.0, pixelLength);
-  const scale = Math.max(length, MIN_SLIDER_SCALE_PX);
-  const p1: [number, number] = [x0 + scale * uVec[0][0], y0 + scale * uVec[0][1]];
-  const p2: [number, number] = [x0 + scale * uVec[1][0], y0 + scale * uVec[1][1]];
-  const p3: [number, number] = [x0 + scale * uVec[2][0], y0 + scale * uVec[2][1]];
-
-  const dx = p3[0] - x0;
-  const dy = p3[1] - y0;
-  const chord = Math.hypot(dx, dy);
-
-  const clampPt = (x: number, y: number): [number, number] => [
-    Math.round(Math.max(4, Math.min(PLAYFIELD_W - 4, x))),
-    Math.round(Math.max(4, Math.min(PLAYFIELD_H - 4, y))),
-  ];
-
-  // Check near-linearity
-  let nearlyLinear = chord < 2.0;
-  if (!nearlyLinear) {
-    const ux = dx / chord;
-    const uy = dy / chord;
-    const d1 = Math.abs((p1[0] - x0) * -uy + (p1[1] - y0) * ux);
-    const d2 = Math.abs((p2[0] - x0) * -uy + (p2[1] - y0) * ux);
-    nearlyLinear = d1 < 3.0 && d2 < 3.0;
-  }
-
-  if (nearlyLinear) {
-    let vx = chord > 1e-3 ? dx / chord : (256 - x0) / Math.max(1, Math.hypot(256 - x0, 192 - y0));
-    let vy = chord > 1e-3 ? dy / chord : (192 - y0) / Math.max(1, Math.hypot(256 - x0, 192 - y0));
-    if (x0 + vx * length < 8 || x0 + vx * length > PLAYFIELD_W - 8) vx = -vx;
-    if (y0 + vy * length < 8 || y0 + vy * length > PLAYFIELD_H - 8) vy = -vy;
-    const end = clampPt(x0 + vx * length, y0 + vy * length);
-    return { curveType: "L", anchors: [end] };
-  }
-
-  // Solve cubic Bezier interpolating p1 at t=1/3 and p2 at t=2/3
-  const c1x = (-5 * x0 + 18 * p1[0] - 9 * p2[0] + 2 * p3[0]) / 6;
-  const c1y = (-5 * y0 + 18 * p1[1] - 9 * p2[1] + 2 * p3[1]) / 6;
-  const c2x = (2 * x0 - 9 * p1[0] + 18 * p2[0] - 5 * p3[0]) / 6;
-  const c2y = (2 * y0 - 9 * p1[1] + 18 * p2[1] - 5 * p3[1]) / 6;
-  const maxDev = Math.max(Math.hypot(c1x - x0, c1y - y0), Math.hypot(c2x - x0, c2y - y0));
-  let ctrl: [number, number][] =
-    Number.isFinite(maxDev) && maxDev <= Math.max(1.6 * length, 240.0)
-      ? [[x0, y0], [c1x, c1y], [c2x, c2y], p3]
-      : [[x0, y0], p1, p2, p3];
-
-  const curLen = cubicBezierLength(ctrl);
-  if (curLen > 1e-3) {
-    const ratio = Math.max(0.45, Math.min(2.2, length / curLen));
-    ctrl = ctrl.map(([cx, cy]) => [x0 + (cx - x0) * ratio, y0 + (cy - y0) * ratio]);
-  }
-  return {
-    curveType: "B",
-    anchors: [clampPt(ctrl[1][0], ctrl[1][1]), clampPt(ctrl[2][0], ctrl[2][1]), clampPt(ctrl[3][0], ctrl[3][1])],
-  };
-}
-
 export interface DecodeOsuOptions {
   readonly title: string;
   readonly artist: string;
@@ -556,6 +270,7 @@ export interface DecodeOsuOptions {
 }
 
 export function decodeToOsu(
+  core: BloodCore,
   slotTimeMs: Float32Array,
   redlines: readonly Redline[],
   events: readonly GeneratedEvent[],
@@ -593,7 +308,10 @@ export function decodeToOsu(
   let curMpb = sortedRed[0]?.[1] ?? 500.0;
   let curSv = 1.0;
   let prevEnd = -1e9;
-  const arPreempt = opts.approachRate < 5 ? 1200 + (600 * (5 - opts.approachRate)) / 5 : 1200 - (750 * (opts.approachRate - 5)) / 5;
+  const arPreempt =
+    opts.approachRate < 5
+      ? 1200 + (600 * (5 - opts.approachRate)) / 5
+      : 1200 - (750 * (opts.approachRate - 5)) / 5;
 
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
@@ -633,7 +351,14 @@ export function decodeToOsu(
           const x = Math.round(hx);
           const y = Math.round(hy);
           hitLines.push(`${x},${y},${tMs},${1 | nc},0,0:0:0:0:`);
-          resolvedEvents.push({ objType: OBJ_CIRCLE, newCombo: ev.newCombo, timeMs: tMs, endTimeMs: tMs, x, y });
+          resolvedEvents.push({
+            objType: OBJ_CIRCLE,
+            newCombo: ev.newCombo,
+            timeMs: tMs,
+            endTimeMs: tMs,
+            x,
+            y,
+          });
           prevEnd = Math.max(prevEnd, tMs);
           continue;
         }
@@ -643,7 +368,14 @@ export function decodeToOsu(
           const x = Math.round(hx);
           const y = Math.round(hy);
           hitLines.push(`${x},${y},${tMs},${1 | nc},0,0:0:0:0:`);
-          resolvedEvents.push({ objType: OBJ_CIRCLE, newCombo: ev.newCombo, timeMs: tMs, endTimeMs: tMs, x, y });
+          resolvedEvents.push({
+            objType: OBJ_CIRCLE,
+            newCombo: ev.newCombo,
+            timeMs: tMs,
+            endTimeMs: tMs,
+            x,
+            y,
+          });
           prevEnd = Math.max(prevEnd, tMs);
           continue;
         }
@@ -656,25 +388,28 @@ export function decodeToOsu(
         curSv = svMult;
       }
 
-      const { curveType, anchors } = reconstructSliderCurve(
+      const { curveType, anchors } = core.reconstructSliderCurve(
         hx,
         hy,
         ev.uVec ?? [[0.33, 0], [0.66, 0], [1, 0]],
         pl,
       );
+      const rx = Math.round(hx);
+      const ry = Math.round(hy);
       const anchorStr = anchors.map(([ax, ay]) => `${ax}:${ay}`).join("|");
-      hitLines.push(`${Math.round(hx)},${Math.round(hy)},${tMs},${2 | nc},0,${curveType}|${anchorStr},${rep},${pl.toFixed(2)}`);
+      hitLines.push(`${rx},${ry},${tMs},${2 | nc},0,${curveType}|${anchorStr},${rep},${pl.toFixed(2)}`);
       resolvedEvents.push({
         ...ev,
         timeMs: tMs,
         endTimeMs: tMs + dur,
-        x: Math.round(hx),
-        y: Math.round(hy),
+        x: rx,
+        y: ry,
         pixelLength: pl,
         repeats: rep,
         svMult,
         curveType,
-        anchors,
+        // Include head point first for direct playfield Bezier/Linear evaluation
+        anchors: [[rx, ry], ...anchors],
       });
       prevEnd = Math.max(prevEnd, tMs + dur);
     } else {
@@ -682,18 +417,33 @@ export function decodeToOsu(
       if (nextT !== null) endMs = Math.min(endMs, nextT - 80);
       if (endMs < tMs + 250) {
         hitLines.push(`256,192,${tMs},${1 | nc},0,0:0:0:0:`);
-        resolvedEvents.push({ objType: OBJ_CIRCLE, newCombo: ev.newCombo, timeMs: tMs, endTimeMs: tMs, x: 256, y: 192 });
+        resolvedEvents.push({
+          objType: OBJ_CIRCLE,
+          newCombo: ev.newCombo,
+          timeMs: tMs,
+          endTimeMs: tMs,
+          x: 256,
+          y: 192,
+        });
         prevEnd = Math.max(prevEnd, tMs);
       } else {
         hitLines.push(`256,192,${tMs},${8 | nc},0,${endMs},0:0:0:0:`);
-        resolvedEvents.push({ objType: OBJ_SPINNER, newCombo: ev.newCombo, timeMs: tMs, endTimeMs: endMs, x: 256, y: 192 });
+        resolvedEvents.push({
+          objType: OBJ_SPINNER,
+          newCombo: ev.newCombo,
+          timeMs: tMs,
+          endTimeMs: endMs,
+          x: 256,
+          y: 192,
+        });
         prevEnd = Math.max(prevEnd, endMs);
       }
     }
   }
 
   tpEntries.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const previewMs = slotTimeMs.length > 0 ? Math.round(slotTimeMs[Math.floor(slotTimeMs.length / 3)]) : -1;
+  const previewMs =
+    slotTimeMs.length > 0 ? Math.round(slotTimeMs[Math.floor(slotTimeMs.length / 3)]) : -1;
   const breakLines = breaks.map(([s, e]) => `2,${s},${e}`);
 
   const osuText = [
@@ -748,28 +498,6 @@ export function decodeToOsu(
   ].join("\n");
 
   return { osuText, resolvedEvents };
-}
-
-export function computeConsecOverlapRatio(events: readonly GeneratedEvent[], circleSize: number): number {
-  const radius = 54.4 - 4.48 * circleSize;
-  const thresh = 2 * radius * 0.5;
-  let total = 0;
-  let overlaps = 0;
-  for (let i = 1; i < events.length; i++) {
-    const a = events[i - 1];
-    const b = events[i];
-    if (a.objType === OBJ_SPINNER || b.objType === OBJ_SPINNER) continue;
-    total++;
-    const ax = a.objType === OBJ_SLIDER && a.anchors?.length && (a.repeats ?? 1) % 2 === 1
-      ? a.anchors[a.anchors.length - 1][0]
-      : a.x;
-    const ay = a.objType === OBJ_SLIDER && a.anchors?.length && (a.repeats ?? 1) % 2 === 1
-      ? a.anchors[a.anchors.length - 1][1]
-      : a.y;
-    const d = Math.hypot(b.x - ax, b.y - ay);
-    if (d > 2.0 && d < thresh) overlaps++;
-  }
-  return total > 0 ? overlaps / total : 0;
 }
 
 export function buildOszBytes(

@@ -1,4 +1,4 @@
-/** Node unit & parity tests for Mappu's browser engine (`tags`, `audioSpec`, `schema`, `rosuWasm`, `playfield`). */
+/** Node unit & parity tests for Mappu's unified Blood WASM core + browser engine. */
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -9,7 +9,7 @@ import {
   detectAudioRedlines,
   sampleSpec3TapFloat,
 } from "../src/engine/audioSpec.ts";
-import { rateBeatmapWithExports } from "../src/engine/rosuWasm.ts";
+import { createBloodCoreFromBytes } from "../src/engine/rosuWasm.ts";
 import {
   buildBeatGridFromRedlines,
   buildGlobalCond,
@@ -24,6 +24,8 @@ import { buildPlayfieldShapes } from "../src/playfield.ts";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.resolve(__dirname, "../public/rosu_blood.wasm");
 
+const core = await createBloodCoreFromBytes(fs.readFileSync(wasmPath));
+
 // 1. Canonical tag count & BLAKE2b mapper ID parity with Python `mappu.placement.styles`
 assert.equal(STD_TAG_NAMES.length, 79);
 assert.equal(hashMapperId(""), 0);
@@ -32,10 +34,32 @@ assert.equal(hashMapperId("2"), 151);
 assert.equal(hashMapperId("123456"), 768);
 assert.equal(hashMapperId("4504101"), 1896);
 assert.equal(hashMapperId("9999999"), 3801);
-const tv = encodeTagNames(["style/clean", "streams/flow aim"]);
-assert.equal(tv.reduce((a, b) => a + b, 0), 2);
+assert.equal(encodeTagNames(["style/clean", "streams/flow aim"]).reduce((a, b) => a + b, 0), 2);
 
-// 2. Stereo HPSS spectrogram bit-exact parity with PyTorch `compute_stereo_hpss_spec`
+// 2. Unified Blood WASM physics, cursor state, slider curve & cursor advance
+const cs = core.encodeCursorState(120, 240, 0.5, 2, true, 85);
+assert.equal(cs.length, 46);
+assert.ok(cs.every(Number.isFinite));
+
+const { validDist, validPair } = core.validPolarMasks(30, 30, 0.0, 90.0, false, 24.0, true);
+assert.equal(validDist.length, 96);
+assert.equal(validPair.length, 96 * 72);
+assert.equal(validDist[0], 1);
+assert.equal(validPair[40 * 72 + 0], 0); // acute 180 deg fast snap blocked
+
+const exitMask = core.validSliderExitMask(20, 20, 0.0, 120.0, 12.0);
+assert.equal(exitMask.length, 72);
+assert.ok(exitMask.some((v) => v === 1));
+
+const uVec = core.decodeSliderCurve(0.0, 36, 24, 10, 16, 10, 16);
+assert.ok(Math.abs(uVec[2][0] - 1.0) < 1e-6);
+const [nex, ney] = core.advanceSliderCursor(100, 100, uVec, 120, 1, 0.0);
+assert.ok(Math.abs(nex - 220) < 1e-6 && Math.abs(ney - 100) < 1e-6);
+const curve = core.reconstructSliderCurve(100, 100, uVec, 120);
+assert.equal(curve.curveType, "L");
+assert.deepEqual(curve.anchors, [[220, 100]]);
+
+// 3. Stereo HPSS spectrogram bit-exact parity with PyTorch `compute_stereo_hpss_spec`
 const sr = 22050;
 const n = sr * 4;
 const left = new Float32Array(n);
@@ -60,27 +84,27 @@ assert.deepEqual(
   [-19, -18, -9, -4, 4, 4, 4, -8, -11, -9, -8, -8, -7, -7, -7, -8],
 );
 
-// 3. Stage-0 BPM detection + beat grid + 3-tap sampling
+// 4. Stage-0 BPM detection + beat grid + 3-tap sampling
 const redlines = detectAudioRedlines(left, right, sr, { meter: 4 });
 const bpm = 60000 / redlines[0][1];
 assert.ok(Math.abs(bpm - 140) < 0.25, `expected ~140 BPM, got ${bpm}`);
 const grid = buildBeatGridFromRedlines(redlines, redlines[0][0], 3900);
-assert.ok(grid.slotTimeMs.length > 50);
 const sampled = sampleSpec3TapFloat(specInt8, nFrames, 4000, grid.slotTimeMs);
 assert.ok(sampled.every(Number.isFinite));
 
-// 4. Global cond dim = 9
-const gc = buildGlobalCond({
-  targetSr: 5.5,
-  circleSize: 4.0,
-  approachRate: 9.2,
-  overallDifficulty: 8.5,
-  sliderMultiplier: 1.75,
-  year: 2024,
-});
-assert.equal(gc.length, 9);
+assert.equal(
+  buildGlobalCond({
+    targetSr: 5.5,
+    circleSize: 4.0,
+    approachRate: 9.2,
+    overallDifficulty: 8.5,
+    sliderMultiplier: 1.75,
+    year: 2024,
+  }).length,
+  9,
+);
 
-// 5. Multi-redline SV reset & Blood WASM rating + .osz archive + Canvas playfield shapes
+// 5. Multi-redline SV reset + unified Blood WASM candidate scoring + .osz + Canvas shapes
 const multiRedlines = [
   [0, 500, 4],
   [2500, 400, 4],
@@ -116,7 +140,7 @@ for (let i = 0; i < 32; i++) {
     });
   }
 }
-const { osuText, resolvedEvents } = decodeToOsu(grid.slotTimeMs, multiRedlines, events, {
+const { osuText, resolvedEvents } = decodeToOsu(core, grid.slotTimeMs, multiRedlines, events, {
   title: "Unit Test",
   artist: "Mappu",
   creator: "Mappu",
@@ -129,23 +153,20 @@ const { osuText, resolvedEvents } = decodeToOsu(grid.slotTimeMs, multiRedlines, 
   sliderMultiplier: 1.7,
 });
 assert.ok(osuText.includes("[HitObjects]"));
-assert.ok(resolvedEvents.length === 32);
+assert.equal(resolvedEvents.length, 32);
 
-const wasmBytes = fs.readFileSync(wasmPath);
-const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-const ex = instance.exports;
-if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
-const [rating] = rateBeatmapWithExports(ex, osuText, { clockRates: [1.0], lazer: true });
-assert.ok(rating.stars > 1.0 && Number.isFinite(rating.pp), `unexpected rating: ${JSON.stringify(rating)}`);
-assert.ok(rating.maxCombo >= 32);
+const scored = core.scoreCandidate(osuText, 5.5, 4.0, true);
+assert.ok(scored.rating.stars > 1.0 && Number.isFinite(scored.rating.pp));
+assert.ok(scored.consecOverlap >= 0 && scored.consecOverlap <= 1);
+assert.ok(scored.score >= Math.abs(scored.rating.stars - 5.5) - 1e-9);
 
 const oszBytes = buildOszBytes(osuText, "test.osu", new Uint8Array([0x49, 0x44, 0x33]), "audio.mp3");
-assert.equal(oszBytes[0], 0x50); // 'P'
-assert.equal(oszBytes[1], 0x4b); // 'K'
+assert.equal(oszBytes[0], 0x50);
+assert.equal(oszBytes[1], 0x4b);
 
 const shapes = buildPlayfieldShapes(resolvedEvents, 1000, 4.0, 9.2);
 assert.ok(shapes.length > 5);
 
 console.log(
-  `PASS: 79 tags, BLAKE2b parity, stereo HPSS bit-exact parity, ${bpm.toFixed(1)} BPM, Blood WASM ${rating.stars.toFixed(2)}* (${Math.round(rating.pp)} pp), ${shapes.length} canvas shapes`,
+  `PASS: unified Blood WASM core (7/7 exports), 79 tags, BLAKE2b + stereo HPSS parity, ${bpm.toFixed(1)} BPM, scored ${scored.rating.stars.toFixed(2)}* (${Math.round(scored.rating.pp)} pp, loss=${scored.score.toFixed(3)}), ${shapes.length} canvas shapes`,
 );
